@@ -1,0 +1,12 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Inline SVG: currentColor from an HTML ancestor</title>
+<link rel="match" href="currentcolor-fill-ref.html">
+<style>
+  body { margin: 0; }
+  .w { color: rgb(200, 0, 0); }
+</style>
+<div class="w"><svg width="24" height="24" viewBox="0 0 24 24"><path fill="currentColor" d="M2 2h20v20H2z"/></svg></div>
+<script>requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait")));</script>
+</html>

@@ -2,6 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+mod avif;
 mod decoding;
 mod snapshot;
 
@@ -203,6 +204,13 @@ pub fn rgba8_premultiply_inplace(pixels: &mut [u8]) -> bool {
         is_opaque = is_opaque && rgba[3] == 255;
     }
     is_opaque
+}
+
+/// Returns true if every pixel is fully opaque, for a buffer that arrived with
+/// its alpha already premultiplied and so never needs multiplying.
+pub fn rgba8_is_opaque(pixels: &[u8]) -> bool {
+    assert!(pixels.len().is_multiple_of(4));
+    pixels.chunks_exact(4).all(|rgba| rgba[3] == 255)
 }
 
 /// Returns a*b/255, rounding any fractional bits to nearest integer
@@ -468,9 +476,9 @@ impl RasterImage {
     /// For animations the image already exists in a cache in 'Painter'. We just send the description.
     /// Currently we do not support 'PixelFormat::RGB8'
     pub fn webrender_image_descriptor_and_offset_for_frame(&self) -> Option<ImageDescriptor> {
-        if self.format == PixelFormat::RGB8 ||
-            self.format == PixelFormat::K8 ||
-            self.format == PixelFormat::KA8
+        if self.format == PixelFormat::RGB8
+            || self.format == PixelFormat::K8
+            || self.format == PixelFormat::KA8
         {
             return None;
         }
@@ -546,10 +554,15 @@ pub fn load_from_memory(buffer: &[u8], cors_status: CorsStatus) -> Option<Raster
                 return None;
             };
 
+            let associated = image_decoder.alpha_is_associated();
             if image_decoder.is_animated() {
-                decoding::decode_animated_image(cors_status, image_decoder.animated_decoder())
+                decoding::decode_animated_image(
+                    cors_status,
+                    image_decoder.animated_decoder(),
+                    associated,
+                )
             } else {
-                decoding::decode_static_image(cors_status, image_decoder.decoder())
+                decoding::decode_static_image(cors_status, image_decoder.decoder(), associated)
             }
         },
     }
@@ -567,6 +580,8 @@ pub fn detect_image_format(buffer: &[u8]) -> Result<ImageFormat, &str> {
         Ok(ImageFormat::WebP)
     } else if is_bmp(buffer) {
         Ok(ImageFormat::Bmp)
+    } else if is_avif(buffer) {
+        Ok(ImageFormat::Avif)
     } else if is_ico(buffer) {
         Ok(ImageFormat::Ico)
     } else {
@@ -691,6 +706,22 @@ fn is_ico(buffer: &[u8]) -> bool {
     buffer.starts_with(&[0x00, 0x00, 0x01, 0x00])
 }
 
+fn is_avif(buffer: &[u8]) -> bool {
+    // https://aomediacodec.github.io/av1-avif/#avif-file-signaling
+    // An ISOBMFF file always opens with a `ftyp` box whose payload is the major
+    // brand followed by the compatible ones.
+    if buffer.len() < 12 || &buffer[4..8] != b"ftyp" {
+        return false;
+    }
+    let declared = u32::from_be_bytes([buffer[0], buffer[1], buffer[2], buffer[3]]) as usize;
+    // A hostile file can claim a `ftyp` box that reaches past its own end, so
+    // the brands are only read while they are really there.
+    let end = buffer.len().clamp(12, declared.max(12));
+    buffer[8..end]
+        .chunks_exact(4)
+        .any(|brand| brand == b"avif" || brand == b"avis")
+}
+
 fn is_webp(buffer: &[u8]) -> bool {
     // https://developers.google.com/speed/webp/docs/riff_container
     // First four bytes: `RIFF`, header size 12 bytes
@@ -708,7 +739,7 @@ fn is_webp(buffer: &[u8]) -> bool {
 
 #[cfg(test)]
 mod test {
-    use super::detect_image_format;
+    use super::{ImageFormat, detect_image_format};
 
     #[test]
     fn test_supported_images() {
@@ -731,5 +762,52 @@ mod test {
         assert!(detect_image_format(&bmp).is_ok());
         assert!(detect_image_format(&ico).is_ok());
         assert!(detect_image_format(&junk_format).is_err());
+    }
+
+    #[test]
+    fn test_avif_detection() {
+        // An AVIF file is an ISOBMFF container opening with a `ftyp` box whose
+        // major brand, or one of its compatible brands, is `avif` or `avis`.
+        let avif = [
+            &[0, 0, 0, 24][..],
+            b"ftyp",
+            b"avif",
+            &[0, 0, 0, 0],
+            b"avifmif1",
+        ]
+        .concat();
+        let avis = [
+            &[0, 0, 0, 24][..],
+            b"ftyp",
+            b"avis",
+            &[0, 0, 0, 0],
+            b"avifmif1",
+        ]
+        .concat();
+        assert_eq!(detect_image_format(&avif), Ok(ImageFormat::Avif));
+        assert_eq!(detect_image_format(&avis), Ok(ImageFormat::Avif));
+
+        // The same container holding a movie, which is not an image.
+        let mp4 = [
+            &[0, 0, 0, 24][..],
+            b"ftyp",
+            b"isom",
+            &[0, 0, 0, 0],
+            b"isommp42",
+        ]
+        .concat();
+        assert!(detect_image_format(&mp4).is_err());
+
+        // Brands written outside the box's own size, which a hostile file can do
+        // to make anything look like the format it wants.
+        let mut beyond = [&[0, 0, 0, 12][..], b"ftyp", b"isom"].concat();
+        beyond.extend_from_slice(b"avifjunkavif");
+        assert!(detect_image_format(&beyond).is_err());
+
+        // A `ftyp` box claiming more bytes than the buffer holds, and one too
+        // short to name a brand at all.
+        let lying = [&[0xff, 0xff, 0xff, 0xff][..], b"ftyp", b"junk"].concat();
+        assert!(detect_image_format(&lying).is_err());
+        assert!(detect_image_format(b"ftypavif").is_err());
     }
 }

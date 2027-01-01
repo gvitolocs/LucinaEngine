@@ -94,7 +94,12 @@ unsafe fn wrap_object(
                     handler,
                     Handle::undefined(),
                     canonical_proto.get(),
-                    ptr::null(),
+                    // `None` keeps the engine's own proxy class; an interface that needs
+                    // something the class can express -- `JSCLASS_EMULATES_UNDEFINED` for
+                    // a legacy caller -- passes one from its bindings.
+                    config
+                        .class
+                        .map_or(ptr::null(), |class| class as *const JSClass),
                     false,
                 ));
             };

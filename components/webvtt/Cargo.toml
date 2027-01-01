@@ -1,5 +1,5 @@
 [package]
-name = "servo-webvtt"
+name = "lucina-webvtt"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -8,6 +8,9 @@ publish.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description.workspace = true
+
+[lib]
+name = "servo_webvtt"
 
 [features]
 test-util = []
@@ -18,7 +21,7 @@ markup5ever = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
-servo-webvtt = { path = ".", features = ["test-util"] }
+servo-webvtt = { package = "lucina-webvtt", path = ".", features = ["test-util"] }
 
 [lints]
 workspace = true

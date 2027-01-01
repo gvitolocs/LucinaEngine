@@ -1,5 +1,5 @@
 [package]
-name = "servo-canvas-traits"
+name = "lucina-canvas-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::RefCell;
+
 use dom_struct::dom_struct;
 use js::context::JSContext;
 use script_bindings::dom::MutNullableDom;
@@ -26,9 +28,9 @@ pub(crate) struct CSSFontFeatureValuesRule {
     css_rule: CSSRule,
 
     /// A reference to the `@font-feature-values` rule as it is stored by stylo.
+    #[ignore_malloc_size_of = "Stylo"]
     #[no_trace]
-    #[conditional_malloc_size_of]
-    font_feature_values_rule: Arc<FontFeatureValuesRule>,
+    font_feature_values_rule: RefCell<Arc<FontFeatureValuesRule>>,
 
     /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-annotation>
     annotation: MutNullableDom<CSSFontFeatureValuesMap>,
@@ -57,7 +59,7 @@ impl CSSFontFeatureValuesRule {
     ) -> CSSFontFeatureValuesRule {
         CSSFontFeatureValuesRule {
             css_rule: CSSRule::new_inherited(parent_rule, parent_stylesheet),
-            font_feature_values_rule,
+            font_feature_values_rule: RefCell::new(font_feature_values_rule),
             annotation: Default::default(),
             ornaments: Default::default(),
             stylistic: Default::default(),
@@ -84,6 +86,22 @@ impl CSSFontFeatureValuesRule {
             window,
         )
     }
+
+    pub(crate) fn update_rule(&self, font_feature_values_rule: Arc<FontFeatureValuesRule>) {
+        *self.font_feature_values_rule.borrow_mut() = font_feature_values_rule;
+        // Each map is a snapshot of the rule it was read from, so none of them describes the
+        // new rule any more.
+        for map in [
+            &self.annotation,
+            &self.ornaments,
+            &self.stylistic,
+            &self.swash,
+            &self.character_variant,
+            &self.styleset,
+        ] {
+            map.set(None);
+        }
+    }
 }
 
 impl SpecificCSSRule for CSSFontFeatureValuesRule {
@@ -93,7 +111,10 @@ impl SpecificCSSRule for CSSFontFeatureValuesRule {
 
     fn get_css(&self) -> DOMString {
         let guard = self.css_rule.shared_lock().read();
-        self.font_feature_values_rule.to_css_string(&guard).into()
+        self.font_feature_values_rule
+            .borrow()
+            .to_css_string(&guard)
+            .into()
     }
 }
 
@@ -101,6 +122,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
     /// <https://drafts.csswg.org/css-fonts/#dom-cssfontfeaturevaluesrule-fontfamily>
     fn FontFamily(&self) -> DOMString {
         self.font_feature_values_rule
+            .borrow()
             .family_names
             .to_css_string()
             .into()
@@ -113,7 +135,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
             CSSFontFeatureValuesMap::build_from(
                 cx,
                 &global,
-                &self.font_feature_values_rule.annotation,
+                &self.font_feature_values_rule.borrow().annotation,
             )
         })
     }
@@ -125,7 +147,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
             CSSFontFeatureValuesMap::build_from(
                 cx,
                 &global,
-                &self.font_feature_values_rule.ornaments,
+                &self.font_feature_values_rule.borrow().ornaments,
             )
         })
     }
@@ -137,7 +159,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
             CSSFontFeatureValuesMap::build_from(
                 cx,
                 &global,
-                &self.font_feature_values_rule.stylistic,
+                &self.font_feature_values_rule.borrow().stylistic,
             )
         })
     }
@@ -146,7 +168,11 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
     fn Swash(&self, cx: &mut JSContext) -> DomRoot<CSSFontFeatureValuesMap> {
         self.swash.or_init(|| {
             let global = self.global();
-            CSSFontFeatureValuesMap::build_from(cx, &global, &self.font_feature_values_rule.swash)
+            CSSFontFeatureValuesMap::build_from(
+                cx,
+                &global,
+                &self.font_feature_values_rule.borrow().swash,
+            )
         })
     }
 
@@ -157,7 +183,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
             CSSFontFeatureValuesMap::build_from(
                 cx,
                 &global,
-                &self.font_feature_values_rule.character_variant,
+                &self.font_feature_values_rule.borrow().character_variant,
             )
         })
     }
@@ -169,7 +195,7 @@ impl CSSFontFeatureValuesRuleMethods<crate::DomTypeHolder> for CSSFontFeatureVal
             CSSFontFeatureValuesMap::build_from(
                 cx,
                 &global,
-                &self.font_feature_values_rule.styleset,
+                &self.font_feature_values_rule.borrow().styleset,
             )
         })
     }

@@ -115,7 +115,7 @@ use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::generics::font::LineHeight;
 use style::values::specified::box_::BaselineSource;
 use style::values::specified::text::TextAlignKeyword;
-use style::values::specified::{AlignmentBaseline, TextAlignLast, TextJustify};
+use style::values::specified::{AlignmentBaseline, Overflow, TextAlignLast, TextJustify};
 use text_run::{TextRun, get_font_for_first_font_for_style};
 use unicode_bidi::{BidiInfo, Level};
 
@@ -549,10 +549,10 @@ impl LineUnderConstruction {
 
         for item in self.line_items.iter_mut().rev() {
             let text_run = match item {
-                LineItem::InlineStartBoxPaddingBorderMargin(_) |
-                LineItem::InlineEndBoxPaddingBorderMargin(_) |
-                LineItem::Float(..) |
-                LineItem::AbsolutelyPositioned(..) => continue,
+                LineItem::InlineStartBoxPaddingBorderMargin(_)
+                | LineItem::InlineEndBoxPaddingBorderMargin(_)
+                | LineItem::Float(..)
+                | LineItem::AbsolutelyPositioned(..) => continue,
                 LineItem::Atomic(..) | LineItem::BlockLevel(..) => break,
                 LineItem::Tab {
                     conditionally_hangs,
@@ -792,9 +792,9 @@ impl LineBlockSizes {
             None => {
                 // This is the case mentinoned above where there are multiple solutions.
                 // This code is putting the baseline roughly in the middle of the line.
-                let leading = self.resolve() -
-                    (self.size_for_baseline_positioning.ascent +
-                        self.size_for_baseline_positioning.descent);
+                let leading = self.resolve()
+                    - (self.size_for_baseline_positioning.ascent
+                        + self.size_for_baseline_positioning.descent);
                 leading.scale_by(0.5) + self.size_for_baseline_positioning.ascent
             },
         }
@@ -972,6 +972,37 @@ struct InlineContainerState {
     font_metrics: Arc<FontMetrics>,
 }
 
+/// The `line-clamp` budget of one [`InlineFormattingContext`] layout pass, following
+/// <https://drafts.csswg.org/css-overflow-4/#line-clamp>.
+///
+/// `None` in [`InlineFormattingContextLayout::line_clamp`] means the formatting context is not
+/// clamped, which is the case for every style that does not set an explicit line count and for
+/// every style whose block-axis overflow does not hide content.
+struct LineClampLayoutState {
+    /// The number of line boxes that remain visible.
+    max_lines: usize,
+
+    /// The number of in-flow line boxes laid out so far, not counting phantom lines.
+    lines_laid_out: usize,
+}
+
+impl LineClampLayoutState {
+    /// Account for a line box that was just laid out. Phantom lines do not count, because
+    /// CSS Inline 3 treats them as not existing, and neither do block-level boxes forced into
+    /// this formatting context, because they are not line boxes.
+    fn account_line_box(&mut self, is_phantom_line: bool, for_block_level: bool) {
+        if !is_phantom_line && !for_block_level {
+            self.lines_laid_out += 1;
+        }
+    }
+
+    /// Whether every line that the clamp keeps visible has been laid out, meaning that any
+    /// further content must be dropped so that the container shrinks to the clamped lines.
+    fn budget_is_spent(&self) -> bool {
+        self.lines_laid_out >= self.max_lines
+    }
+}
+
 struct InlineFormattingContextLayout<'layout_data> {
     positioning_context: &'layout_data mut PositioningContext,
     placement_state: PlacementState<'layout_data>,
@@ -1074,6 +1105,12 @@ struct InlineFormattingContextLayout<'layout_data> {
     /// Whether block-level boxes inside this inline formatting context should ignore their
     /// margins for the purpose of stretching in the block axis.
     ignore_block_margins_for_stretch: LogicalSides1D<bool>,
+
+    /// The `line-clamp` budget of this formatting context, if it is clamped. Once
+    /// [`LineClampLayoutState::lines_laid_out`] reaches [`LineClampLayoutState::max_lines`],
+    /// remaining content is not laid out at all, which shrinks the block size of the container
+    /// to the clamped lines.
+    line_clamp: Option<LineClampLayoutState>,
 }
 
 impl InlineFormattingContextLayout<'_> {
@@ -1148,8 +1185,8 @@ impl InlineFormattingContextLayout<'_> {
         if inline_box_state
             .base_fragment_info
             .flags
-            .contains(FragmentFlags::IS_BR_ELEMENT) &&
-            self.deferred_br_clear == Clear::None
+            .contains(FragmentFlags::IS_BR_ELEMENT)
+            && self.deferred_br_clear == Clear::None
         {
             self.deferred_br_clear = Clear::from_style_and_container_writing_mode(
                 &inline_box_state.base.style,
@@ -1214,6 +1251,15 @@ impl InlineFormattingContextLayout<'_> {
         self.current_line_segment
             .line_items
             .push(LineItem::InlineEndBoxPaddingBorderMargin(inline_box_state));
+    }
+
+    /// Whether this formatting context is clamped by `line-clamp` and has already laid out every
+    /// line that the clamp keeps visible. Content encountered after this point must not be laid
+    /// out, so that the container shrinks to fit the clamped lines.
+    fn line_clamp_budget_is_spent(&self) -> bool {
+        self.line_clamp
+            .as_ref()
+            .is_some_and(LineClampLayoutState::budget_is_spent)
     }
 
     fn finish_last_line(&mut self) {
@@ -1330,6 +1376,11 @@ impl InlineFormattingContextLayout<'_> {
         );
         self.current_line.for_block_level = for_block_level;
 
+        // Account the line that we just finished against the `line-clamp` budget.
+        if let Some(line_clamp) = self.line_clamp.as_mut() {
+            line_clamp.account_line_box(is_phantom_line, line_to_layout.for_block_level);
+        }
+
         // Preserve the current state of the cloneable inline box PBM size.
         self.current_line.cloneable_inline_box_pbm_size =
             line_to_layout.cloneable_inline_box_pbm_size;
@@ -1377,8 +1428,8 @@ impl InlineFormattingContextLayout<'_> {
         }
 
         // If the line doesn't have any fragments, we don't need to add a containing fragment for it.
-        if fragments.is_empty() &&
-            self.positioning_context.len() == start_positioning_context_length
+        if fragments.is_empty()
+            && self.positioning_context.len() == start_positioning_context_length
         {
             return;
         }
@@ -1491,8 +1542,8 @@ impl InlineFormattingContextLayout<'_> {
         // line box."
         let text_indent = self.current_line.start_position.inline;
         let line_length = self.current_line.inline_position - hanging_white_space - text_indent;
-        let adjusted_line_start = line_start +
-            match text_align {
+        let adjusted_line_start = line_start
+            + match text_align {
                 TextAlign::Start => text_indent,
                 TextAlign::End => (available_space - line_length).max(text_indent),
                 TextAlign::Center => (available_space - line_length + text_indent)
@@ -1677,8 +1728,8 @@ impl InlineFormattingContextLayout<'_> {
         if !can_break {
             // Even if we cannot break, adding content to this line might change its position.
             // In that case we need to redo our placement among floats.
-            if self.sequential_layout_state.is_some() &&
-                (inline_would_overflow || block_would_overflow)
+            if self.sequential_layout_state.is_some()
+                && (inline_would_overflow || block_would_overflow)
             {
                 let new_placement = self.place_line_among_floats(potential_line_size);
                 self.current_line
@@ -1701,8 +1752,8 @@ impl InlineFormattingContextLayout<'_> {
             // If we have a limited block size then we are wedging this line between floats.
             assert!(self.sequential_layout_state.is_some());
             let new_placement = self.place_line_among_floats(potential_line_size);
-            if new_placement.start_corner.block !=
-                self.current_line_block_start_considering_placement_among_floats()
+            if new_placement.start_corner.block
+                != self.current_line_block_start_considering_placement_among_floats()
             {
                 return true;
             } else {
@@ -1882,8 +1933,8 @@ impl InlineFormattingContextLayout<'_> {
                 text_fragment_run_data: caret_placeholder.run_data,
                 base_fragment_info: caret_placeholder.base_fragment_info,
                 info: FontAndScriptInfo::simple_for_font(font),
-                character_range_in_dom_node: caret_placeholder.character_index..
-                    caret_placeholder.character_index + Utf32CodeUnits(1),
+                character_range_in_dom_node: caret_placeholder.character_index
+                    ..caret_placeholder.character_index + Utf32CodeUnits(1),
                 is_empty_for_text_cursor: true,
             },
         ));
@@ -1965,11 +2016,11 @@ impl InlineFormattingContextLayout<'_> {
                 .current_line
                 .tentative_hanging_and_removable_white_space_advance();
         }
-        let inline = self.current_line.inline_position +
-            self.current_line_segment.inline_size +
-            self.cloneable_inline_box_pbm_size.end -
-            hanging_and_removable_whitespace -
-            self.current_line_segment.trailing_inline_box_start_size();
+        let inline = self.current_line.inline_position
+            + self.current_line_segment.inline_size
+            + self.cloneable_inline_box_pbm_size.end
+            - hanging_and_removable_whitespace
+            - self.current_line_segment.trailing_inline_box_start_size();
 
         LogicalVec2 {
             inline,
@@ -2221,9 +2272,9 @@ impl InlineFormattingContext {
                         shaping_queue.flush();
                     }
                 },
-                InlineItem::OutOfFlowAbsolutelyPositionedBox(..) |
-                InlineItem::OutOfFlowFloatBox(_) |
-                InlineItem::BlockLevel { .. } => {},
+                InlineItem::OutOfFlowAbsolutelyPositionedBox(..)
+                | InlineItem::OutOfFlowFloatBox(_)
+                | InlineItem::BlockLevel { .. } => {},
             }
         }
 
@@ -2308,6 +2359,18 @@ impl InlineFormattingContext {
         let placement_state =
             PlacementState::new(collapsible_with_parent_start_margin, containing_block);
 
+        // `line-clamp` only applies when the block axis hides its overflow: CSS Overflow 4 makes
+        // the used value of `max-lines` `none` when the box does not clip, and the legacy
+        // `-webkit-line-clamp` behavior requires `overflow: hidden` for the same reason.
+        let line_clamp = if style.slow_clone_overflow_y() == Overflow::Visible {
+            None
+        } else {
+            style.line_clamp_lines().map(|max_lines| LineClampLayoutState {
+                max_lines,
+                lines_laid_out: 0,
+            })
+        };
+
         let mut layout = InlineFormattingContextLayout {
             positioning_context,
             placement_state,
@@ -2337,6 +2400,7 @@ impl InlineFormattingContext {
             white_space_collapse: style_text.white_space_collapse,
             text_wrap_mode: style_text.text_wrap_mode,
             ignore_block_margins_for_stretch,
+            line_clamp,
         };
 
         for item in self.inline_items.iter() {
@@ -2365,8 +2429,8 @@ impl InlineFormattingContext {
                             absolutely_positioned_box: positioned_box.clone(),
                             preceding_line_content_would_produce_phantom_line: layout
                                 .current_line
-                                .is_phantom() &&
-                                layout.current_line_segment.is_phantom(),
+                                .is_phantom()
+                                && layout.current_line_segment.is_phantom(),
                         },
                     ));
                 },
@@ -2377,9 +2441,23 @@ impl InlineFormattingContext {
                     block_level.borrow().layout_into_line_items(&mut layout);
                 },
             }
+
+            if layout.line_clamp_budget_is_spent() {
+                // The clamp boundary of CSS Overflow 4: `max-lines` keeps the first N line boxes
+                // and discards the rest, so content past here is not laid out at all. The line
+                // under construction is line N+1 and is dropped with it, which ends the block
+                // size of the container at line N. `block-ellipsis` applies to the last visible
+                // line rather than to the discarded content, so it is not produced on this path.
+                break;
+            }
         }
 
-        layout.finish_last_line();
+        // When the `line-clamp` budget ran out in the middle of the content, the line under
+        // construction is the first clamped line. Leaving it unfinished is what stops the block
+        // size of the container at the clamp point.
+        if !layout.line_clamp_budget_is_spent() {
+            layout.finish_last_line();
+        }
         let (content_block_size, collapsible_margins_in_children, baselines) =
             layout.placement_state.finish();
 
@@ -2451,18 +2529,18 @@ impl InlineFormattingContext {
                     .borrow()
                     .layout_style()
                     .padding_border_margin(containing_block_for_children);
-                pbm.padding.inline_start.is_zero() &&
-                    pbm.border.inline_start.is_zero() &&
-                    pbm.margin.inline_start.auto_is(Au::zero).is_zero()
+                pbm.padding.inline_start.is_zero()
+                    && pbm.border.inline_start.is_zero()
+                    && pbm.margin.inline_start.auto_is(Au::zero).is_zero()
             },
             InlineItem::EndInlineBox(inline_box) => {
                 let pbm = inline_box
                     .borrow()
                     .layout_style()
                     .padding_border_margin(containing_block_for_children);
-                pbm.padding.inline_end.is_zero() &&
-                    pbm.border.inline_end.is_zero() &&
-                    pbm.margin.inline_end.auto_is(Au::zero).is_zero()
+                pbm.padding.inline_end.is_zero()
+                    && pbm.border.inline_end.is_zero()
+                    && pbm.margin.inline_end.auto_is(Au::zero).is_zero()
             },
             InlineItem::TextRun(text_run) => {
                 let text_run = &*text_run.borrow();
@@ -2742,8 +2820,8 @@ impl InlineContainerState {
             &self.font_metrics,
             &self.font_metrics,
         );
-        self.baseline_offset +
-            match child_alignment_baseline {
+        self.baseline_offset
+            + match child_alignment_baseline {
                 AlignmentBaseline::Baseline => Au::zero(),
                 AlignmentBaseline::TextTop => {
                     child_block_size.size_for_baseline_positioning.ascent - self.font_metrics.ascent
@@ -2751,25 +2829,25 @@ impl InlineContainerState {
                 AlignmentBaseline::Middle => {
                     // "Align the vertical midpoint of the box with the baseline of the parent
                     // box plus half the x-height of the parent."
-                    (child_block_size.size_for_baseline_positioning.ascent -
-                        child_block_size.size_for_baseline_positioning.descent -
-                        self.font_metrics.x_height)
+                    (child_block_size.size_for_baseline_positioning.ascent
+                        - child_block_size.size_for_baseline_positioning.descent
+                        - self.font_metrics.x_height)
                         .scale_by(0.5)
                 },
                 AlignmentBaseline::TextBottom => {
-                    self.font_metrics.descent -
-                        child_block_size.size_for_baseline_positioning.descent
+                    self.font_metrics.descent
+                        - child_block_size.size_for_baseline_positioning.descent
                 },
-            } +
-            match child_baseline_shift {
+            }
+            + match child_baseline_shift {
                 // `top` and `bottom are not actually relative to the baseline, but this value is unused
                 // in those cases.
                 // TODO: We should distinguish these from `baseline` in order to implement "aligned subtrees" properly.
                 // See https://drafts.csswg.org/css2/#aligned-subtree.
                 BaselineShift::Keyword(
-                    BaselineShiftKeyword::Top |
-                    BaselineShiftKeyword::Bottom |
-                    BaselineShiftKeyword::Center,
+                    BaselineShiftKeyword::Top
+                    | BaselineShiftKeyword::Bottom
+                    | BaselineShiftKeyword::Center,
                 ) => Au::zero(),
                 BaselineShift::Keyword(BaselineShiftKeyword::Sub) => {
                     block_size.resolve().scale_by(FONT_SUBSCRIPT_OFFSET_RATIO)
@@ -2834,8 +2912,8 @@ impl IndependentFormattingContext {
             Some(child_positioning_context)
         };
 
-        if layout.text_wrap_mode == TextWrapMode::Wrap &&
-            !layout
+        if layout.text_wrap_mode == TextWrapMode::Wrap
+            && !layout
                 .ifc
                 .previous_character_prevents_soft_wrap_opportunity(offset_in_text)
         {
@@ -2961,8 +3039,8 @@ impl FloatBox {
 
 fn place_pending_floats(ifc: &mut InlineFormattingContextLayout, line_items: &[LineItem]) {
     for item in line_items.iter() {
-        if let LineItem::Float(_, float_line_item) = item &&
-            float_line_item.needs_placement
+        if let LineItem::Float(_, float_line_item) = item
+            && float_line_item.needs_placement
         {
             ifc.place_float_fragment(float_line_item);
         }
@@ -3183,9 +3261,9 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
             },
             InlineItem::Atomic(atomic, offset_in_text, _level) => {
                 let can_wrap = self.text_wrap_mode() == &TextWrapMode::Wrap;
-                if can_wrap &&
-                    self.had_content_yet_for_min_content &&
-                    !inline_formatting_context
+                if can_wrap
+                    && self.had_content_yet_for_min_content
+                    && !inline_formatting_context
                         .previous_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
                     self.line_break_opportunity();
@@ -3196,8 +3274,8 @@ impl<'layout_data> ContentSizesComputation<'layout_data> {
                 let outer = self.outer_inline_content_sizes_of_float_or_atomic(&atomic.borrow());
                 self.current_line += outer;
 
-                if can_wrap &&
-                    !inline_formatting_context
+                if can_wrap
+                    && !inline_formatting_context
                         .next_character_prevents_soft_wrap_opportunity(*offset_in_text)
                 {
                     self.line_break_opportunity();
@@ -3478,4 +3556,45 @@ fn char_prevents_soft_wrap_opportunity_when_before_or_after_atomic(character: ch
         ICULineBreak::for_char(character),
         ICULineBreak::Glue | ICULineBreak::WordJoiner | ICULineBreak::ZWJ
     )
+}
+
+#[cfg(test)]
+mod line_clamp_tests {
+    use super::LineClampLayoutState;
+
+    #[test]
+    fn clamps_at_the_configured_line_count() {
+        let mut clamp = LineClampLayoutState {
+            max_lines: 2,
+            lines_laid_out: 0,
+        };
+        assert!(!clamp.budget_is_spent());
+
+        clamp.account_line_box(false, false);
+        assert!(!clamp.budget_is_spent());
+
+        clamp.account_line_box(false, false);
+        assert!(clamp.budget_is_spent());
+    }
+
+    #[test]
+    fn phantom_and_block_level_lines_do_not_consume_the_budget() {
+        let mut clamp = LineClampLayoutState {
+            max_lines: 3,
+            lines_laid_out: 0,
+        };
+
+        // A phantom line box is treated as not existing (CSS Inline 3), and a block-level box
+        // forced into the inline formatting context is not a line box at all.
+        clamp.account_line_box(true, false);
+        clamp.account_line_box(false, true);
+        assert!(!clamp.budget_is_spent());
+
+        clamp.account_line_box(false, false);
+        clamp.account_line_box(false, false);
+        assert!(!clamp.budget_is_spent());
+
+        clamp.account_line_box(false, false);
+        assert!(clamp.budget_is_spent());
+    }
 }

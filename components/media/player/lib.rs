@@ -11,6 +11,7 @@ extern crate servo_media_traits;
 pub mod audio;
 pub mod context;
 pub mod metadata;
+pub mod mse;
 pub mod video;
 
 use serde::{Deserialize, Serialize};
@@ -131,4 +132,53 @@ pub trait Player: Send + MediaInstance {
     fn render_use_gl(&self) -> bool;
     fn set_audio_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
     fn set_video_track(&self, stream_index: i32, enabled: bool) -> Result<(), PlayerError>;
+
+    /// LucinaNet: the video frames this player has shown or dropped so far, and of those how many
+    /// were dropped, for `HTMLVideoElement.getVideoPlaybackQuality()`. `None` where the backend does
+    /// not count them.
+    fn playback_quality(&self) -> Option<(u64, u64)> {
+        None
+    }
+
+    // Media Source Extensions (LucinaNet), see `mse`. A backend without them keeps these defaults.
+    /// This player gets its media from a MediaSource from now on, never through `push_data`.
+    fn mse_attach(&self) -> Result<(), mse::MseError> {
+        Err(mse::MseError::NoMse)
+    }
+    fn mse_add_source_buffer(&self, _mime: &str) -> Result<mse::SourceBufferId, mse::MseError> {
+        Err(mse::MseError::NoMse)
+    }
+    fn mse_remove_source_buffer(&self, _id: mse::SourceBufferId) {}
+    /// The buffer append algorithm on `data` (prepare append's coded frame eviction included, which may refuse with
+    /// `QuotaExceeded` before anything is parsed). `current_time` is the media element's for eviction.
+    fn mse_append(
+        &self,
+        _id: mse::SourceBufferId,
+        _data: Vec<u8>,
+        _current_time: f64,
+    ) -> Result<mse::AppendResult, mse::MseError> {
+        Err(mse::MseError::NoMse)
+    }
+    /// Coded frame removal of `[start, end)`; answers the new `buffered`.
+    fn mse_remove(&self, _id: mse::SourceBufferId, _start: f64, _end: f64) -> Vec<Range<f64>> {
+        Vec::new()
+    }
+    /// The reset parser state algorithm (`abort()`, a parse error, `changeType`).
+    fn mse_reset_parser(&self, _id: mse::SourceBufferId) {}
+    fn mse_set_mode(&self, _id: mse::SourceBufferId, _mode: mse::AppendMode) {}
+    fn mse_set_timestamp_offset(&self, _id: mse::SourceBufferId, _offset: f64) {}
+    fn mse_set_append_window(&self, _id: mse::SourceBufferId, _start: f64, _end: f64) {}
+    /// `changeType(type)`: the next initialization segment may be of this type.
+    fn mse_change_type(&self, _id: mse::SourceBufferId, _mime: &str) -> Result<(), mse::MseError> {
+        Err(mse::MseError::NoMse)
+    }
+    fn mse_buffered(&self, _id: mse::SourceBufferId) -> Vec<Range<f64>> {
+        Vec::new()
+    }
+    /// `MediaSource.duration` changed (also from the duration change algorithm); infinity for a live stream, NaN unknown.
+    fn mse_set_duration(&self, _duration: f64) {}
+    /// `endOfStream()` without an error: the last frames are the end; `buffered` extends to the highest end time.
+    fn mse_end_of_stream(&self) {}
+    /// `ended` left again by an append or a remove.
+    fn mse_reopen(&self) {}
 }

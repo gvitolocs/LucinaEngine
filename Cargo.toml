@@ -10,7 +10,7 @@ members = [
     "tests/unit/*",
 ]
 default-members = ["ports/servoshell"]
-exclude = [".cargo", "support/crown"]
+exclude = [".cargo", "support/crown", "third_party"]
 
 [workspace.package]
 version = "0.8.0"
@@ -45,6 +45,7 @@ async-recursion = "1.1"
 async-tungstenite = { version = "0.35", features = ["tokio-rustls-webpki-roots"] }
 atomic_refcell = "0.1.14"
 aws-lc-rs = { version = "1.17", default-features = false, features = ["aws-lc-sys"] }
+background_hang_monitor_api = { package = "lucina-background-hang-monitor-api", version = "=0.8.0", path = "components/shared/background_hang_monitor" }
 backtrace = "0.3"
 base64 = "0.23.0"
 base64ct = { version = "1.8", features = ["alloc"] }
@@ -92,7 +93,6 @@ fft-convolver = "0.4"
 flate2 = "1.1"
 font-types = "0.12"
 fontconfig_sys = { package = "yeslogic-fontconfig-sys", version = "6" }
-fontsan = { version = "0.7", default-features = false, features = ["libz-sys", "wuff"] }
 freetype-sys = "0.23"
 fst = "0.4"
 futures = { version = "0.3", default-features = false }
@@ -143,7 +143,7 @@ inventory = "0.3.24"
 ipc-channel = "0.23"
 itertools = "0.15"
 jni = "0.22"
-js = { package = "mozjs", version = "=0.27.0", default-features = false, features = ["intl", "libz-sys"] }
+js = { package = "mozjs", version = "=0.26.13", default-features = false, features = ["intl", "libz-sys"] }
 k12 = "0.5"
 keccak = "0.2"
 keyboard-types = { version = "0.8.3", features = ["serde", "webdriver"] }
@@ -202,6 +202,8 @@ phf_codegen = "0.14"
 phf_shared = "0.14"
 pkcs8 = "0.11"
 pollster = "1.0"
+servo-zstd = { package = "lucina-zstd", version = "=0.8.0", path = "components/zstd" }
+profile_store = { package = "lucina-profile-store", version = "=0.8.0", path = "components/profile_store" }
 postcard = { version = "1.1.3", default-features = false, features = ["use-std"] }
 prettyplease = "0.2.32"
 proc-macro2 = "1"
@@ -213,26 +215,30 @@ raw-window-handle = "0.6"
 rayon = "1"
 read-fonts = "0.46"
 realfft = "3.5.0"
+# The default `asm` features need the `nasm` binary, so only bitdepths are enabled.
+rav1d = { git = "https://github.com/memorysafety/rav1d", rev = "2e7216c20ac2a75de204d6c8d7268b75a45959b4", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 regex = "1.12"
 resvg = "0.50.0"
 rfd = "0.18.0"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
+redb = { version = "4.4", default-features = false, features = ["std"] }
 rusqlite = { version = "0.38", features = ["bundled"] }
 rustc-demangle = "0.1"
 rustc-hash = "2.1.2"
+ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 rustls = { version = "0.23", default-features = false, features = ["logging", "std", "tls12"] }
 rustls-pki-types = "1.14"
 rustls-platform-verifier = "0.7.0"
 sea-query = { version = "1.0.1", default-features = false, features = ["backend-sqlite", "derive"] }
 sea-query-rusqlite = "0.8.0"
-selectors = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
+selectors = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
 serde = "1.0.228"
 serde_bytes = "0.11"
 serde_core = "1.0.226"
 serde_json = "1.0"
 serde_test = "1.0"
 serde_with = "3.13"
-servo_arc = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
+servo_arc = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
 sha1 = "0.11"
 sha2 = "0.11"
 sha3 = "0.12"
@@ -243,12 +249,12 @@ speexdsp-resampler = "0.1.0"
 sponge-cursor = "0.1"
 string_cache = "0.11"
 strum = { version = "0.28", features = ["derive"] }
-stylo = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
-stylo_atoms = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
-stylo_dom = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
-stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
-stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
-stylo_traits = { git = "https://github.com/servo/stylo", rev = "53f67a4d1486efcd742ec3a700fa3f89f45fec7a" }
+stylo = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
+stylo_atoms = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
+stylo_dom = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
+stylo_malloc_size_of = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
+stylo_static_prefs = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
+stylo_traits = { git = "https://github.com/servo/stylo", rev = "e3372b81ab046a0c3a8b1753855ba410dad5dfbc" }
 surfman = "0.14.0"
 svgtypes = "0.16"
 swapper = "0.1"
@@ -286,7 +292,7 @@ warp = "0.4.2"
 web_atoms = "0.3.0"
 webdriver = "0.54.0"
 webpki-roots = "1.0"
-webrender = { version = "0.70.1", features = ["serde"] }
+webrender = { version = "0.70.1", features = ["serde", "sw_compositor"] }
 webrender_api = "0.70"
 wgpu-core = "30"
 wgpu-types = "30"
@@ -313,75 +319,74 @@ zeroize = "1.8"
 # be listed here, between the `Begin` and `End` comments, so that we can easily find and
 # update the version requirements when bumping the workspace version.
 # Begin workspace-version dependencies - Don't change this comment, we grep for it in scripts!
-deny_public_fields = { package = "servo-deny-public-fields", version = "=0.8.0", path = "components/deny_public_fields" }
-devtools = { package = "servo-devtools", version = "=0.8.0", path = "components/devtools" }
-devtools_traits = { package = "servo-devtools-traits", version = "=0.8.0", path = "components/shared/devtools" }
-dom_struct = { package = "servo-dom-struct", version = "=0.8.0", path = "components/dom_struct" }
-embedder_traits = { package = "servo-embedder-traits", version = "=0.8.0", path = "components/shared/embedder" }
-fonts = { package = "servo-fonts", version = "=0.8.0", path = "components/fonts" }
-fonts_traits = { package = "servo-fonts-traits", version = "=0.8.0", path = "components/shared/fonts" }
-hyper_serde = { package = "servo-hyper-serde", version = "=0.8.0", path = "components/hyper_serde" }
-jstraceable_derive = { package = "servo-jstraceable-derive", version = "=0.8.0", path = "components/jstraceable_derive" }
-layout = { package = "servo-layout", version = "=0.8.0", path = "components/layout" }
-layout_api = { package = "servo-layout-api", version = "=0.8.0", path = "components/shared/layout" }
-malloc_size_of = { package = "servo-malloc-size-of", version = "=0.8.0", path = "components/malloc_size_of" }
-media = { package = "servo-media-thread", version = "=0.8.0", path = "components/media/media-thread" }
-metrics = { package = "servo-metrics", version = "=0.8.0", path = "components/metrics" }
-net = { package = "servo-net", version = "=0.8.0", path = "components/net" }
-net_traits = { package = "servo-net-traits", version = "=0.8.0", path = "components/shared/net" }
-paint = { package = "servo-paint", version = "=0.8.0", path = "components/paint" }
-paint_api = { package = "servo-paint-api", version = "=0.8.0", path = "components/shared/paint" }
-pixels = { package = "servo-pixels", version = "=0.8.0", path = "components/pixels" }
-profile = { package = "servo-profile", version = "=0.8.0", path = "components/profile" }
-profile_traits = { package = "servo-profile-traits", version = "=0.8.0", path = "components/shared/profile" }
-script = { package = "servo-script", version = "=0.8.0", path = "components/script" }
-script_bindings = { package = "servo-script-bindings", version = "=0.8.0", path = "components/script_bindings" }
-script_traits = { package = "servo-script-traits", version = "=0.8.0", path = "components/shared/script" }
-script_webcrypto = { package = "servo-script-webcrypto", version = "=0.8.0", path = "components/script_webcrypto" }
-script_webgpu = { package = "servo-script-webgpu", version = "=0.8.0", path = "components/script_webgpu" }
-servo = { version = "=0.8.0", path = "components/servo", default-features = false }
-servo-allocator = { version = "=0.8.0", path = "components/allocator" }
-servo-background-hang-monitor = { version = "=0.8.0", path = "components/background_hang_monitor" }
-servo-background-hang-monitor-api = { version = "=0.8.0", path = "components/shared/background_hang_monitor" }
-servo-base = { version = "=0.8.0", path = "components/shared/base" }
-servo-bluetooth = { version = "=0.8.0", path = "components/bluetooth" }
-servo-bluetooth-traits = { version = "=0.8.0", path = "components/shared/bluetooth" }
-servo-canvas = { version = "=0.8.0", path = "components/canvas" }
-servo-canvas-traits = { version = "=0.8.0", path = "components/shared/canvas" }
-servo-config = { version = "=0.8.0", path = "components/config" }
-servo-config-macro = { version = "=0.8.0", path = "components/config/macro" }
-servo-constellation = { version = "=0.8.0", path = "components/constellation" }
-servo-constellation-traits = { version = "=0.8.0", path = "components/shared/constellation" }
-servo-default-resources = { version = "=0.8.0", path = "components/default-resources" }
-servo-geometry = { version = "=0.8.0", path = "components/geometry" }
-servo-media = { version = "=0.8.0", path = "components/media/servo-media" }
-servo-media-audio = { version = "=0.8.0", path = "components/media/audio" }
-servo-media-auto = { version = "=0.8.0", path = "components/media/backends/auto" }
-servo-media-derive = { version = "=0.8.0", path = "components/media/servo-media-derive" }
-servo-media-dummy = { version = "=0.8.0", path = "components/media/backends/dummy" }
-servo-media-gstreamer = { version = "=0.8.0", path = "components/media/backends/gstreamer" }
-servo-media-gstreamer-render = { version = "=0.8.0", path = "components/media/backends/gstreamer/render" }
-servo-media-gstreamer-render-android = { version = "=0.8.0", path = "components/media/backends/gstreamer/render-android" }
-servo-media-gstreamer-render-unix = { version = "=0.8.0", path = "components/media/backends/gstreamer/render-unix" }
-servo-media-ohos = { version = "=0.8.0", path = "components/media/backends/ohos" }
-servo-media-player = { version = "=0.8.0", path = "components/media/player" }
-servo-media-streams = { version = "=0.8.0", path = "components/media/streams" }
-servo-media-traits = { version = "=0.8.0", path = "components/media/traits" }
-servo-media-webrtc = { version = "=0.8.0", path = "components/media/webrtc" }
-servo-tracing = { version = "=0.8.0", path = "components/servo_tracing" }
-servo-url = { version = "=0.8.0", path = "components/url" }
-servo-wakelock = { version = "=0.8.0", path = "components/wakelock" }
-servo-webvtt = { version = "=0.8.0", path = "components/webvtt" }
-storage = { package = "servo-storage", version = "=0.8.0", path = "components/storage" }
-storage_traits = { package = "servo-storage-traits", version = "=0.8.0", path = "components/shared/storage" }
-timers = { package = "servo-timers", version = "=0.8.0", path = "components/timers" }
-webdriver_server = { package = "servo-webdriver-server", version = "=0.8.0", path = "components/webdriver_server" }
-webgl = { package = "servo-webgl", version = "=0.8.0", path = "components/webgl", default-features = false }
-webgpu = { package = "servo-webgpu", version = "=0.8.0", path = "components/webgpu" }
-webgpu_traits = { package = "servo-webgpu-traits", version = "=0.8.0", path = "components/shared/webgpu" }
-webxr = { package = "servo-webxr", version = "=0.8.0", path = "components/webxr" }
-webxr-api = { package = "servo-webxr-api", version = "=0.8.0", path = "components/shared/webxr" }
-xpath = { package = "servo-xpath", version = "=0.8.0", path = "components/xpath" }
+deny_public_fields = { package = "lucina-deny-public-fields", version = "=0.8.0", path = "components/deny_public_fields" }
+devtools = { package = "lucina-devtools", version = "=0.8.0", path = "components/devtools" }
+devtools_traits = { package = "lucina-devtools-traits", version = "=0.8.0", path = "components/shared/devtools" }
+dom_struct = { package = "lucina-dom-struct", version = "=0.8.0", path = "components/dom_struct" }
+embedder_traits = { package = "lucina-embedder-traits", version = "=0.8.0", path = "components/shared/embedder" }
+fonts = { package = "lucina-fonts", version = "=0.8.0", path = "components/fonts" }
+fonts_traits = { package = "lucina-fonts-traits", version = "=0.8.0", path = "components/shared/fonts" }
+hyper_serde = { package = "lucina-hyper-serde", version = "=0.8.0", path = "components/hyper_serde" }
+jstraceable_derive = { package = "lucina-jstraceable-derive", version = "=0.8.0", path = "components/jstraceable_derive" }
+layout = { package = "lucina-layout", version = "=0.8.0", path = "components/layout" }
+layout_api = { package = "lucina-layout-api", version = "=0.8.0", path = "components/shared/layout" }
+malloc_size_of = { package = "lucina-malloc-size-of", version = "=0.8.0", path = "components/malloc_size_of" }
+media = { package = "lucina-media-thread", version = "=0.8.0", path = "components/media/media-thread" }
+metrics = { package = "lucina-metrics", version = "=0.8.0", path = "components/metrics" }
+net = { package = "lucina-net", version = "=0.8.0", path = "components/net" }
+net_traits = { package = "lucina-net-traits", version = "=0.8.0", path = "components/shared/net" }
+paint = { package = "lucina-paint", version = "=0.8.0", path = "components/paint" }
+paint_api = { package = "lucina-paint-api", version = "=0.8.0", path = "components/shared/paint" }
+pixels = { package = "lucina-pixels", version = "=0.8.0", path = "components/pixels" }
+profile = { package = "lucina-profile", version = "=0.8.0", path = "components/profile" }
+profile_traits = { package = "lucina-profile-traits", version = "=0.8.0", path = "components/shared/profile" }
+script = { package = "lucina-script", version = "=0.8.0", path = "components/script" }
+script_bindings = { package = "lucina-script-bindings", version = "=0.8.0", path = "components/script_bindings" }
+script_traits = { package = "lucina-script-traits", version = "=0.8.0", path = "components/shared/script" }
+script_webcrypto = { package = "lucina-script-webcrypto", version = "=0.8.0", path = "components/script_webcrypto" }
+script_webgpu = { package = "lucina-script-webgpu", version = "=0.8.0", path = "components/script_webgpu" }
+servo = { package = "lucina-engine", version = "=0.8.0", path = "components/servo", default-features = false }
+servo-allocator = { package = "lucina-allocator", version = "=0.8.0", path = "components/allocator" }
+servo-background-hang-monitor = { package = "lucina-background-hang-monitor", version = "=0.8.0", path = "components/background_hang_monitor" }
+servo-base = { package = "lucina-base", version = "=0.8.0", path = "components/shared/base" }
+servo-bluetooth = { package = "lucina-bluetooth", version = "=0.8.0", path = "components/bluetooth" }
+servo-bluetooth-traits = { package = "lucina-bluetooth-traits", version = "=0.8.0", path = "components/shared/bluetooth" }
+servo-canvas = { package = "lucina-canvas", version = "=0.8.0", path = "components/canvas" }
+servo-canvas-traits = { package = "lucina-canvas-traits", version = "=0.8.0", path = "components/shared/canvas" }
+servo-config = { package = "lucina-config", version = "=0.8.0", path = "components/config" }
+servo-config-macro = { package = "lucina-config-macro", version = "=0.8.0", path = "components/config/macro" }
+servo-constellation = { package = "lucina-constellation", version = "=0.8.0", path = "components/constellation" }
+servo-constellation-traits = { package = "lucina-constellation-traits", version = "=0.8.0", path = "components/shared/constellation" }
+servo-default-resources = { package = "lucina-default-resources", version = "=0.8.0", path = "components/default-resources" }
+servo-geometry = { package = "lucina-geometry", version = "=0.8.0", path = "components/geometry" }
+servo-media = { package = "lucina-media", version = "=0.8.0", path = "components/media/servo-media" }
+servo-media-audio = { package = "lucina-media-audio", version = "=0.8.0", path = "components/media/audio" }
+servo-media-auto = { package = "lucina-media-auto", version = "=0.8.0", path = "components/media/backends/auto" }
+servo-media-derive = { package = "lucina-media-derive", version = "=0.8.0", path = "components/media/servo-media-derive" }
+servo-media-dummy = { package = "lucina-media-dummy", version = "=0.8.0", path = "components/media/backends/dummy" }
+servo-media-gstreamer = { package = "lucina-media-gstreamer", version = "=0.8.0", path = "components/media/backends/gstreamer" }
+servo-media-gstreamer-render = { package = "lucina-media-gstreamer-render", version = "=0.8.0", path = "components/media/backends/gstreamer/render" }
+servo-media-gstreamer-render-android = { package = "lucina-media-gstreamer-render-android", version = "=0.8.0", path = "components/media/backends/gstreamer/render-android" }
+servo-media-gstreamer-render-unix = { package = "lucina-media-gstreamer-render-unix", version = "=0.8.0", path = "components/media/backends/gstreamer/render-unix" }
+servo-media-ohos = { package = "lucina-media-ohos", version = "=0.8.0", path = "components/media/backends/ohos" }
+servo-media-player = { package = "lucina-media-player", version = "=0.8.0", path = "components/media/player" }
+servo-media-streams = { package = "lucina-media-streams", version = "=0.8.0", path = "components/media/streams" }
+servo-media-traits = { package = "lucina-media-traits", version = "=0.8.0", path = "components/media/traits" }
+servo-media-webrtc = { package = "lucina-media-webrtc", version = "=0.8.0", path = "components/media/webrtc" }
+servo-tracing = { package = "lucina-tracing", version = "=0.8.0", path = "components/servo_tracing" }
+servo-url = { package = "lucina-url", version = "=0.8.0", path = "components/url" }
+servo-wakelock = { package = "lucina-wakelock", version = "=0.8.0", path = "components/wakelock" }
+servo-webvtt = { package = "lucina-webvtt", version = "=0.8.0", path = "components/webvtt" }
+storage = { package = "lucina-storage", version = "=0.8.0", path = "components/storage" }
+storage_traits = { package = "lucina-storage-traits", version = "=0.8.0", path = "components/shared/storage" }
+timers = { package = "lucina-timers", version = "=0.8.0", path = "components/timers" }
+webdriver_server = { package = "lucina-webdriver-server", version = "=0.8.0", path = "components/webdriver_server" }
+webgl = { package = "lucina-webgl", version = "=0.8.0", path = "components/webgl", default-features = false }
+webgpu = { package = "lucina-webgpu", version = "=0.8.0", path = "components/webgpu" }
+webgpu_traits = { package = "lucina-webgpu-traits", version = "=0.8.0", path = "components/shared/webgpu" }
+webxr = { package = "lucina-webxr", version = "=0.8.0", path = "components/webxr" }
+webxr-api = { package = "lucina-webxr-api", version = "=0.8.0", path = "components/shared/webxr" }
+xpath = { package = "lucina-xpath", version = "=0.8.0", path = "components/xpath" }
 # End workspace-version dependencies - Don't change this comment, we grep for it in scripts!
 
 [workspace.lints.clippy]
@@ -399,7 +404,7 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(crown)', 'cfg(coverage)', 
 [profile.dev.package.crypto-bigint]
 opt-level = 3
 
-[profile.dev.package.servo-script]
+[profile.dev.package.lucina-script]
 # On windows builds the default 256 codegen units cause the script rlib file
 # to exceed 4 GB, whichs causes build errors due to
 # https://github.com/rust-lang/rust/issues/151184.
@@ -479,6 +484,13 @@ codegen-units = 1
 # webrender = { path = "../webrender/webrender" }
 # webrender_api = { path = "../webrender/webrender_api" }
 # wr_malloc_size_of = { path = "../webrender/wr_malloc_size_of" }
+
+# Lucinet: WebRender's glyph rasterizer on skrifa outlines and zeno coverage instead of
+# FreeType, and the software rasterizer and webrender themselves, as the Lucinet checkout
+# wires them (its Cargo.toml, 2026-11-05).
+webrender = { path = "third_party/webrender" }
+swgl = { path = "third_party/swgl" }
+wr_glyph_rasterizer = { path = "third_party/wr-glyph-rasterizer" }
 #
 # Or for mozjs:
 #

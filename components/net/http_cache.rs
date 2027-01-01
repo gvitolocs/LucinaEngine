@@ -35,7 +35,7 @@ use servo_url::ServoUrl;
 use tokio::sync::mpsc::{UnboundedSender as TokioSender, unbounded_channel as unbounded};
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock as TokioRwLock};
 
-use crate::disk_cache::DiskCache;
+use crate::disk_cache::{DiskCache, serialize_entry};
 use crate::fetch::methods::{Data, DoneChannel};
 
 /// A duration in seconds.
@@ -151,9 +151,62 @@ pub struct CachedResource {
     #[serde(skip)]
     revalidating: StdArc<AtomicBool>,
     last_validated: SystemTime,
+    /// Whether the disk holds this resource as it is now (LucinaNet). Not serialized; a resource
+    /// read back from disk starts as on disk.
+    #[serde(skip)]
+    on_disk: OnDisk,
+}
+
+/// The "is on disk" flag of a [`CachedResource`]; the default is true (what was read from disk).
+#[derive(Debug)]
+struct OnDisk(StdArc<AtomicBool>);
+
+impl OnDisk {
+    fn new(value: bool) -> Self {
+        Self(StdArc::new(AtomicBool::new(value)))
+    }
+}
+
+impl Default for OnDisk {
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl MallocSizeOf for OnDisk {
+    fn size_of(&self, _ops: &mut MallocSizeOfOps) -> usize {
+        0
+    }
 }
 
 impl CachedResource {
+    pub(crate) fn is_on_disk(&self) -> bool {
+        self.on_disk.0.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn mark_on_disk(&self) {
+        self.on_disk.0.store(true, Ordering::Release);
+    }
+
+    /// Whether this resource may be written to the (public) disk cache: finished, not aborted,
+    /// and neither `private`, `no-store` nor carrying `Set-Cookie`.
+    pub(crate) fn is_storable_on_disk(&self) -> bool {
+        if !self.is_done() || self.aborted.load(Ordering::Acquire) {
+            return false;
+        }
+        let guard = self.metadata.headers.read();
+        let headers: &HeaderMap = &guard;
+        if headers.contains_key(header::SET_COOKIE) {
+            return false;
+        }
+        if let Some(directive) = headers.typed_get::<CacheControl>()
+            && (directive.private() || directive.no_store())
+        {
+            return false;
+        }
+        true
+    }
+
     pub(crate) fn is_done(&self) -> bool {
         self.body.lock().is_done()
     }
@@ -305,8 +358,9 @@ impl MallocSizeOf for HttpCache {
         self.entries
             .iter()
             .map(|(_key, entry)| entry.blocking_read().size_of(ops))
-            .sum::<usize>() +
-            self.disk_cache
+            .sum::<usize>()
+            + self
+                .disk_cache
                 .as_ref()
                 .map(|data| data.size_of(ops))
                 .unwrap_or(0)
@@ -349,6 +403,19 @@ impl HttpCache {
                 disk_cache.store(key, entry).await;
             }
         }
+    }
+
+    /// Give the memory this cache holds back: the responses move onto disk when there is a disk to
+    /// move them to, and are dropped when there is not. There is no disk for a private cache, and a
+    /// public one has none either when its disk cache could not be opened, so both end up dropped
+    /// rather than kept.
+    pub(crate) async fn evict_for_memory_pressure(&self) {
+        if self.disk_cache.is_some() {
+            self.drain_to_disk().await;
+            return;
+        }
+        log::info!("Evicting the http cache from memory");
+        self.entries.clear();
     }
 }
 
@@ -418,9 +485,9 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
     // 1. check for absence of private response directive <https://tools.ietf.org/html/rfc7234#section-5.2.2.6>
     // 2. check for absence of the Authorization header field.
     let mut is_cacheable = false;
-    if headers.contains_key(header::EXPIRES) ||
-        headers.contains_key(header::LAST_MODIFIED) ||
-        headers.contains_key(header::ETAG)
+    if headers.contains_key(header::EXPIRES)
+        || headers.contains_key(header::LAST_MODIFIED)
+        || headers.contains_key(header::ETAG)
     {
         is_cacheable = true;
     }
@@ -428,17 +495,17 @@ fn response_is_cacheable(metadata: &Metadata) -> bool {
         if directive.no_store() {
             return false;
         }
-        if directive.public() ||
-            directive.s_max_age().is_some() ||
-            directive.max_age().is_some() ||
-            directive.no_cache()
+        if directive.public()
+            || directive.s_max_age().is_some()
+            || directive.max_age().is_some()
+            || directive.no_cache()
         {
             // If cache-control is understood, we can use it and ignore pragma.
             return true;
         }
     }
-    if let Some(pragma) = headers.typed_get::<Pragma>() &&
-        pragma.is_no_cache()
+    if let Some(pragma) = headers.typed_get::<Pragma>()
+        && pragma.is_no_cache()
     {
         return false;
     }
@@ -524,8 +591,8 @@ fn get_response_expiry(response: &Response) -> ApproxDuration {
             return heuristic_freshness;
         }
         // Other status codes can only use heuristic freshness if the public cache directive is present.
-        if let Some(ref directives) = response.headers.typed_get::<CacheControl>() &&
-            directives.public()
+        if let Some(ref directives) = response.headers.typed_get::<CacheControl>()
+            && directives.public()
         {
             return heuristic_freshness;
         }
@@ -674,9 +741,9 @@ fn create_cached_response(
         ValidationStatus::Valid
     } else {
         ValidationStatus::Stale {
-            revalidate_in_background: within_stale_while_revalidate_window &&
-                !cached_resource.stale_while_revalidate.is_zero() &&
-                !request_demands_revalidation(request),
+            revalidate_in_background: within_stale_while_revalidate_window
+                && !cached_resource.stale_while_revalidate.is_zero()
+                && !request_demands_revalidation(request),
         }
     };
 
@@ -707,6 +774,7 @@ fn create_resource_with_bytes_from_resource(
         stale_while_revalidate: resource.stale_while_revalidate,
         revalidating: resource.revalidating.clone(),
         last_validated: resource.last_validated,
+        on_disk: OnDisk::new(false),
     }
 }
 
@@ -1001,6 +1069,8 @@ pub fn refresh(
         cached_resource.stale_while_revalidate =
             get_stale_while_revalidate(&constructed_response.headers);
         cached_resource.last_validated = SystemTime::now();
+        // The stored headers and freshness changed: the disk row is out of date.
+        cached_resource.on_disk = OnDisk::new(false);
     }
 
     constructed_response
@@ -1035,6 +1105,10 @@ impl HttpCache {
             None => return,
             Some(resources) => resources,
         };
+
+        // LucinaNet: the fetch is over, so the body is complete: write the entry to disk, off
+        // this task, if some storable resource is not there yet.
+        self.persist_in_background(entry_key, cached_resources.clone());
 
         let actual_response = response.actual_response();
 
@@ -1079,6 +1153,60 @@ impl HttpCache {
             .iter()
             .map(|(key, _)| CacheEntryDescriptor::new(key.url.to_string()))
             .collect()
+    }
+
+    /// Writes every finished, storable entry that is not on disk yet (called at Exit).
+    /// Must not be called from an async context.
+    pub(crate) fn flush_to_disk(&self) {
+        let Some(disk_cache) = &self.disk_cache else {
+            return;
+        };
+        let mut rows = Vec::new();
+        for (key, entry) in self.entries.iter() {
+            // An entry a writer holds right now is skipped; its own fetch persists it.
+            let Ok(resources) = entry.try_read() else {
+                continue;
+            };
+            if let Some(data) = serialize_entry(&resources, true) {
+                rows.push((key.clone(), data));
+            }
+        }
+        disk_cache.store_many_blocking(rows);
+    }
+
+    /// Writes `entry` to disk on another task if some finished, storable resource of it is
+    /// not on disk yet.
+    fn persist_in_background(&self, key: CacheKey, entry: CacheEntry) {
+        let Some(disk_cache) = self.disk_cache.clone() else {
+            return;
+        };
+        tokio::spawn(async move {
+            let needs_write = entry
+                .read()
+                .await
+                .iter()
+                .any(|resource| resource.is_storable_on_disk() && !resource.is_on_disk());
+            if needs_write {
+                disk_cache.store(key, entry).await;
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn with_disk_for_test(disk: StdArc<DiskCache>) -> Self {
+        let lifecycle = MemoryCacheLifecycle {
+            disk_cache: Some(disk.clone()),
+        };
+        Self {
+            entries: Cache::with(
+                5000usize,
+                5000u64,
+                UnitWeighter,
+                DefaultHashBuilder::default(),
+                lifecycle,
+            ),
+            disk_cache: Some(disk),
+        }
     }
 
     /// Clear the contents of this cache.
@@ -1231,6 +1359,7 @@ impl<'a> CachedResourcesOrGuard<'a> {
             stale_while_revalidate,
             revalidating: StdArc::new(AtomicBool::new(false)),
             last_validated: SystemTime::now(),
+            on_disk: OnDisk::new(false),
         };
 
         match self {
@@ -1240,9 +1369,9 @@ impl<'a> CachedResourcesOrGuard<'a> {
                 // named in the `Vary` header.
                 if response.status == StatusCode::OK {
                     cached_resources.retain(|cached_resource| {
-                        cached_resource.status != StatusCode::OK ||
-                            !cached_resource.is_done() ||
-                            !cached_resource.vary_header_matches(&request.headers)
+                        cached_resource.status != StatusCode::OK
+                            || !cached_resource.is_done()
+                            || !cached_resource.vary_header_matches(&request.headers)
                     });
                 }
 
@@ -1267,5 +1396,232 @@ impl<'a> CachedResourcesOrGuard<'a> {
             },
             CachedResourcesOrGuard::Guard(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use std::time::Duration;
+
+    use http::HeaderValue;
+    use net_traits::blob_url_store::UrlWithBlobClaim;
+    use net_traits::request::{Referrer, RequestBuilder};
+    use servo_base::id::TEST_PIPELINE_ID;
+
+    use super::*;
+
+    fn request(url: &str) -> (Request, ServoUrl) {
+        let url = ServoUrl::parse(url).unwrap();
+        let request = RequestBuilder::new(
+            None,
+            UrlWithBlobClaim::new(url.clone(), None),
+            Referrer::NoReferrer,
+        )
+        .pipeline_id(Some(TEST_PIPELINE_ID))
+        .origin(url.origin())
+        .build();
+        (request, url)
+    }
+
+    fn response(url: &ServoUrl, headers: &[(&'static str, &'static str)], body: usize) -> Response {
+        let timing = ResourceFetchTiming::new(net_traits::ResourceTimingType::Navigation);
+        let mut response = Response::new(url.clone(), timing);
+        for (name, value) in headers {
+            response.headers.append(
+                http::HeaderName::from_static(name),
+                HeaderValue::from_static(value),
+            );
+        }
+        *response.body.lock() = ResponseBody::Done(vec![7u8; body]);
+        response
+    }
+
+    fn disk(dir: &tempfile::TempDir, max_size: usize) -> StdArc<DiskCache> {
+        DiskCache::open_for_test(dir.path().join("cache.redb"), max_size)
+    }
+
+    /// What the fetch does when a response is done: insert, then `update_awaiting_consumers`.
+    async fn finish(cache: &HttpCache, request: &Request, response: &Response) {
+        cache.store(request, response).await;
+        cache.update_awaiting_consumers(request, response).await;
+    }
+
+    async fn flush(cache: &StdArc<HttpCache>) {
+        let cache = cache.clone();
+        tokio::task::spawn_blocking(move || cache.flush_to_disk())
+            .await
+            .unwrap();
+    }
+
+    async fn wait_for_row(disk: &DiskCache, key: &CacheKey) -> bool {
+        for _ in 0..200 {
+            if disk.has_row(key).await {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        false
+    }
+
+    const PUBLIC: &[(&str, &str)] = &[
+        ("cache-control", "public, max-age=3600"),
+        ("etag", "\"abc\""),
+    ];
+
+    #[tokio::test]
+    async fn insert_without_eviction_reaches_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = disk(&dir, 1 << 20);
+        let cache = StdArc::new(HttpCache::with_disk_for_test(disk.clone()));
+        let (request, url) = request("https://example.com/a.css");
+        finish(&cache, &request, &response(&url, PUBLIC, 100)).await;
+        assert_eq!(cache.len(), 1, "nothing was evicted");
+        assert!(wait_for_row(&disk, &CacheKey::from_url(url)).await);
+    }
+
+    #[tokio::test]
+    async fn exit_flushes_entries_not_yet_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = disk(&dir, 1 << 20);
+        let cache = StdArc::new(HttpCache::with_disk_for_test(disk.clone()));
+        let (request, url) = request("https://example.com/b.js");
+        // Inserted, but the end of the fetch never ran.
+        cache.store(&request, &response(&url, PUBLIC, 100)).await;
+        let key = CacheKey::from_url(url);
+        assert!(!disk.has_row(&key).await);
+        flush(&cache).await;
+        assert!(disk.has_row(&key).await);
+    }
+
+    #[tokio::test]
+    async fn private_and_set_cookie_responses_never_reach_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = disk(&dir, 1 << 20);
+        let cache = StdArc::new(HttpCache::with_disk_for_test(disk.clone()));
+        let cases: [(&str, &[(&str, &str)]); 4] = [
+            (
+                "https://example.com/private",
+                &[
+                    ("cache-control", "private, max-age=3600"),
+                    ("etag", "\"p\""),
+                ],
+            ),
+            (
+                "https://example.com/cookie",
+                &[
+                    ("cache-control", "public, max-age=3600"),
+                    ("set-cookie", "a=b"),
+                ],
+            ),
+            (
+                "https://example.com/nostore",
+                &[("cache-control", "no-store"), ("etag", "\"n\"")],
+            ),
+            ("https://example.com/public", PUBLIC),
+        ];
+        for (url, headers) in cases {
+            let (request, url) = request(url);
+            finish(&cache, &request, &response(&url, headers, 50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        flush(&cache).await;
+        let has = |u: &str| CacheKey::from_url(ServoUrl::parse(u).unwrap());
+        assert!(
+            disk.has_row(&has("https://example.com/public")).await,
+            "control: the public one is stored"
+        );
+        assert!(!disk.has_row(&has("https://example.com/private")).await);
+        assert!(!disk.has_row(&has("https://example.com/cookie")).await);
+        assert!(!disk.has_row(&has("https://example.com/nostore")).await);
+    }
+
+    #[tokio::test]
+    async fn a_read_keeps_the_row_and_the_validators() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = disk(&dir, 1 << 20);
+        let first = StdArc::new(HttpCache::with_disk_for_test(disk.clone()));
+        let (request, url) = request("https://example.com/c.css");
+        // max-age=0: stale at once, with validators.
+        let stale: &[(&str, &str)] = &[
+            ("cache-control", "max-age=0"),
+            ("etag", "\"v1\""),
+            ("last-modified", "Wed, 21 Oct 2015 07:28:00 GMT"),
+        ];
+        finish(&first, &request, &response(&url, stale, 10)).await;
+        let key = CacheKey::from_url(url);
+        assert!(wait_for_row(&disk, &key).await);
+
+        // A second, empty memory cache over the same disk: the read comes from disk.
+        let second = HttpCache::with_disk_for_test(disk.clone());
+        let CachedResourcesOrGuard::Value(resources) = second.get_or_guard(key.clone()).await
+        else {
+            panic!("the entry was not read back from disk");
+        };
+        let mut done_chan = None;
+        let cached = construct_response(&request, &mut done_chan, &resources).expect("a response");
+        assert_eq!(
+            cached.validation_status,
+            ValidationStatus::Stale {
+                revalidate_in_background: false
+            },
+            "a stale disk entry is revalidated"
+        );
+        assert_eq!(cached.response.headers.get(header::ETAG).unwrap(), "\"v1\"");
+        assert!(cached.response.headers.contains_key(header::LAST_MODIFIED));
+        drop(resources);
+        assert!(disk.has_row(&key).await, "the read must not delete the row");
+    }
+
+    #[tokio::test]
+    async fn the_size_bound_holds() {
+        let dir = tempfile::tempdir().unwrap();
+        let bound = 3000;
+        let disk = disk(&dir, bound);
+        let cache = StdArc::new(HttpCache::with_disk_for_test(disk.clone()));
+        let mut last = None;
+        for i in 0..5 {
+            let (request, url) = request(&format!("https://example.com/big{i}"));
+            finish(&cache, &request, &response(&url, PUBLIC, 1000)).await;
+            last = Some(CacheKey::from_url(url));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        flush(&cache).await;
+        assert!(disk.has_row(&last.unwrap()).await, "the newest is kept");
+        let total = disk.total_size().await;
+        assert!(
+            total > 0 && total <= bound,
+            "disk size {total} over {bound}"
+        );
+    }
+
+    /// A private cache is the one that never gets a disk to drain to, and a public one has none
+    /// either when its disk cache could not be opened. Memory pressure must still give the memory
+    /// back, so the entries are dropped rather than kept.
+    #[tokio::test]
+    async fn memory_pressure_eviction_shrinks_a_cache_with_no_disk() {
+        let cache = HttpCache::new(HttpCacheAssignment::Private);
+        assert!(cache.disk_cache.is_none());
+        for i in 0..3 {
+            let (request, url) = request(&format!("https://example.com/{i}"));
+            cache.store(&request, &response(&url, PUBLIC, 100)).await;
+        }
+        assert_eq!(cache.len(), 3);
+
+        cache.evict_for_memory_pressure().await;
+        assert_eq!(cache.len(), 0, "the memory is given back");
+    }
+
+    #[tokio::test]
+    async fn memory_pressure_eviction_drains_a_cache_that_has_a_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let disk = disk(&dir, 1 << 20);
+        let cache = HttpCache::with_disk_for_test(disk.clone());
+        let (request, url) = request("https://example.com/d.css");
+        cache.store(&request, &response(&url, PUBLIC, 100)).await;
+        assert_eq!(cache.len(), 1);
+
+        cache.evict_for_memory_pressure().await;
+        assert_eq!(cache.len(), 0, "the memory is given back");
+        assert!(wait_for_row(&disk, &CacheKey::from_url(url)).await);
     }
 }

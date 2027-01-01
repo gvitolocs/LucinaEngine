@@ -9,8 +9,10 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufReader};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Weak};
 use std::thread;
+use std::time::Duration;
 
 use cookie::Cookie;
 use embedder_traits::GenericEmbedderProxy;
@@ -162,6 +164,7 @@ pub fn new_core_resource_thread(
                 ca_certificates,
                 ignore_certificate_errors,
                 cancellation_listeners: Default::default(),
+                profile_saver: None,
             };
 
             mem_profiler_chan.run_with_memory_reporting(
@@ -191,6 +194,77 @@ struct ResourceChannelManager {
     ca_certificates: CACertificates<'static>,
     ignore_certificate_errors: bool,
     cancellation_listeners: FxHashMap<RequestId, Weak<CancellationListener>>,
+    /// LucinaNet: the periodic saver of the profile files, stopped on Exit.
+    profile_saver: Option<ProfileSaverHandle>,
+}
+
+/// LucinaNet: Servo wrote auth_cache.json, cookie_jar.json and hsts_list.json only on Exit, so a
+/// power cut lost everything since startup. This thread writes them every 30 s (Chromium's
+/// cookie commit interval, kCommitInterval) while the resource thread runs.
+struct ProfileSaverHandle {
+    stop: Arc<AtomicBool>,
+    join: thread::JoinHandle<()>,
+}
+
+/// Writes `value` to `filename` only when its serialized JSON differs from the last write.
+fn save_json_if_changed<T: Serialize>(
+    value: &T,
+    config_dir: &Path,
+    filename: &str,
+    last_written: &mut Option<String>,
+) {
+    let Ok(json) = serde_json::to_string_pretty(value) else {
+        return;
+    };
+    if last_written.as_deref() != Some(json.as_str()) {
+        servo_base::write_json_to_file(value, config_dir, filename);
+        *last_written = Some(json);
+    }
+}
+
+fn spawn_profile_saver(config_dir: PathBuf, http_state: Arc<HttpState>) -> ProfileSaverHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = stop.clone();
+    let join = thread::Builder::new()
+        .name("ProfileSaver".to_owned())
+        .spawn(move || {
+            const COMMIT_INTERVAL: Duration = Duration::from_secs(30);
+            let mut last_auth_cache = None;
+            let mut last_cookie_jar = None;
+            let mut last_hsts_list = None;
+            while !thread_stop.load(Ordering::Relaxed) {
+                // Sleep in one-second steps so Exit stops the thread promptly.
+                let mut waited = Duration::ZERO;
+                while waited < COMMIT_INTERVAL && !thread_stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_secs(1));
+                    waited += Duration::from_secs(1);
+                }
+                if thread_stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                // One lock at a time, each released before the next is taken.
+                save_json_if_changed(
+                    &*http_state.auth_cache.read(),
+                    &config_dir,
+                    "auth_cache.json",
+                    &mut last_auth_cache,
+                );
+                save_json_if_changed(
+                    &*http_state.cookie_jar.read(),
+                    &config_dir,
+                    "cookie_jar.json",
+                    &mut last_cookie_jar,
+                );
+                save_json_if_changed(
+                    &*http_state.hsts_list.read(),
+                    &config_dir,
+                    "hsts_list.json",
+                    &mut last_hsts_list,
+                );
+            }
+        })
+        .expect("Thread spawning failed");
+    ProfileSaverHandle { stop, join }
 }
 
 /// This returns a tuple HttpState and a private HttpState.
@@ -206,9 +280,14 @@ fn create_http_states(
     let hsts_list = config_dir
         .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "hsts_list.json").ok())
         .unwrap_or_default();
-    let cookie_jar = config_dir
+    let mut cookie_jar = config_dir
         .and_then(|config_dir| servo_base::read_json_from_file(config_dir, "cookie_jar.json").ok())
         .unwrap_or_else(|| CookieStorage::new(150));
+    // LucinaNet: Chromium does not restore session-only cookies into a fresh startup
+    // session, and restoring them across restarts breaks AU SAML / MitID / Entra ID
+    // logins with stale-session "Restart login" errors. See
+    // `CookieStorage::retain_persistent_cookies`.
+    cookie_jar.retain_persistent_cookies();
 
     let override_manager = CertificateErrorOverrideManager::new();
     let http_state = HttpState {
@@ -265,6 +344,15 @@ impl ResourceChannelManager {
             self.ignore_certificate_errors,
             embedder_proxy,
         );
+
+        // LucinaNet: save the public state's profile files while running; the private state is
+        // never written, as in Servo.
+        if let Some(config_dir) = self.config_dir.clone() {
+            self.profile_saver = Some(spawn_profile_saver(
+                config_dir,
+                Arc::clone(&public_http_state),
+            ));
+        }
 
         let mut rx_set = GenericReceiverSet::new();
         let private_id = rx_set.add(private_receiver);
@@ -394,6 +482,8 @@ impl ResourceChannelManager {
         protocols: Arc<ProtocolRegistry>,
     ) -> bool {
         match msg {
+            CoreResourceMsg::Preconnect(url) => http_state.client.preconnect(url.as_url()),
+            CoreResourceMsg::DnsPrefetch(url) => http_state.client.dns_prefetch(url.as_url()),
             CoreResourceMsg::Fetch(request_builder, channels) => match channels {
                 FetchChannels::ResponseMsg(sender) => {
                     let cancellation_listener =
@@ -574,6 +664,11 @@ impl ResourceChannelManager {
             },
             CoreResourceMsg::EmbedderClearCookies(operation_id) => {
                 http_state.cookie_jar.write().clear_storage(None);
+                // A certificate exception is a decision about one server, not about a certificate: it
+                // goes with the site data the embedder is clearing. `http_state` is whichever store this
+                // message was routed to, so clearing in a private session takes the private exceptions
+                // and leaves the public ones; the two stores never share an exception.
+                http_state.override_manager.clear_exceptions();
                 http_state
                     .embedder_proxy
                     .send(NetToEmbedderMsg::EmbedderCookieOperationResponse(
@@ -650,6 +745,11 @@ impl ResourceChannelManager {
                 sender.send_or_ignore(total);
             },
             CoreResourceMsg::Exit(sender) => {
+                // LucinaNet: stop the periodic saver first, so no write happens after Exit's.
+                if let Some(saver) = self.profile_saver.take() {
+                    saver.stop.store(true, Ordering::Relaxed);
+                    let _ = saver.join.join();
+                }
                 if let Some(ref config_dir) = self.config_dir {
                     let auth_cache = http_state.auth_cache.read();
                     servo_base::write_json_to_file(&*auth_cache, config_dir, "auth_cache.json");
@@ -658,6 +758,8 @@ impl ResourceChannelManager {
                     let hsts = http_state.hsts_list.read();
                     servo_base::write_json_to_file(&*hsts, config_dir, "hsts_list.json");
                 }
+                // LucinaNet: finished responses not on disk yet (nothing is evicted in a normal session).
+                http_state.http_cache.flush_to_disk();
                 self.resource_manager.exit();
 
                 let _ = sender.send(());
@@ -670,10 +772,16 @@ impl ResourceChannelManager {
                     let _ = sender.send(());
                 })
             },
+            CoreResourceMsg::EvictIdleCache => {
+                let http_state = http_state.clone();
+                spawn_task(async move {
+                    http_state.http_cache.evict_for_memory_pressure().await;
+                })
+            },
             // Ignore these messages as they are only sent on very specific channels.
-            CoreResourceMsg::CollectMemoryReport(_) |
-            CoreResourceMsg::RevokeTokenForFile(..) |
-            CoreResourceMsg::RefreshTokenForFile(..) => {},
+            CoreResourceMsg::CollectMemoryReport(_)
+            | CoreResourceMsg::RevokeTokenForFile(..)
+            | CoreResourceMsg::RefreshTokenForFile(..) => {},
         }
         true
     }

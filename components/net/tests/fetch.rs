@@ -52,9 +52,9 @@ use uuid::Uuid;
 
 use crate::http_loader::{devtools_response_with_body, expect_devtools_http_request};
 use crate::{
-    DEFAULT_USER_AGENT, create_generic_embedder_proxy, create_generic_embedder_proxy_and_receiver,
-    create_http_state, fetch, fetch_with_context, fetch_with_cors_cache, make_body, make_server,
-    make_ssl_server, mock_origin, new_fetch_context,
+    DEFAULT_USER_AGENT, allow_server_certificate, create_generic_embedder_proxy,
+    create_generic_embedder_proxy_and_receiver, create_http_state, fetch, fetch_with_context,
+    fetch_with_cors_cache, make_body, make_server, make_ssl_server, mock_origin, new_fetch_context,
 };
 
 // TODO write a struct that impls Handler for storing test values
@@ -330,8 +330,8 @@ fn test_cors_preflight_fetch() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -402,8 +402,8 @@ fn test_cors_preflight_cache_fetch() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -477,8 +477,8 @@ fn test_cors_preflight_fetch_network_error() {
     let handler =
         move |request: HyperRequest<Incoming>,
               response: &mut HyperResponse<BoxBody<Bytes, hyper::Error>>| {
-            if request.method() == Method::OPTIONS &&
-                state.clone().fetch_add(1, Ordering::SeqCst) == 0
+            if request.method() == Method::OPTIONS
+                && state.clone().fetch_add(1, Ordering::SeqCst) == 0
             {
                 assert!(
                     request
@@ -795,11 +795,9 @@ fn test_fetch_with_hsts() {
         in_flight_keep_alive_records: Default::default(),
     };
 
-    // The server certificate is self-signed, so we need to add an override
-    // so that the connection works properly.
-    for certificate in server.certificates.as_ref().unwrap().iter() {
-        context.state.override_manager.add_override(certificate);
-    }
+    // The server certificate is self-signed, so it needs an exception naming this host and port
+    // before the connection can work.
+    allow_server_certificate(&context.state.override_manager, &url, &server);
 
     {
         let mut list = context.state.hsts_list.write();
@@ -858,11 +856,9 @@ fn test_load_adds_host_to_hsts_list_when_url_is_https() {
         in_flight_keep_alive_records: Default::default(),
     };
 
-    // The server certificate is self-signed, so we need to add an override
-    // so that the connection works properly.
-    for certificate in server.certificates.as_ref().unwrap().iter() {
-        context.state.override_manager.add_override(certificate);
-    }
+    // The server certificate is self-signed, so it needs an exception naming this host and port
+    // before the connection can work.
+    allow_server_certificate(&context.state.override_manager, &url, &server);
 
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
         .method(Method::GET)
@@ -942,11 +938,9 @@ fn test_fetch_self_signed() {
         Some(NetworkError::SslValidation(..))
     ));
 
-    // The server certificate is self-signed, so we need to add an override
-    // so that the connection works properly.
-    for certificate in server.certificates.as_ref().unwrap().iter() {
-        context.state.override_manager.add_override(certificate);
-    }
+    // The server certificate is self-signed, so it needs an exception naming this host and port
+    // before the connection can work.
+    allow_server_certificate(&context.state.override_manager, &url, &server);
 
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
         .method(Method::GET)

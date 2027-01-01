@@ -291,8 +291,8 @@ fn test_contextual_context_menu_items() {
             (ContextMenuAction::Reload, true),
         ],
         ContextMenuElementInformation {
-            flags: ContextMenuElementInformationFlags::Link |
-                ContextMenuElementInformationFlags::Image,
+            flags: ContextMenuElementInformationFlags::Link
+                | ContextMenuElementInformationFlags::Image,
             link_url: Url::parse("https://nested.org").ok(),
             image_url: Url::parse("https://servo.org/nested.png").ok(),
         },
@@ -360,4 +360,44 @@ fn test_contextual_context_menu_select_all_and_copy() {
         .spin(move || clipboard_delegate.data().is_empty());
     assert_eq!(test.clipboard_delegate.data(), "abcdef");
     test.clipboard_delegate.clear(test.webview);
+}
+
+/// CO-R079 red test 1: the paste mirror image of the copy round-trip above. Nothing in this
+/// file ever pasted, so the whole chain - delegate, `GetClipboardText`, the clipboard event,
+/// `text_content` and the insert into the control - was unpinned.
+#[test]
+fn test_contextual_context_menu_paste_into_input() {
+    let test = ContextMenuTest::new(
+        "<!DOCTYPE html>\
+        <div style=\"width: 50px; height: 50px;\"><input type=\"text\"></div>",
+    );
+
+    *test.clipboard_delegate.data.borrow_mut() = "pasted".to_owned();
+
+    let context_menu = test.open_context_menu(DevicePoint::new(25.0, 25.0));
+    assert_context_menu_items(
+        &context_menu,
+        &[
+            (ContextMenuAction::Cut, false),
+            (ContextMenuAction::Copy, false),
+            (ContextMenuAction::Paste, true),
+            (ContextMenuAction::SelectAll, false),
+            (ContextMenuAction::GoBack, false),
+            (ContextMenuAction::GoForward, false),
+            (ContextMenuAction::Reload, true),
+        ],
+        ContextMenuElementInformation {
+            flags: ContextMenuElementInformationFlags::EditableText,
+            link_url: None,
+            image_url: None,
+        },
+    );
+    context_menu.select(ContextMenuAction::Paste);
+
+    let result = evaluate_javascript(
+        &test.servo_test,
+        test.webview.clone(),
+        "document.querySelector('input').value == 'pasted'",
+    );
+    assert_eq!(result, Ok(JSValue::Boolean(true)));
 }

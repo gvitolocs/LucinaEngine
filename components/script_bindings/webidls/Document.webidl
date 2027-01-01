@@ -8,7 +8,11 @@
  */
 
 // https://dom.spec.whatwg.org/#interface-document
-[Exposed=Window]
+// The HTML standard has no `HTMLDocument` interface object of its own; `window.HTMLDocument`
+// is the `Document` interface object under another name.
+// https://html.spec.whatwg.org/multipage/#htmldocument
+[Exposed=Window,
+ LegacyWindowAlias=HTMLDocument]
 interface Document : Node {
   [Throws] constructor();
   [SameObject]
@@ -193,8 +197,8 @@ partial interface Document {
   undefined captureEvents();
   undefined releaseEvents();
 
-  // Tracking issue for document.all: https://github.com/servo/servo/issues/7396
-  // readonly attribute HTMLAllCollection all;
+  [SameObject]
+  readonly attribute HTMLAllCollection all;
 };
 
 // https://fullscreen.spec.whatwg.org/#api

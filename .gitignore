@@ -66,6 +66,9 @@ Sessionx.vim
 /unminified-js
 /unminified-css
 
+# Scratch of scripts/gate-work-dirs-test.sh: throwaway git repos and worktrees, removed when the check passes
+/gate-test-tmp
+
 # Layout debugger trace files
 layout_trace*
 

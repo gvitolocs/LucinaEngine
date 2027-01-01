@@ -944,10 +944,10 @@ fn allow_devtools_client(stream: &mut TcpStream, embedder: &EmbedderProxy, token
     stream.set_read_timeout(Some(timeout)).unwrap();
     let peek = stream.peek(&mut buf);
     stream.set_read_timeout(None).unwrap();
-    if let Ok(len) = peek &&
-        len == buf.len() &&
-        let Ok(s) = std::str::from_utf8(&buf) &&
-        s == token
+    if let Ok(len) = peek
+        && len == buf.len()
+        && let Ok(s) = std::str::from_utf8(&buf)
+        && s == token
     {
         // Consume the message as it was relevant to us.
         let _ = stream.read_exact(&mut buf);
@@ -1151,9 +1151,9 @@ fn table_descriptor(
 
     // "We need to load sub-properties as well to render the table in a nice way."
     // Firefox only goes one level deep.
-    if load_sub_properties &&
-        let Some(sub_properties) = console_table_items(registry, value, false) &&
-        let Some(grip_object) = grip.as_object_mut()
+    if load_sub_properties
+        && let Some(sub_properties) = console_table_items(registry, value, false)
+        && let Some(grip_object) = grip.as_object_mut()
     {
         grip_object.insert("ownProperties".to_owned(), Value::Object(sub_properties));
     }

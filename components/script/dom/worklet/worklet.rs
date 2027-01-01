@@ -55,9 +55,12 @@ use crate::dom::window::Window;
 use crate::dom::workletglobalscope::{
     WorkletGlobalScope, WorkletGlobalScopeInit, WorkletGlobalScopeType,
 };
+use crate::engine::edge_wrap::engine_turn;
 use crate::messaging::{CommonScriptMsg, MainThreadScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
-use crate::runtime::script_runtime::{IntroductionType, Runtime, ScriptThreadEventCategory};
+use crate::runtime::script_runtime::{
+    IntroductionType, Runtime, SCRIPT_THREAD_STACK_SIZE, ScriptThreadEventCategory,
+};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_source::TaskSourceName;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
@@ -572,6 +575,7 @@ impl WorkletThread {
         let control_sender_clone = control_sender.clone();
         let _ = thread::Builder::new()
             .name(format!("Worklet#{thread_index}"))
+            .stack_size(SCRIPT_THREAD_STACK_SIZE)
             .spawn(move || {
                 // TODO: add a new IN_WORKLET thread state?
                 // TODO: set interrupt handler?
@@ -606,10 +610,17 @@ impl WorkletThread {
         loop {
             // The handler for data messages
             let message = self.role.receiver.recv().unwrap();
+            // LucinaNet (LN-C051): every step of an iteration that may enter the engine is an
+            // engine turn (`edge_wrap::engine_turn`): the task, the control messages and their
+            // microtasks, and each collection (the memory probe too). A refused turn (a poisoned
+            // context with nothing left to re-raise) ends this worklet thread; each turn re-raises
+            // after it, in this pure Rust frame, so no collection starts over a waiting panic.
             match message {
                 // The whole point of this thread pool is to perform tasks!
                 WorkletData::Task(id, task) => {
-                    self.perform_a_worklet_task(cx, id, task);
+                    if engine_turn(|| self.perform_a_worklet_task(cx, id, task)).is_err() {
+                        return;
+                    }
                 },
                 // To start swapping roles, get ready to perform an atomic swap,
                 // and block waiting for the other end to finish it.
@@ -646,20 +657,23 @@ impl WorkletThread {
             // otherwise if there are outstanding control messages,
             // try to become the cold backup.
             if self.role.is_cold_backup {
-                if let Some(control) = self.control_buffer.take() {
-                    self.process_control(control, cx);
-                }
-                while let Ok(control) = self.control_receiver.try_recv() {
-                    self.process_control(control, cx);
-                }
+                let controls = engine_turn(|| {
+                    if let Some(control) = self.control_buffer.take() {
+                        self.process_control(control, cx);
+                    }
+                    while let Ok(control) = self.control_receiver.try_recv() {
+                        self.process_control(control, cx);
+                    }
 
-                for worklet_global_scope in self.global_scopes.values() {
-                    worklet_global_scope.perform_a_microtask_checkpoint(cx);
+                    for worklet_global_scope in self.global_scopes.values() {
+                        worklet_global_scope.perform_a_microtask_checkpoint(cx);
+                    }
+                });
+                if controls.is_err() || engine_turn(|| self.gc(cx)).is_err() {
+                    return;
                 }
-
-                self.gc(cx);
-            } else if self.control_buffer.is_none() &&
-                let Ok(control) = self.control_receiver.try_recv()
+            } else if self.control_buffer.is_none()
+                && let Ok(control) = self.control_receiver.try_recv()
             {
                 self.control_buffer = Some(control);
                 let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
@@ -668,15 +682,20 @@ impl WorkletThread {
             // If we are tight on memory, and we're a backup then perform a gc.
             // If we are tight on memory, and we're the primary then try to become the hot backup.
             // Hopefully this happens soon!
-            if self.current_memory_usage() > self.gc_threshold {
-                if self.role.is_hot_backup || self.role.is_cold_backup {
-                    self.should_gc = false;
-                    self.gc(cx);
-                } else if !self.should_gc {
-                    self.should_gc = true;
-                    let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
-                    let _ = self.hot_backup_sender.send(msg);
+            let memory = engine_turn(|| {
+                if self.current_memory_usage() > self.gc_threshold {
+                    if self.role.is_hot_backup || self.role.is_cold_backup {
+                        self.should_gc = false;
+                        self.gc(cx);
+                    } else if !self.should_gc {
+                        self.should_gc = true;
+                        let msg = WorkletData::StartSwapRoles(self.role.sender.clone());
+                        let _ = self.hot_backup_sender.send(msg);
+                    }
                 }
+            });
+            if memory.is_err() {
+                return;
             }
         }
     }
@@ -943,8 +962,8 @@ impl WorkletThread {
                 )
             },
             WorkletControl::Common(worklet_id, script_msg) => {
-                if let CommonScriptMsg::Task(_, task, _, _) = script_msg &&
-                    let Some(global) = self.global_scopes.get(&worklet_id)
+                if let CommonScriptMsg::Task(_, task, _, _) = script_msg
+                    && let Some(global) = self.global_scopes.get(&worklet_id)
                 {
                     let mut realm = enter_auto_realm(cx, global.upcast::<GlobalScope>());
                     let cx = &mut realm;

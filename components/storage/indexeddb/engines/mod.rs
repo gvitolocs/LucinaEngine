@@ -10,9 +10,10 @@ use storage_traits::indexeddb::{
     AsyncOperation, CreateObjectResult, IndexedDBIndex, IndexedDBTxnMode, KeyPath,
 };
 
-pub use self::sqlite::SqliteEngine;
+pub use self::redb::{IdbError, RedbEngine};
 
-mod sqlite;
+mod encoding;
+mod redb;
 
 #[derive(MallocSizeOf)]
 pub struct KvsOperation {

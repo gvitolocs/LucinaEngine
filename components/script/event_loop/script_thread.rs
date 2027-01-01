@@ -44,9 +44,10 @@ use devtools_traits::{
 };
 use embedder_traits::user_contents::{UserContentManagerId, UserContents, UserScript};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FocusSequenceNumber,
-    InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionActionType,
-    ViewportDetails, WebDriverScriptCommand,
+    EmbedderControlId, EmbedderControlResponse, EmbedderMsg, FindScrollAck, FindScrollId,
+    FocusSequenceNumber, InputEventOutcome, JavaScriptEvaluationError, JavaScriptEvaluationId,
+    LoadStatus, MediaSessionActionType, PageText, PageTextId, TextRunRange, ViewportDetails,
+    WebDriverScriptCommand,
 };
 use encoding_rs::Encoding;
 use fonts::{FontContext, SystemFontServiceProxy, WebFontLoadEvent};
@@ -66,7 +67,7 @@ use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::image_cache::{ImageCacheFactory, ImageCacheResponseMessage};
 use net_traits::pub_domains::is_same_site;
-use net_traits::request::{Referrer, RequestId};
+use net_traits::request::{Referrer, RequestBuilder, RequestId};
 use net_traits::response::ResponseInit;
 use net_traits::{
     FetchMetadata, FetchResponseMsg, Metadata, NetworkError, ResourceFetchTiming, ResourceThreads,
@@ -89,8 +90,8 @@ use servo_arc::Arc as ServoArc;
 use servo_base::cross_process_instant::CrossProcessInstant;
 use servo_base::generic_channel::GenericSender;
 use servo_base::id::{
-    BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespace, ScriptEventLoopId,
-    ServiceWorkerId, WebViewId, WorkerId,
+    BrowsingContextId, HistoryStateId, PipelineId, PipelineNamespace,
+    ScriptEventLoopId, ServiceWorkerId, WebViewId, WorkerId,
 };
 use servo_base::threadboost::{BoostAffinity, ThreadPriority};
 use servo_base::{Epoch, generic_channel};
@@ -134,6 +135,7 @@ use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::refcounted::{LivePromiseReferences, Trusted};
 use crate::dom::bindings::root::{Dom, DomRoot};
 use crate::dom::bindings::str::DOMString;
+use crate::dom::characterdata::CharacterData;
 use crate::dom::csp::{CspReporting, GlobalCspReporting, Violation};
 use crate::dom::customelementregistry::{
     CallbackReaction, CustomElementDefinition, CustomElementReactionStack,
@@ -143,9 +145,15 @@ use crate::dom::document::{
     AbortReason, Document, HasBrowsingContext, IsHTMLDocument, RenderingUpdateReason,
 };
 use crate::dom::element::Element;
+use crate::dom::globalscope::auto_close_worker::{
+    DedicatedWorkerRegistry, SharedAutoCloseWorker,
+};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmliframeelement::{HTMLIFrameElement, IframeContext, ProcessingMode};
+use crate::dom::node::findscroll::scroll_match_into_view;
+use crate::dom::node::findtarget::{IdMint, PageTextHandles, validate_range};
 use crate::dom::node::focus::FocusTrigger;
+use crate::dom::node::pagetext::collect_page_text;
 use crate::dom::node::{Node, NodeTraits};
 use crate::dom::servoparser::{ParserContext, ServoParser};
 #[cfg(feature = "devtools")]
@@ -155,6 +163,7 @@ use crate::dom::types::SharedWorker;
 use crate::dom::webgpu::identityhub::IdentityHub;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::{CreatorBrowsingContextInfo, WindowProxy};
+use crate::engine::edge_wrap::{engine_turn, nested_entry_allowed};
 #[cfg(feature = "devtools")]
 use crate::event_loop::devtools::{self, DevtoolsState};
 use crate::event_loop::document_collection::DocumentCollection;
@@ -173,7 +182,8 @@ use crate::navigation::{InProgressLoad, NavigationListener};
 use crate::realms::enter_auto_realm;
 use crate::runtime::job_queue::{MicrotaskRunnable, job_queue_microtask_checkpoint};
 use crate::runtime::script_runtime::{
-    IntroductionType, Runtime, ScriptThreadEventCategory, ThreadSafeJSContext, get_reports,
+    IntroductionType, Runtime, SCRIPT_THREAD_STACK_SIZE, ScriptThreadEventCategory,
+    ThreadSafeJSContext, get_reports,
 };
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
@@ -276,6 +286,27 @@ impl Default for SharedRwLocks {
     }
 }
 
+/// The [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag):
+/// true while the user agent is under remote control, false otherwise. There is one flag per
+/// browser; each script event loop mirrors it so that `navigator.webdriver` never has to reach
+/// outside of its own thread.
+#[derive(Default, JSTraceable)]
+pub(crate) struct WebDriverActiveFlag(Cell<bool>);
+
+impl WebDriverActiveFlag {
+    fn new(active: bool) -> Self {
+        Self(Cell::new(active))
+    }
+
+    fn is_active(&self) -> bool {
+        self.0.get()
+    }
+
+    fn set_active(&self, active: bool) {
+        self.0.set(active);
+    }
+}
+
 #[derive(JSTraceable)]
 // ScriptThread instances are rooted on creation, so this is okay
 #[cfg_attr(crown, expect(crown::unrooted_must_root))]
@@ -287,6 +318,8 @@ pub struct ScriptThread {
 
     /// <https://html.spec.whatwg.org/multipage/#last-render-opportunity-time>
     last_render_opportunity_time: Cell<Option<Instant>>,
+    /// LucinaEngine: a frame was requested of the renderer's refresh driver and has not come yet.
+    rendering_update_requested: Cell<bool>,
     /// State that is common to `WebView`s to be shared with all of their `Pipeline`s. Each
     /// is stored as a `Weak` and pruned lazily so that there does not need to be any
     /// management when `WebView`s are closed.
@@ -345,6 +378,17 @@ pub struct ScriptThread {
     #[no_trace]
     system_font_service: Arc<SystemFontServiceProxy>,
 
+    /// LN-C183: Every dedicated worker spawned from this thread's [`Runtime`].
+    ///
+    /// This must be declared *before* [`Self::js_runtime`], because fields are dropped in
+    /// declaration order: draining the registry closes each worker and joins its thread, freeing
+    /// its child `Runtime`, before the parent `Runtime` is dropped. A `Window` that is no longer
+    /// reachable from [`Self::documents`] would otherwise only have its workers closed by a GC
+    /// running inside `JS_DestroyContext`, after `Runtime::drop` has already asserted that it has
+    /// no live children.
+    #[no_trace]
+    dedicated_workers: DedicatedWorkerRegistry,
+
     /// The JavaScript runtime.
     js_runtime: Rc<Runtime>,
 
@@ -398,6 +442,17 @@ pub struct ScriptThread {
     #[no_trace]
     pipeline_to_node_ids: DomRefCell<FxHashMap<PipelineId, NodeIdSet>>,
 
+    /// The text nodes the last page text answer of each pipeline named, by the opaque id each run
+    /// carries, for scroll to a find match (LucinaNet). Replaced by every new page text request of
+    /// the pipeline, dropped when the pipeline exits and when this script thread does. The nodes
+    /// are traced, so an entry never dangles; whether a node still has the text is checked on
+    /// every use.
+    page_text_handles: DomRefCell<PageTextHandles<PipelineId, Dom<Node>>>,
+
+    /// Mints the ids of `page_text_handles`: a counter, never an address.
+    #[no_trace]
+    page_text_node_ids: IdMint,
+
     /// Code is running as a consequence of a user interaction
     is_user_interacting: Rc<Cell<bool>>,
 
@@ -438,6 +493,10 @@ pub struct ScriptThread {
 
     /// Whether the network is considered to be online as reported by the embedder.
     online: Cell<bool>,
+
+    /// Whether the browser is under remote control, as reported by the embedder or by
+    /// this engine's own WebDriver server.
+    webdriver_active: WebDriverActiveFlag,
 }
 
 struct BHMExitSignal {
@@ -454,11 +513,21 @@ impl BackgroundHangMonitorExitSignal for BHMExitSignal {
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn interrupt_callback(_cx: *mut UnsafeJSContext) -> bool {
-    let res = ScriptThread::can_continue_running();
-    if !res {
-        ScriptThread::prepare_for_shutdown();
-    }
-    res
+    // LucinaNet (LN-C051): the engine calls this at interrupt checks, which can land inside a
+    // task that holds a borrow of the thread state (the interrupt reads it through `RefCell`s),
+    // so a borrow conflict would panic with engine frames underneath this hook. `false` is the
+    // answer that stops the script, which is what a poisoned thread must do.
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let res = ScriptThread::can_continue_running();
+            if !res {
+                ScriptThread::prepare_for_shutdown();
+            }
+            res
+        })()
+    });
+    wrap_result
 }
 
 /// In the event of thread panic, all data on the stack runs its destructor. However, there
@@ -482,9 +551,7 @@ impl<'a> ScriptMemoryFailsafe<'a> {
 impl Drop for ScriptMemoryFailsafe<'_> {
     fn drop(&mut self) {
         if let Some(owner) = self.owner {
-            for (_, document) in owner.documents.borrow().iter() {
-                document.window().clear_js_runtime_for_script_deallocation();
-            }
+            owner.drain_dedicated_workers_without_script();
         }
     }
 }
@@ -503,7 +570,7 @@ impl ScriptThreadFactory for ScriptThread {
         let script_thread_id = state.id;
         thread::Builder::new()
             .name(format!("Script#{script_thread_id}"))
-            .stack_size(8 * 1024 * 1024) // 8 MiB stack to be consistent with other browsers.
+            .stack_size(SCRIPT_THREAD_STACK_SIZE)
             .spawn(move || {
                 profile_traits::debug_event!(
                     "ScriptThread::spawned",
@@ -571,6 +638,28 @@ impl ScriptThread {
         })
     }
 
+    /// LN-C183: Take ownership of a dedicated worker spawned from this thread's [`Runtime`],
+    /// so that it is closed and joined before that `Runtime` is dropped.
+    ///
+    /// A no-op when there is no current [`ScriptThread`], which can only happen outside of the
+    /// event loop, where no worker can have been spawned from this thread's runtime anyway.
+    pub(crate) fn register_dedicated_worker(worker: SharedAutoCloseWorker) {
+        with_optional_script_thread(|script_thread| {
+            if let Some(script_thread) = script_thread {
+                script_thread.dedicated_workers.register(worker);
+            }
+        })
+    }
+
+    /// LN-C183: Drop the registry slots of workers that have already been closed.
+    pub(crate) fn prune_dedicated_workers() {
+        with_optional_script_thread(|script_thread| {
+            if let Some(script_thread) = script_thread {
+                script_thread.dedicated_workers.prune();
+            }
+        })
+    }
+
     pub(crate) fn can_continue_running() -> bool {
         with_script_thread(|script_thread| script_thread.can_continue_running_inner())
     }
@@ -597,8 +686,14 @@ impl ScriptThread {
             if !script_thread.can_continue_running_inner() {
                 return false;
             }
+            // LucinaNet (LN-C051): a nested pump (synchronous XHR) runs with engine frames below
+            // it, so it never re-raises: it stops pumping once the thread is poisoned or a panic
+            // waits, before and after the task, and the enclosing turn re-raises.
+            if !nested_entry_allowed() {
+                return false;
+            }
             script_thread.handle_msg_from_script(cx, MainThreadScriptMsg::Common(msg));
-            true
+            nested_entry_allowed()
         })
     }
 
@@ -980,6 +1075,7 @@ impl ScriptThread {
                     webview_states: Default::default(),
                     documents: DomRefCell::new(DocumentCollection::default()),
                     last_render_opportunity_time: Default::default(),
+                    rendering_update_requested: Default::default(),
                     window_proxies: Default::default(),
                     incomplete_loads: DomRefCell::new(vec![]),
                     incomplete_parser_contexts: IncompleteParserContexts(RefCell::new(vec![])),
@@ -992,6 +1088,7 @@ impl ScriptThread {
                     background_hang_monitor,
                     closing,
                     timer_scheduler: Default::default(),
+                    dedicated_workers: DedicatedWorkerRegistry::new(),
                     js_runtime: Rc::new(runtime),
                     mutation_observers: Default::default(),
                     system_font_service: Arc::new(state.system_font_service.to_proxy()),
@@ -1011,6 +1108,8 @@ impl ScriptThread {
                     user_contents_for_manager_id: RefCell::new(user_contents_for_manager_id),
                     player_context: state.player_context,
                     pipeline_to_node_ids: Default::default(),
+                    page_text_handles: Default::default(),
+                    page_text_node_ids: Default::default(),
                     is_user_interacting: Rc::new(Cell::new(false)),
                     #[cfg(feature = "webgpu")]
                     gpu_id_hub,
@@ -1026,6 +1125,7 @@ impl ScriptThread {
                     #[cfg(feature = "devtools")]
                     devtools_state: Default::default(),
                     online: state.online.into(),
+                    webdriver_active: WebDriverActiveFlag::new(state.webdriver_active),
                 }
             }),
             cx,
@@ -1060,6 +1160,32 @@ impl ScriptThread {
             debug!("Running script thread.");
         }
         debug!("Stopped script thread.");
+
+        // LN-C180: the loop ends on `ExitScriptThread` *and* on every `engine_turn` poison break,
+        // and only the first of those runs `handle_exit_script_thread_msg`. A document left in
+        // `documents` keeps its dedicated workers' child runtimes alive, and the caller then
+        // neuters the memory failsafe and drops this thread's `Runtime`, which panics with
+        // "This runtime still has live children." Drain them here, and without entering the
+        // engine: the context may be the very one that was poisoned.
+        self.drain_dedicated_workers_without_script();
+    }
+
+    /// LN-C180: Drop every remaining document's dedicated workers and its JS runtime without
+    /// running any script. This is the shutdown path for a loop that ended for a reason other
+    /// than `ExitScriptThread`, and a no-op once a clean exit has removed every document.
+    fn drain_dedicated_workers_without_script(&self) {
+        // Collect before draining: dropping an `AutoCloseWorker` joins its thread, and holding
+        // the collection's borrow across that would let a re-entrant borrow panic.
+        let documents: Vec<DomRoot<Document>> =
+            self.documents.borrow().iter().map(|(_, document)| document).collect();
+        for document in documents {
+            document.window().clear_js_runtime_for_script_deallocation();
+        }
+
+        // LN-C183: a worker whose `Window` left `documents` is only reachable from the registry,
+        // which is dropped before this thread's `Runtime` regardless. Closing it here keeps the
+        // shutdown deterministic instead of waiting for the drop.
+        self.dedicated_workers.drain();
     }
 
     /// Process input events as part of a "update the rendering task".
@@ -1112,6 +1238,7 @@ impl ScriptThread {
     /// Returns true if any reflows produced a new display list.
     pub(crate) fn update_the_rendering(&self, cx: &mut JSContext) -> bool {
         self.last_render_opportunity_time.set(Some(Instant::now()));
+        self.rendering_update_requested.set(false);
         self.cancel_scheduled_update_the_rendering();
         self.needs_rendering_update.store(false, Ordering::Relaxed);
 
@@ -1315,10 +1442,10 @@ impl ScriptThread {
             .iter()
             .any(|(_, document)| document.needs_rendering_update(no_gc));
         let running_animations = self.documents.borrow().iter().any(|(_, document)| {
-            document.is_fully_active() &&
-                !document.window().throttled() &&
-                (document.animation_manager().running_animation_count() != 0 ||
-                    document.has_active_request_animation_frame_callbacks())
+            document.is_fully_active()
+                && !document.window().throttled()
+                && (document.animation_manager().running_animation_count() != 0
+                    || document.has_active_request_animation_frame_callbacks())
         });
 
         // If we are not running animations and no rendering update is
@@ -1328,40 +1455,55 @@ impl ScriptThread {
             return;
         }
 
-        // If animations are running and a reflow in this event loop iteration
-        // produced a display list, rely on the renderer to inform us of the
-        // next animation tick / rendering opportunity.
-        if running_animations && built_any_display_lists {
-            return;
+        // LucinaEngine: frames come from the renderer's refresh driver, on the display's vsync. While
+        // animations or rAF callbacks run it ticks this thread every frame, whether this turn built a
+        // display list or not; otherwise one frame is requested for the webviews whose documents
+        // need a rendering update (or have input to process). Only documents
+        // `update_the_rendering` will actually process count: it skips the render-blocked ones and
+        // those waiting on canvas image updates, and a throttled (hidden) one runs no frames, so
+        // their state would keep re-requesting frames that change nothing.
+        let mut webviews_needing_a_frame: Vec<WebViewId> = Vec::new();
+        for (_, document) in self.documents.borrow().iter() {
+            if !document.is_fully_active() ||
+                document.window().throttled() ||
+                document.is_render_blocked() ||
+                document.waiting_on_canvas_image_updates()
+            {
+                continue;
+            }
+            if document.needs_rendering_update(no_gc) ||
+                document.event_handler().has_pending_input_events()
+            {
+                let webview_id = document.webview_id();
+                if !webviews_needing_a_frame.contains(&webview_id) {
+                    webviews_needing_a_frame.push(webview_id);
+                }
+            }
         }
-
-        // There are two possibilities: rendering needs to be updated or we are
-        // scheduling a new animation tick because animations are running, but
-        // not changing the DOM. In the later case we can wait a bit longer
-        // until the next "update the rendering" call as it's more efficient to
-        // slow down rAFs that don't change the DOM.
-        //
-        // TODO: Should either of these delays be reduced to also reduce update latency?
-        let animation_delay = if running_animations && !needs_rendering_update {
-            // 30 milliseconds (33 FPS) is used here as the rendering isn't changing
-            // so it isn't a problem to slow down rAF callback calls. In addition, this allows
-            // renderer-based ticks to arrive first.
-            Duration::from_millis(30)
-        } else {
-            // 20 milliseconds (50 FPS) is used here in order to allow any renderer-based
-            // animation ticks to arrive first.
-            Duration::from_millis(20)
-        };
-
-        let time_since_last_rendering_opportunity = self
-            .last_render_opportunity_time
-            .get()
-            .map(|last_render_opportunity_time| Instant::now() - last_render_opportunity_time)
-            .unwrap_or(Duration::MAX)
-            .min(animation_delay);
-        self.schedule_update_the_rendering_timer_if_necessary(
-            animation_delay - time_since_last_rendering_opportunity,
+        let opportunity =
+            next_rendering_opportunity(running_animations, !webviews_needing_a_frame.is_empty());
+        debug!(
+            "rendering opportunity {opportunity:?}, built display lists {built_any_display_lists}, \
+             {:?} since the last",
+            self.last_render_opportunity_time
+                .get()
+                .map(|last| Instant::now() - last)
         );
+        match opportunity {
+            RenderingOpportunity::Idle => return,
+            RenderingOpportunity::RefreshDriverTicks => {},
+            RenderingOpportunity::RequestFrame => {
+                if !self.rendering_update_requested.replace(true) {
+                    for webview_id in webviews_needing_a_frame {
+                        self.paint_api.request_rendering_update(webview_id);
+                    }
+                }
+            },
+        }
+        // Not a frame timer: the refresh driver delivers the frames. This only catches a frame that
+        // never comes (a request lost with its pipeline, an animation state still in flight), so
+        // that a page cannot freeze; it is cancelled by the next rendering update.
+        self.schedule_update_the_rendering_timer_if_necessary(LOST_FRAME_WATCHDOG);
     }
 
     /// Fulfill the possibly-pending pending `document.fonts.ready` promise if
@@ -1399,11 +1541,37 @@ impl ScriptThread {
         // Receive at least one message so we don't spinloop.
         debug!("Waiting for event.");
         let fully_active = self.get_fully_active_document_ids();
-        let mut event = self.receivers.recv(
-            &self.task_queue,
-            &self.timer_scheduler.borrow(),
-            &fully_active,
-        );
+        // LucinaNet: while Brimstone wants its retained parse trees trimmed, the idle time before the next message goes to
+        // short engine slices; a message that arrives is taken first (see `lazy_trim_idle`).
+        #[cfg(feature = "brimstone")]
+        let early = {
+            let mut early = None;
+            while super::lazy_trim_idle::pending() {
+                if let Some(message) = self.receivers.try_recv(&self.task_queue, &fully_active) {
+                    early = Some(message);
+                    break;
+                }
+                // LucinaNet (LN-C051): `idle_trim` is engine code behind no shim, so the slice is a
+                // turn of its own: refused on a poisoned thread, resumed after.
+                // SAFETY: this thread's context, between tasks: no script is running.
+                match engine_turn(|| unsafe { super::lazy_trim_idle::run_slice(cx.raw_cx()) }) {
+                    Err(_) => return ControlFlow::Break(()),
+                    Ok(false) => break,
+                    Ok(true) => {},
+                }
+            }
+            early
+        };
+        #[cfg(not(feature = "brimstone"))]
+        let early = None;
+        let mut event = match early {
+            Some(message) => message,
+            None => self.receivers.recv(
+                &self.task_queue,
+                &self.timer_scheduler.borrow(),
+                &fully_active,
+            ),
+        };
 
         loop {
             debug!("Handling event: {event:?}");
@@ -1414,6 +1582,8 @@ impl ScriptThread {
                 .dispatch_completed_timers();
 
             // https://html.spec.whatwg.org/multipage/#event-loop-processing-model step 7
+            // LucinaNet (LN-C051): the two messages handled here, outside `sequential`, enter the
+            // engine too (a new pipeline, a realm and a promise for fullscreen): each is a turn.
             match event {
                 // This has to be handled before the ResizeMsg below,
                 // otherwise the page may not have been added to the
@@ -1421,16 +1591,28 @@ impl ScriptThread {
                 MixedMessage::FromConstellation(ScriptThreadMessage::SpawnPipeline(
                     new_pipeline_info,
                 )) => {
-                    self.spawn_pipeline(cx, new_pipeline_info);
+                    if engine_turn(|| self.spawn_pipeline(cx, new_pipeline_info)).is_err() {
+                        return ControlFlow::Break(());
+                    }
                 },
                 MixedMessage::FromScript(MainThreadScriptMsg::Inactive) => {
                     // An event came-in from a document that is not fully-active, it has been stored by the task-queue.
                     // Continue without adding it to "sequential".
                 },
-                MixedMessage::FromConstellation(ScriptThreadMessage::ExitFullScreen(id)) => self
-                    .profile_event(ScriptThreadEventCategory::ExitFullscreen, Some(id), || {
-                        self.handle_exit_fullscreen(cx, id);
-                    }),
+                MixedMessage::FromConstellation(ScriptThreadMessage::ExitFullScreen(id)) => {
+                    let turn = engine_turn(|| {
+                        self.profile_event(
+                            ScriptThreadEventCategory::ExitFullscreen,
+                            Some(id),
+                            || {
+                                self.handle_exit_fullscreen(cx, id);
+                            },
+                        )
+                    });
+                    if turn.is_err() {
+                        return ControlFlow::Break(());
+                    }
+                },
                 _ => {
                     sequential.push(event);
                 },
@@ -1447,36 +1629,60 @@ impl ScriptThread {
 
         debug!("Processing {} messages", sequential.len());
         for message in sequential.drain(..) {
-            let result = match message
-                .pipeline_id()
-                .and_then(|id| self.documents.borrow().find_global(id))
-            {
-                Some(global) => {
-                    let mut realm = enter_auto_realm(cx, &*global);
-                    let cx = &mut realm.current_realm();
-                    self.handle_message(cx, message)
-                },
-                None => self.handle_message(cx, message),
-            };
-
-            if result.is_break() {
-                return result;
+            // LucinaNet (LN-C051): each task is a turn. A poisoned context runs no engine code, so
+            // the gate refuses the task and the thread ends instead of turning on it; after the
+            // task (and its realm, entered inside the turn) the turn re-raises what the edge wrap
+            // caught, so the script thread unwinds into the constellation's panic handling.
+            let turn = engine_turn(|| {
+                match message
+                    .pipeline_id()
+                    .and_then(|id| self.documents.borrow().find_global(id))
+                {
+                    Some(global) => {
+                        let mut realm = enter_auto_realm(cx, &*global);
+                        let cx = &mut realm.current_realm();
+                        self.handle_message(cx, message)
+                    },
+                    None => self.handle_message(cx, message),
+                }
+            });
+            match turn {
+                Err(_) => return ControlFlow::Break(()),
+                Ok(result) if result.is_break() => return result,
+                Ok(_) => {},
             }
         }
         debug!("Done processing messages");
 
-        for (_, doc) in self.documents.borrow().iter() {
-            let window = doc.window();
-            window
-                .upcast::<GlobalScope>()
-                .perform_a_dom_garbage_collection_checkpoint();
+        // LucinaNet (LN-C051): the tail of the event loop turn enters the engine as well: the DOM
+        // GC checkpoint, then update the rendering (input, resize, scroll, animation frames,
+        // resize observers, focus and its microtask checkpoint), then the font and screenshot
+        // promises. Each is a turn, so none runs on a poisoned context and each is resumed.
+        let gc_checkpoint = engine_turn(|| {
+            for (_, doc) in self.documents.borrow().iter() {
+                let window = doc.window();
+                window
+                    .upcast::<GlobalScope>()
+                    .perform_a_dom_garbage_collection_checkpoint();
+            }
+        });
+        if gc_checkpoint.is_err() {
+            return ControlFlow::Break(());
         }
 
-        let built_any_display_lists =
-            self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx);
+        let Ok(built_any_display_lists) = engine_turn(|| {
+            self.needs_rendering_update.load(Ordering::Relaxed) && self.update_the_rendering(cx)
+        }) else {
+            return ControlFlow::Break(());
+        };
 
-        self.maybe_fulfill_font_ready_promises(cx);
-        self.maybe_resolve_pending_screenshot_readiness_requests(cx);
+        let promises = engine_turn(|| {
+            self.maybe_fulfill_font_ready_promises(cx);
+            self.maybe_resolve_pending_screenshot_readiness_requests(cx);
+        });
+        if promises.is_err() {
+            return ControlFlow::Break(());
+        }
 
         // This must happen last to detect if any change above makes a rendering update necessary.
         self.maybe_schedule_rendering_opportunity_after_ipc_message(
@@ -1735,9 +1941,9 @@ impl ScriptThread {
         };
         let task_duration = start.elapsed();
         for (doc_id, doc) in self.documents.borrow().iter() {
-            if let Some(pipeline_id) = pipeline_id &&
-                pipeline_id == doc_id &&
-                task_duration.as_nanos() > MAX_TASK_NS
+            if let Some(pipeline_id) = pipeline_id
+                && pipeline_id == doc_id
+                && task_duration.as_nanos() > MAX_TASK_NS
             {
                 if opts::get()
                     .debug
@@ -1945,6 +2151,7 @@ impl ScriptThread {
                 *self.receivers.webgpu_receiver.borrow_mut() = port.route_preserving_errors();
             },
             ScriptThreadMessage::TickAllAnimations(_webviews) => {
+                self.rendering_update_requested.set(false);
                 self.set_needs_rendering_update();
             },
             ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(pipeline_id) => {
@@ -1952,9 +2159,9 @@ impl ScriptThread {
                     document.handle_no_longer_waiting_on_asynchronous_image_updates();
                 }
             },
-            msg @ ScriptThreadMessage::SpawnPipeline(..) |
-            msg @ ScriptThreadMessage::ExitFullScreen(..) |
-            msg @ ScriptThreadMessage::ExitScriptThread => {
+            msg @ ScriptThreadMessage::SpawnPipeline(..)
+            | msg @ ScriptThreadMessage::ExitFullScreen(..)
+            | msg @ ScriptThreadMessage::ExitScriptThread => {
                 panic!("should have handled {:?} already", msg)
             },
             ScriptThreadMessage::SetScrollStates(pipeline_id, scroll_states) => {
@@ -1967,6 +2174,25 @@ impl ScriptThread {
                 script,
             ) => {
                 self.handle_evaluate_javascript(cx, webview_id, pipeline_id, evaluation_id, script);
+            },
+            ScriptThreadMessage::RequestPageText(webview_id, pipeline_id, page_text_id, limit) => {
+                self.handle_request_page_text(webview_id, pipeline_id, page_text_id, limit);
+            },
+            ScriptThreadMessage::ScrollToFindMatch(
+                webview_id,
+                pipeline_id,
+                find_scroll_id,
+                page_text_id,
+                run,
+            ) => {
+                self.handle_scroll_to_find_match(
+                    cx,
+                    webview_id,
+                    pipeline_id,
+                    find_scroll_id,
+                    page_text_id,
+                    run,
+                );
             },
             ScriptThreadMessage::SendImageKeysBatch(pipeline_id, image_keys) => {
                 if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
@@ -2026,6 +2252,9 @@ impl ScriptThread {
             },
             ScriptThreadMessage::SetNetworkOnlineState(online) => {
                 self.handle_set_network_online_state(online);
+            },
+            ScriptThreadMessage::SetWebDriverActive(active) => {
+                self.handle_set_webdriver_active(active);
             },
         }
     }
@@ -2131,6 +2360,9 @@ impl ScriptThread {
                 message,
             } => {
                 self.handle_navigation_response(cx, pipeline_id, *message);
+            },
+            MainThreadScriptMsg::NavigationBecameDownload { pipeline_id } => {
+                self.handle_navigation_became_download(pipeline_id);
             },
             MainThreadScriptMsg::WorkletLoaded(pipeline_id) => {
                 self.handle_worklet_loaded(pipeline_id)
@@ -2374,6 +2606,13 @@ impl ScriptThread {
         let mut cx = unsafe { js::context::JSContext::from_ptr(js::rust::Runtime::get().unwrap()) };
 
         while self.debugger_paused.get() {
+            // LucinaNet (LN-C051): the pause loop is a nested pump: the paused script's engine
+            // frames are below it, so it never re-raises. Once the thread is poisoned or a panic
+            // waits it stops pausing, and the enclosing turn re-raises.
+            if !nested_entry_allowed() {
+                self.debugger_paused.set(false);
+                break;
+            }
             match self.receivers.devtools_server_receiver.recv() {
                 Ok(Ok(msg)) => self.handle_msg_from_devtools(&mut cx, msg),
                 _ => {
@@ -3227,33 +3466,70 @@ impl ScriptThread {
         };
 
         if is_204_205 {
-            // If we have an existing window that is being navigated:
-            if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
-                let window_proxy = window.window_proxy();
-                // https://html.spec.whatwg.org/multipage/
-                // #navigating-across-documents:delaying-load-events-mode-2
-                if window_proxy.parent().is_some() {
-                    // The user agent must take this nested browsing context
-                    // out of the delaying load events mode
-                    // when this navigation algorithm later matures,
-                    // or when it terminates (whether due to having run all the steps,
-                    // or being canceled, or being aborted), whichever happens first.
-                    window_proxy.stop_delaying_load_events_mode();
-                }
-            }
-            self.senders
-                .pipeline_to_constellation_sender
-                .send((
-                    webview_id,
-                    pipeline_id,
-                    ScriptToConstellationMessage::AbortLoadUrl,
-                ))
-                .unwrap();
+            self.abort_navigation_load(webview_id, pipeline_id);
             return None;
         };
 
         let load = self.incomplete_loads.borrow_mut().remove(idx);
         metadata.map(|meta| self.load(cx, meta, load, origin))
+    }
+
+    /// Ends a navigation that will not make a document, keeping the current one: the
+    /// constellation drops the pending pipeline and no history entry is added.
+    fn abort_navigation_load(&self, webview_id: WebViewId, pipeline_id: PipelineId) {
+        // If we have an existing window that is being navigated:
+        if let Some(window) = self.documents.borrow().find_window(pipeline_id) {
+            let window_proxy = window.window_proxy();
+            // https://html.spec.whatwg.org/multipage/
+            // #navigating-across-documents:delaying-load-events-mode-2
+            if window_proxy.parent().is_some() {
+                // The user agent must take this nested browsing context
+                // out of the delaying load events mode
+                // when this navigation algorithm later matures,
+                // or when it terminates (whether due to having run all the steps,
+                // or being canceled, or being aborted), whichever happens first.
+                window_proxy.stop_delaying_load_events_mode();
+            }
+        }
+        self.senders
+            .pipeline_to_constellation_sender
+            .send((
+                webview_id,
+                pipeline_id,
+                ScriptToConstellationMessage::AbortLoadUrl,
+            ))
+            .unwrap();
+    }
+
+    /// The navigation's response is being saved as a file (see `crate::download`), so the load
+    /// and its parser context are dropped here and the navigation ends as for a 204.
+    fn handle_navigation_became_download(&self, pipeline_id: PipelineId) {
+        self.incomplete_parser_contexts
+            .0
+            .borrow_mut()
+            .retain(|(context_pipeline_id, _)| *context_pipeline_id != pipeline_id);
+        let load = {
+            let mut loads = self.incomplete_loads.borrow_mut();
+            let Some(index) = loads
+                .iter()
+                .position(|load| load.pipeline_id == pipeline_id)
+            else {
+                return;
+            };
+            loads.remove(index)
+        };
+        self.abort_navigation_load(load.webview_id(), pipeline_id);
+        // No document is ever made for this navigation, so nothing would tell the embedder that
+        // the load ended; a top-level one is stopped, as a cancelled navigation is.
+        if load.parent_info.is_none() {
+            let _ = self
+                .senders
+                .pipeline_to_embedder_sender
+                .send(EmbedderMsg::NotifyLoadStatusChanged(
+                    load.webview_id(),
+                    LoadStatus::Stopped,
+                ));
+        }
     }
 
     /// Handles a request for the window title.
@@ -3273,6 +3549,10 @@ impl ScriptThread {
         discard_browsing_context: DiscardBrowsingContext,
     ) {
         debug!("{pipeline_id}: Starting pipeline exit.");
+
+        // The find ids of this pipeline mean nothing from now on, and must not keep its nodes
+        // reachable while it is torn down.
+        self.page_text_handles.borrow_mut().remove(&pipeline_id);
 
         // Abort the parser, if any,
         // to prevent any further incoming networking messages from being handled.
@@ -3320,6 +3600,14 @@ impl ScriptThread {
 
                 debug!("{pipeline_id}: Clearing JavaScript runtime");
                 window.clear_js_runtime();
+            } else if self.is_last_owner_of_window(document.window()) {
+                // LN-C180: a detached document's `Window` is normally shared with the document
+                // that replaced it, which owns the teardown. When no other document on this thread
+                // still references that `Window`, this document is its last owner and must drain
+                // the workers it spawned, or their child runtimes outlive the parent `Runtime` and
+                // dropping it panics with "This runtime still has live children."
+                debug!("{pipeline_id}: Draining the workers of a detached window's last owner");
+                document.window().clear_js_runtime();
             }
         }
 
@@ -3351,29 +3639,43 @@ impl ScriptThread {
         debug!("{pipeline_id}: Finished pipeline exit");
     }
 
+    /// LN-C180: True when no other document on this thread references the same [`Window`], which
+    /// makes the caller its last owner and therefore the one that must drain its workers. The
+    /// document being torn down is already out of `documents` by the time this is asked.
+    fn is_last_owner_of_window(&self, window: &Window) -> bool {
+        // The collection hands out owned roots, so hold them past the borrow before asking whose
+        // window they share.
+        let remaining: Vec<DomRoot<Document>> =
+            self.documents.borrow().iter().map(|(_, document)| document).collect();
+        window_has_no_other_owner(
+            window,
+            remaining.iter().map(|document| document.window()),
+        )
+    }
+
     /// Handles a request to exit the script thread and shut down layout.
     fn handle_exit_script_thread_msg(&self, cx: &mut JSContext) {
         debug!("Exiting script thread.");
 
-        let mut webview_and_pipeline_ids = Vec::new();
-        webview_and_pipeline_ids.extend(
+        // LN-C174: exit ALL incomplete loads and ALL documents, not just the first of each: any
+        // document left behind keeps its dedicated workers' child runtimes alive, and dropping
+        // the ScriptThread's Runtime then panics with "This runtime still has live children."
+        let webview_and_pipeline_ids = pipelines_to_exit_on_thread_exit(
             self.incomplete_loads
                 .borrow()
                 .iter()
-                .next()
                 .map(|load| (load.webview_id(), load.pipeline_id)),
-        );
-        webview_and_pipeline_ids.extend(
             self.documents
                 .borrow()
                 .iter()
-                .next()
                 .map(|(pipeline_id, document)| (document.webview_id(), pipeline_id)),
         );
 
         for (webview_id, pipeline_id) in webview_and_pipeline_ids {
             self.handle_exit_pipeline_msg(cx, webview_id, pipeline_id, DiscardBrowsingContext::Yes);
         }
+
+        self.page_text_handles.borrow_mut().clear();
 
         self.background_hang_monitor.unregister();
 
@@ -3640,6 +3942,24 @@ impl ScriptThread {
                 )
             },
         };
+        // LucinaNet: Brimstone's function cache, partitioned by top-level site; iframes get none (`cache_partition`). Set
+        // before any of the document's scripts run, also on a reused window, whose site may have changed.
+        #[cfg(feature = "brimstone")]
+        {
+            let site = incomplete
+                .parent_info
+                .is_none()
+                .then(|| super::cache_partition::top_level_partition(origin.immutable()))
+                .flatten();
+            // SAFETY: this thread's context, between tasks; `window` is the new document's live global.
+            unsafe {
+                super::cache_partition::set(
+                    cx.raw_cx(),
+                    script_bindings::reflector::DomObject::reflector(&*window).get_jsobject().get(),
+                    site.as_deref(),
+                )
+            };
+        }
         #[cfg(feature = "devtools")]
         if self.senders.devtools_server_sender.is_some() &&
             let Some(debugger_global) = &self.debugger_global
@@ -3773,8 +4093,8 @@ impl ScriptThread {
         // hence we filter it out here.
         let iframe_in_this_script_thread = iframe.is_some();
         let parent_info = incomplete.parent_info.filter(|parent_id| {
-            iframe_in_this_script_thread ||
-                self.documents.borrow().find_document(*parent_id).is_none()
+            iframe_in_this_script_thread
+                || self.documents.borrow().find_document(*parent_id).is_none()
         });
 
         // Initialize the browsing context for the window.
@@ -3985,10 +4305,18 @@ impl ScriptThread {
             return;
         };
 
+        if active {
+            document.accessibility_data_mut().reset_facts();
+        }
         document
             .window()
             .layout()
             .set_accessibility_active(active, epoch);
+        // Build the tree now: on a page that has settled (or animates only on the compositor's
+        // fast path) nothing else would ask for a rendering update.
+        if active {
+            self.set_needs_rendering_update();
+        }
     }
 
     /// See the docs for [`ScriptThreadMessage::ForwardAccessibilityAction`].
@@ -4010,6 +4338,8 @@ impl ScriptThread {
             .window()
             .layout()
             .handle_accessibility_action(action_request);
+        // Layout resolves the action in the next reflow; on a settled page, ask for one.
+        self.set_needs_rendering_update();
     }
 
     /// Handle a "navigate an iframe" message from the constellation.
@@ -4211,7 +4541,7 @@ impl ScriptThread {
             false,
             self.resource_threads.core_thread.clone(),
         );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+        self.navigation_listener(request_builder, &incomplete)
             .initiate_fetch(&self.resource_threads.core_thread, None);
         self.incomplete_loads.borrow_mut().push(incomplete);
     }
@@ -4299,8 +4629,8 @@ impl ScriptThread {
             // we need to register an iframe entry to the performance timeline if present
             if let Some(window_proxy) = context
                 .get_document()
-                .and_then(|document| document.browsing_context()) &&
-                let Some(frame_element) = window_proxy.frame_element()
+                .and_then(|document| document.browsing_context())
+                && let Some(frame_element) = window_proxy.frame_element()
             {
                 let iframe_ctx = IframeContext::new(
                     frame_element
@@ -4404,8 +4734,22 @@ impl ScriptThread {
             false,
             self.resource_threads.core_thread.clone(),
         );
-        NavigationListener::new(request_builder, self.senders.self_sender.clone())
+        self.navigation_listener(request_builder, incomplete_load)
             .initiate_fetch(&self.resource_threads.core_thread, response_init);
+    }
+
+    fn navigation_listener(
+        &self,
+        request_builder: RequestBuilder,
+        load: &InProgressLoad,
+    ) -> NavigationListener {
+        NavigationListener::new(
+            request_builder,
+            self.senders.self_sender.clone(),
+            load.load_data.download_attribute.clone(),
+            self.senders.pipeline_to_embedder_sender.clone(),
+            self.resource_threads.core_thread.clone(),
+        )
     }
 
     /// Synchronously fetch a page with fixed content. Stores the `InProgressLoad`
@@ -4510,8 +4854,8 @@ impl ScriptThread {
             return;
         };
 
-        if let Some(window) = self.documents.borrow().find_window(pipeline_id) &&
-            window.live_devtools_updates()
+        if let Some(window) = self.documents.borrow().find_window(pipeline_id)
+            && window.live_devtools_updates()
         {
             let css_error = CSSError {
                 filename,
@@ -4615,6 +4959,10 @@ impl ScriptThread {
         SharedWorker::set_network_online_state(online);
     }
 
+    fn handle_set_webdriver_active(&self, active: bool) {
+        self.webdriver_active.set_active(active);
+    }
+
     pub(crate) fn enqueue_microtask(cx: &js::context::JSContext, job: Box<dyn MicrotaskRunnable>) {
         crate::runtime::job_queue::enqueue(cx, job);
     }
@@ -4631,6 +4979,10 @@ impl ScriptThread {
 
             job_queue_microtask_checkpoint(cx, globals)
         }
+        // LucinaNet (LN-C051): no re-raise here. Every caller is inside an event-loop turn
+        // (`edge_wrap::engine_turn`), several of them with a realm still entered in their own
+        // frame (the task dispatch's realm in `handle_messages`); the turn re-raises once those
+        // realms are gone.
     }
 
     fn handle_evaluate_javascript(
@@ -4679,6 +5031,103 @@ impl ScriptThread {
             pipeline_id,
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result),
         ));
+    }
+
+    /// The text of the pipeline's document as blocks (LucinaNet find bar), read straight from the
+    /// DOM structs: no script runs, nothing is observable by the page, nothing is kept here. A
+    /// pipeline that is not (or no longer) in this script thread is answered with an empty
+    /// `PageText`.
+    fn handle_request_page_text(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        page_text_id: PageTextId,
+        limit: usize,
+    ) {
+        let page_text = match self.documents.borrow().find_document(pipeline_id) {
+            Some(document) => {
+                let (page_text, nodes) =
+                    collect_page_text(&document, limit, &self.page_text_node_ids);
+                // This answer replaces the previous one: its ids resolve to nothing from now on.
+                self.page_text_handles.borrow_mut().replace(
+                    pipeline_id,
+                    page_text_id.0 as u64,
+                    nodes,
+                );
+                page_text
+            },
+            None => {
+                self.page_text_handles.borrow_mut().remove(&pipeline_id);
+                PageText::default()
+            },
+        };
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            webview_id,
+            pipeline_id,
+            ScriptToConstellationMessage::FinishPageText(page_text_id, page_text),
+        ));
+    }
+
+    /// Scrolls a find match into view (LucinaNet find bar) and reports what happened. The match
+    /// is a byte range of one run of the page text answer `page_text_id`; the node id is looked
+    /// up in the table that answer filled, and checked against the live node before use. No
+    /// script runs, nothing is mutated, no selection or focus changes, and the page sees only the
+    /// `scroll` event of an ordinary scroll. Ids and counts are all there is to log, and nothing
+    /// is.
+    fn handle_scroll_to_find_match(
+        &self,
+        cx: &mut JSContext,
+        webview_id: WebViewId,
+        pipeline_id: PipelineId,
+        find_scroll_id: FindScrollId,
+        page_text_id: PageTextId,
+        run: TextRunRange,
+    ) {
+        let ack = self.scroll_to_find_match(cx, pipeline_id, page_text_id, run);
+        let _ = self.senders.pipeline_to_constellation_sender.send((
+            webview_id,
+            pipeline_id,
+            ScriptToConstellationMessage::FinishFindScroll(find_scroll_id, ack),
+        ));
+    }
+
+    fn scroll_to_find_match(
+        &self,
+        cx: &mut JSContext,
+        pipeline_id: PipelineId,
+        page_text_id: PageTextId,
+        run: TextRunRange,
+    ) -> FindScrollAck {
+        let Some(document) = self.documents.borrow().find_document(pipeline_id) else {
+            return FindScrollAck::NoText;
+        };
+        let node = match self.page_text_handles.borrow().resolve(
+            &pipeline_id,
+            page_text_id.0 as u64,
+            run.node,
+        ) {
+            Ok(node) => DomRoot::from_ref(&**node),
+            Err(ack) => return ack,
+        };
+        // The node must still be a text node of this very document, with text that still covers
+        // the range.
+        let Some(character_data) = node.downcast::<CharacterData>() else {
+            return FindScrollAck::Stale;
+        };
+        if !std::ptr::eq(&*node.owner_doc(), &*document) {
+            return FindScrollAck::Stale;
+        }
+        let live_text = character_data.data().clone();
+        let range = match validate_range(
+            &live_text,
+            node.is_connected(),
+            run.start_byte,
+            run.end_byte,
+        ) {
+            Ok(range) => range,
+            Err(ack) => return ack,
+        };
+        scroll_match_into_view(cx, &node, range)
     }
 
     fn handle_refresh_cursor(&self, cx: &mut JSContext, pipeline_id: PipelineId) {
@@ -4751,6 +5200,12 @@ impl ScriptThread {
     pub(crate) fn online() -> bool {
         with_script_thread(|script_thread| script_thread.online.get())
     }
+
+    /// The current value of the
+    /// [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag).
+    pub(crate) fn webdriver_active() -> bool {
+        with_script_thread(|script_thread| script_thread.webdriver_active.is_active())
+    }
 }
 
 impl Drop for ScriptThread {
@@ -4759,6 +5214,36 @@ impl Drop for ScriptThread {
             root.set(None);
         });
     }
+}
+
+/// LN-C174: every `(webview_id, pipeline_id)` pair the script thread must exit when it shuts
+/// down, deduplicated by pipeline with the first occurrence winning. The two collections are
+/// disjoint by invariant (a load is removed from `incomplete_loads` when its document is
+/// created), so deduplication only guards against a violation of that invariant; exiting a
+/// pipeline twice would resend `PipelineExited` to the constellation.
+fn pipelines_to_exit_on_thread_exit(
+    incomplete_loads: impl Iterator<Item = (WebViewId, PipelineId)>,
+    documents: impl Iterator<Item = (WebViewId, PipelineId)>,
+) -> Vec<(WebViewId, PipelineId)> {
+    let mut seen_pipelines = HashSet::new();
+    let mut webview_and_pipeline_ids = Vec::new();
+    for (webview_id, pipeline_id) in incomplete_loads.chain(documents) {
+        if seen_pipelines.insert(pipeline_id) {
+            webview_and_pipeline_ids.push((webview_id, pipeline_id));
+        }
+    }
+    webview_and_pipeline_ids
+}
+
+/// LN-C180: True when none of `remaining_windows` is the same [`Window`] as `window`. The
+/// comparison is by address: documents that share a window hold separate references to one
+/// object, and a window that has been replaced is a different object even when its contents
+/// compare equal.
+fn window_has_no_other_owner<'a, T: 'a>(
+    window: &T,
+    mut remaining_windows: impl Iterator<Item = &'a T>,
+) -> bool {
+    !remaining_windows.any(|other| std::ptr::eq(other, window))
 }
 
 /// Steps 1, 5, and 6 of <https://html.spec.whatwg.org/multipage/#initialise-the-document-object>
@@ -4841,4 +5326,168 @@ fn obtain_a_browsing_context(
     // Step 15. Return newBrowsingContext.
     // TODO
     Some(browsing_context)
+}
+
+/// LucinaEngine: how long a running animation or a requested frame may go without a frame from the
+/// refresh driver before this thread updates the rendering by itself. The refresh driver ticks every
+/// vsync (16.7 ms at 60 Hz), so this never fires while frames come; it only bounds a lost one.
+const LOST_FRAME_WATCHDOG: Duration = Duration::from_millis(100);
+
+/// What drives the next rendering opportunity of this thread (see
+/// [`ScriptThread::maybe_schedule_rendering_opportunity_after_ipc_message`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RenderingOpportunity {
+    /// Nothing animates and nothing needs rendering: no frame at all.
+    Idle,
+    /// Animations or rAF callbacks run: the refresh driver ticks every frame, damage or not.
+    RefreshDriverTicks,
+    /// A document changed (or has input): ask the refresh driver for one frame.
+    RequestFrame,
+}
+
+fn next_rendering_opportunity(
+    running_animations: bool,
+    needs_rendering_update: bool,
+) -> RenderingOpportunity {
+    if running_animations {
+        RenderingOpportunity::RefreshDriverTicks
+    } else if needs_rendering_update {
+        RenderingOpportunity::RequestFrame
+    } else {
+        RenderingOpportunity::Idle
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use servo_base::id::{PainterId, PipelineNamespaceId};
+
+    #[test]
+    fn an_animation_turn_without_a_display_list_waits_for_the_next_vsync_not_a_timer() {
+        // The rAF loop whose callback changed nothing used to wait 500 ms (then 33 ms) on a script
+        // timer: now the refresh driver ticks it, whatever the turn built.
+        assert_eq!(
+            next_rendering_opportunity(true, false),
+            RenderingOpportunity::RefreshDriverTicks
+        );
+        assert_eq!(
+            next_rendering_opportunity(true, true),
+            RenderingOpportunity::RefreshDriverTicks
+        );
+    }
+
+    #[test]
+    fn a_change_without_animations_requests_one_frame() {
+        assert_eq!(
+            next_rendering_opportunity(false, true),
+            RenderingOpportunity::RequestFrame
+        );
+    }
+
+    #[test]
+    fn nothing_to_do_requests_no_frames() {
+        assert_eq!(next_rendering_opportunity(false, false), RenderingOpportunity::Idle);
+    }
+
+    #[test]
+    fn the_watchdog_is_not_a_frame_timer() {
+        // At least five 60 Hz frames, so it never competes with the refresh driver, and well under
+        // the 250 ms a freeze would be visible at.
+        assert!(LOST_FRAME_WATCHDOG >= Duration::from_micros(5 * 16_667));
+        assert!(LOST_FRAME_WATCHDOG < Duration::from_millis(250));
+    }
+
+    #[test]
+    fn the_webdriver_active_flag_is_off_until_remote_control_starts() {
+        let flag = WebDriverActiveFlag::default();
+        assert!(!flag.is_active());
+
+        flag.set_active(true);
+        assert!(flag.is_active());
+
+        flag.set_active(false);
+        assert!(!flag.is_active());
+    }
+
+    #[test]
+    fn thread_exit_collects_every_load_and_every_document_exactly_once() {
+        PipelineNamespace::install(PipelineNamespaceId(0));
+        let mut loads = Vec::new();
+        for _ in 0..3 {
+            loads.push((WebViewId::new(PainterId::next()), PipelineId::new()));
+        }
+        let mut documents = Vec::new();
+        for _ in 0..4 {
+            documents.push((WebViewId::new(PainterId::next()), PipelineId::new()));
+        }
+
+        // The pre-LN-C174 code took `.next()` of each collection and exited at most one load and
+        // one document; every other document (with its dedicated workers' child runtimes) stayed
+        // live and the Runtime drop then panicked with "This runtime still has live children."
+        let collected =
+            pipelines_to_exit_on_thread_exit(loads.iter().copied(), documents.iter().copied());
+        assert_eq!(collected.len(), loads.len() + documents.len());
+        // Loads first, then documents, each in its own order: exiting a document tears down its
+        // workers, so the order the constellation and paint API see is the collection order.
+        for (i, expected) in loads.iter().chain(documents.iter()).enumerate() {
+            assert_eq!(collected[i], *expected, "entry {i}");
+        }
+
+        // A pipeline present in both collections (a violation of the invariant that a load is
+        // removed when its document is created) is exited once, keeping the first occurrence's
+        // webview id, so PipelineExited is not sent twice for the same pipeline.
+        let shared = (WebViewId::new(PainterId::next()), PipelineId::new());
+        let other = (WebViewId::new(PainterId::next()), PipelineId::new());
+        let collected = pipelines_to_exit_on_thread_exit(
+            [shared].iter().copied(),
+            [shared, other].iter().copied(),
+        );
+        assert_eq!(collected, vec![shared, other]);
+
+        let none = pipelines_to_exit_on_thread_exit(std::iter::empty(), std::iter::empty());
+        assert!(none.is_empty());
+    }
+
+    #[test]
+    fn a_detached_window_is_drained_only_by_its_last_owner() {
+        // Stand-ins for window objects: what identifies a window is its address, not its value.
+        let window = String::from("about:blank");
+        let exiting_document_window = &window;
+        let successor_document_window = &window;
+
+        // The document that replaced it is still on this thread: it owns the teardown, so the
+        // exiting document must leave the workers of a window it does not own alone.
+        let remaining = [successor_document_window];
+        assert!(!window_has_no_other_owner(
+            exiting_document_window,
+            remaining.into_iter(),
+        ));
+
+        // The successor has already exited: the exiting document is the last owner and must drain.
+        assert!(window_has_no_other_owner(exiting_document_window, std::iter::empty()));
+
+        // Another document's window is a different object even though its contents are equal, so
+        // comparing addresses is what tells the two apart.
+        let other_window = String::from("about:blank");
+        let others = [&other_window];
+        assert!(window_has_no_other_owner(exiting_document_window, others.into_iter()));
+    }
+
+    #[test]
+    fn the_last_detached_document_to_exit_is_the_one_that_drains() {
+        // Two documents of one browsing context share a window and both are detached. Each exit
+        // removes its own document from the collection first, so the first to exit still sees the
+        // other and skips, and the last to exit sees nobody and drains: exactly one drain.
+        let window = String::from("about:blank");
+        let first_window = &window;
+        let second_window = &window;
+
+        let remaining_when_first_exits = [second_window];
+        assert!(!window_has_no_other_owner(
+            first_window,
+            remaining_when_first_exits.into_iter(),
+        ));
+        assert!(window_has_no_other_owner(second_window, std::iter::empty()));
+    }
 }

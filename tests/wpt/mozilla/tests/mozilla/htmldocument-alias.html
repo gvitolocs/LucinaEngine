@@ -1,0 +1,47 @@
+<!doctype html>
+<meta charset=utf-8>
+<title>window.HTMLDocument is the Document interface object</title>
+<link rel=help href="https://html.spec.whatwg.org/multipage/#htmldocument">
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<div id="log"></div>
+<script>
+    // For historical reasons the HTML standard exposes `HTMLDocument` on Window as the
+    // `Document` interface object, not as an interface of its own, so all of this has to
+    // hold in every realm.
+    function assert_html_document_is_document(win, doc, where) {
+        assert_own_property(win, "HTMLDocument", where + ": HTMLDocument is an own property of the global");
+        assert_equals(win.HTMLDocument, win.Document, where + ": HTMLDocument is the Document interface object");
+        assert_equals(win.HTMLDocument.prototype, win.Document.prototype, where + ": HTMLDocument.prototype is Document.prototype");
+        assert_true(doc instanceof win.HTMLDocument, where + ": the document is an HTMLDocument");
+        assert_equals(doc.constructor, win.Document, where + ": the document constructor is Document");
+    }
+
+    function assert_html_document_descriptor(win, where) {
+        var descriptor = Object.getOwnPropertyDescriptor(win, "HTMLDocument");
+        assert_equals(descriptor.value, win.Document, where + ": the value is the Document interface object");
+        assert_true(descriptor.writable, where + ": writable");
+        assert_true(descriptor.configurable, where + ": configurable");
+        assert_false(descriptor.enumerable, where + ": non-enumerable");
+    }
+
+    test(function() {
+        assert_html_document_is_document(window, document, "top document");
+        assert_html_document_descriptor(window, "top document");
+    }, "window.HTMLDocument in the top document");
+
+    test(function() {
+        var htmldoc = document.implementation.createHTMLDocument("example title");
+        assert_html_document_is_document(window, htmldoc, "createHTMLDocument");
+    }, "a document from document.implementation.createHTMLDocument");
+
+    async_test(function(t) {
+        var iframe = document.createElement("iframe");
+        // Attach the handler before the load is started, so that it cannot be missed.
+        iframe.onload = t.step_func_done(function() {
+            assert_html_document_is_document(iframe.contentWindow, iframe.contentDocument, "iframe");
+        });
+        iframe.src = "resources/htmldocument-alias-inner.html";
+        document.body.appendChild(iframe);
+    }, "window.HTMLDocument in an iframe");
+</script>

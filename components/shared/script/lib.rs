@@ -19,9 +19,10 @@ use crossbeam_channel::RecvTimeoutError;
 use devtools_traits::ScriptToDevtoolsControlMsg;
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, FocusSequenceNumber, InputEvent, InputEventAndId,
-    JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PaintHitTestResult,
-    ScriptToEmbedderChan, Theme, ViewportDetails, WebDriverScriptCommand,
+    EmbedderControlId, EmbedderControlResponse, FindScrollId, FocusSequenceNumber, InputEvent,
+    InputEventAndId, JavaScriptEvaluationId, MediaSessionActionType, MouseButton, PageTextId,
+    PaintHitTestResult, ScriptToEmbedderChan, TextRunRange, Theme, ViewportDetails,
+    WebDriverScriptCommand,
 };
 use euclid::{Scale, Size2D};
 use fonts_traits::{SystemFontServiceProxySender, WebFontLoadEvent};
@@ -316,6 +317,19 @@ pub enum ScriptThreadMessage {
     /// Evaluate the given JavaScript and return a result via a corresponding message
     /// to the Constellation.
     EvaluateJavaScript(WebViewId, PipelineId, JavaScriptEvaluationId, String),
+    /// Collect the text of the pipeline's document as blocks, at most the given number of
+    /// bytes of text, and return it as a `FinishPageText` to the Constellation.
+    RequestPageText(WebViewId, PipelineId, PageTextId, usize),
+    /// Scroll the pipeline's document so that a find match is visible, and return a
+    /// `FinishFindScroll` to the Constellation. The match is a byte range of one run of the page
+    /// text the `PageTextId` answered. No DOM mutation, no selection or focus change.
+    ScrollToFindMatch(
+        WebViewId,
+        PipelineId,
+        FindScrollId,
+        PageTextId,
+        TextRunRange,
+    ),
     /// A new batch of keys for the image cache for the specific pipeline.
     SendImageKeysBatch(PipelineId, Vec<ImageKey>),
     /// Preferences were updated in the parent process.
@@ -359,6 +373,9 @@ pub enum ScriptThreadMessage {
     /// Inform the `ScriptThread` that the embedder has indicated that the network has gone
     /// online or offline.
     SetNetworkOnlineState(bool),
+    /// Inform the `ScriptThread` that the browser entered or left remote control, so that
+    /// `navigator.webdriver` reflects the new state.
+    SetWebDriverActive(bool),
 }
 
 impl fmt::Debug for ScriptThreadMessage {
@@ -519,6 +536,11 @@ pub struct InitialScriptState {
     pub user_contents_for_manager_id: FxHashMap<UserContentManagerId, UserContents>,
     /// Whether or not the embedder has indicated that networking is online.
     pub online: bool,
+    /// The initial value of the
+    /// [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag),
+    /// which the embedder or this engine's WebDriver server turns on while the browser is
+    /// under remote control.
+    pub webdriver_active: bool,
 }
 
 /// Errors from executing a paint worklet

@@ -288,10 +288,10 @@ impl ServiceWorkerManager {
     }
 
     fn handle_message_from_resource(&mut self, mediator: CustomResponseMediator) -> bool {
-        if serviceworker_enabled() &&
-            let Some(scope) = self.get_matching_scope(&mediator.load_url) &&
-            let Some(registration) = self.registrations.get(&scope) &&
-            let Some(ref worker) = registration.active_worker
+        if serviceworker_enabled()
+            && let Some(scope) = self.get_matching_scope(&mediator.load_url)
+            && let Some(registration) = self.registrations.get(&scope)
+            && let Some(ref worker) = registration.active_worker
         {
             worker.send_message(ServiceWorkerScriptMsg::Response(mediator));
             return true;
@@ -389,6 +389,12 @@ impl ServiceWorkerManager {
                     result_handler,
                 } => {
                     self.handle_match_registration(storage_key, client_url, result_handler);
+                },
+                ServiceWorkerAlgorithm::GetMatchingServiceWorkerRegistrations {
+                    storage_key,
+                    result_handler,
+                } => {
+                    self.handle_get_matching_registrations(storage_key, result_handler);
                 },
             },
             ServiceWorkerMsg::Exit => return false,
@@ -550,6 +556,54 @@ impl ServiceWorkerManager {
         }
     }
 
+    /// <https://w3c.github.io/ServiceWorker/#get-matching-service-worker-registrations>
+    fn handle_get_matching_registrations(
+        &self,
+        storage_key: ImmutableOrigin,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    ) {
+        // Step 1: Run the following steps atomically.
+        // Note: done using the channel from which this message was received.
+
+        // Step 2: Let registrationList be an empty list.
+        // Steps 3-4: For each (entry storage key, entry scope) of registration map's keys:
+        // if key is client storage key, append the result of running Get Registration
+        // given key and scope to registrationList.
+        let registrations = self
+            .registrations
+            .iter()
+            .filter(|(scope_url, _)| storage_key == scope_url.origin())
+            .filter_map(|(scope_url, registration)| {
+                // Note: unlike `handle_match_registration`, a registration that holds no worker
+                // cannot be reported: it has no script url, and dropping one anomalous entry
+                // must not take the whole list, or this thread, down.
+                let script_url = registration.get_newest_worker()?.script_url;
+                Some(ServiceWorkerRegistrationInfo {
+                    scope_url: scope_url.clone(),
+                    script_url,
+                    storage_key: storage_key.clone(),
+                    id: registration.id,
+                    installing_worker: registration
+                        .installing_worker
+                        .as_ref()
+                        .map(|worker| worker.id),
+                    waiting_worker: registration.waiting_worker.as_ref().map(|worker| worker.id),
+                    active_worker: registration.active_worker.as_ref().map(|worker| worker.id),
+                })
+            })
+            .collect();
+
+        // Step 5: Return registrationList.
+        if result_handler
+            .send(
+                ServiceWorkerAlgorithmResult::GetMatchingServiceWorkerRegistrations(registrations),
+            )
+            .is_err()
+        {
+            warn!("Failed to send matching registrations result to script.");
+        }
+    }
+
     /// <https://w3c.github.io/ServiceWorker/#register-algorithm>
     fn handle_register_job(&mut self, mut job: Job) {
         // Step 1: If the result of running potentially trustworthy origin with the origin of job’s script url as the argument is Not Trusted, then:
@@ -573,8 +627,8 @@ impl ServiceWorkerManager {
         // Step 2: If job’s script url’s origin and job’s referrer’s origin are not same origin, then:
         // Step 3: If job’s scope url’s origin and job’s referrer’s origin are not same origin, then:
         // Note: both steps done in one conditional.
-        if job.script_url.origin() != job.referrer.origin() ||
-            job.scope_url.origin() != job.referrer.origin()
+        if job.script_url.origin() != job.referrer.origin()
+            || job.scope_url.origin() != job.referrer.origin()
         {
             // Step 2.1: Invoke Reject Job Promise with job and "SecurityError" DOMException
             if job
@@ -750,8 +804,8 @@ impl ServiceWorkerManager {
                 let newest_worker = registration.get_newest_worker();
 
                 // Step 4.
-                if let Some(worker) = newest_worker &&
-                    worker.script_url != job.script_url
+                if let Some(worker) = newest_worker
+                    && worker.script_url != job.script_url
                 {
                     let _ = job.client.send(ServiceWorkerAlgorithmResult::Job(
                         JobResult::RejectPromise(JobError::TypeError),
@@ -814,8 +868,8 @@ fn update_serviceworker(
 
         scope_things.init.from_devtools_sender = Some(devtools_sender);
 
-        if let Some(ref chan) = scope_things.devtools_chan &&
-            let Some(ref sender) = scope_things.init.from_devtools_sender
+        if let Some(ref chan) = scope_things.devtools_chan
+            && let Some(ref sender) = scope_things.init.from_devtools_sender
         {
             let page_info = DevtoolsPageInfo {
                 title: format!("Service Worker for {}", scope_things.script_url),

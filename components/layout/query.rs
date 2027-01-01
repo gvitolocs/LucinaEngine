@@ -5,7 +5,7 @@
 //! Utilities for querying the layout, as needed by layout.
 use std::borrow::Cow;
 use std::cell::LazyCell;
-use std::ops::Deref;
+use std::ops::{Deref, Range};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -13,6 +13,7 @@ use app_units::Au;
 use bitflags::bitflags;
 use embedder_traits::UntrustedNodeAddress;
 use euclid::{Point2D, Rect, Size2D};
+use fonts::advance_extent::range_extent;
 use layout_api::{
     AxesOverflow, BoxAreaType, CSSPixelRectVec, DangerousStyleElementOf, LayoutElement,
     LayoutElementType, LayoutNode, LayoutNodeType, OffsetParentResponse, ScrollContainerQueryFlags,
@@ -21,7 +22,7 @@ use layout_api::{
 use paint_api::display_list::ScrollTree;
 use script::layout_dom::ServoLayoutNode;
 use servo_arc::Arc as ServoArc;
-use servo_base::text::Utf32CodeUnits;
+use servo_base::text::{RangeAny, Utf32CodeUnits};
 use servo_geometry::{FastLayoutTransform, au_rect_to_f32_rect, f32_rect_to_au_rect};
 use servo_url::ServoUrl;
 use style::Zero;
@@ -56,9 +57,9 @@ use crate::display_list::{ClosestFragmentSearch, StackingContextTree, au_rect_to
 use crate::dom::NodeExt;
 use crate::flow::inline::text_transform::TextTransformationIterator;
 use crate::fragment_tree::{
-    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo,
+    BoxFragment, Fragment, FragmentFlags, FragmentTree, SpecificLayoutInfo, TextFragment,
 };
-use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalRect, PhysicalSides};
+use crate::geom::{AuOrAuto, LengthPercentageOrAuto, PhysicalPoint, PhysicalRect, PhysicalSides};
 use crate::layout_impl::LayoutThread;
 use crate::style_ext::ComputedValuesExt;
 use crate::taffy::SpecificTaffyGridInfo;
@@ -104,8 +105,8 @@ pub(crate) fn process_box_area_request(
         let mut rects = fragments
             .iter()
             .filter(|fragment| {
-                inclusion.contains(BoxAreaInclusion::Inlines) ||
-                    fragment
+                inclusion.contains(BoxAreaInclusion::Inlines)
+                    || fragment
                         .retrieve_box_fragment()
                         .is_none_or(|fragment| !fragment.with_style().is_inline_box())
             })
@@ -152,6 +153,158 @@ pub(crate) fn process_box_areas_request(
     rects
         .filter_map(move |rect| transform_au_rectangle(rect, transform))
         .collect()
+}
+
+/// The rectangles of a range of characters of a text node, one per line (text fragment) the range
+/// touches, in the space of `getClientRects()` of the node's parent element: the same space
+/// `process_box_areas_request` gives for that element, so that a caller can express the range
+/// relative to the element's boxes. `range` is counted in characters of the DOM text node
+/// (UTF-32 code units), before white space collapse and text transformation.
+///
+/// A text node has no fragments of its own: its text fragments are found under the fragments of
+/// its (flat tree) parent element. An empty result means there is nothing rendered for the range:
+/// the parent has no box (`display: contents`, `display: none`), the text is collapsed away, or
+/// there is no fragment tree yet.
+///
+/// A rectangle is as wide as the glyph advances of the range and as tall as the line box that
+/// holds the text (the painter of the text selection uses the same height). When the line box is
+/// not on the path below the parent (the parent is an inline box inside the line), the height of
+/// the text fragment itself is used.
+///
+/// This creates no DOM object and changes nothing.
+#[expect(unsafe_code)]
+pub(crate) fn process_range_rect_request(
+    layout_thread: &LayoutThread,
+    stacking_context_tree: &StackingContextTree,
+    node: ServoLayoutNode<'_>,
+    range: Range<Utf32CodeUnits>,
+) -> CSSPixelRectVec {
+    if range.start >= range.end {
+        return Vec::new();
+    }
+    let target = node.opaque();
+    let Some(parent) = (unsafe { node.dangerous_flat_tree_parent() }) else {
+        return Vec::new();
+    };
+    let fragments = parent.fragments_for_pseudo(None);
+    let Some(transform) =
+        root_transform_for_fragments(&stacking_context_tree.paint_info.scroll_tree, &fragments)
+    else {
+        return Vec::new();
+    };
+
+    let mut rects = Vec::new();
+    for fragment in &fragments {
+        let Some(content_rect) =
+            fragment.cumulative_box_area_rect(BoxAreaType::Content, layout_thread.into())
+        else {
+            continue;
+        };
+        if let Some(children) = fragment.children() {
+            for child in children.iter() {
+                collect_range_rects(child, content_rect.origin, None, target, &range, &mut rects);
+            }
+        }
+    }
+    rects
+        .into_iter()
+        .filter_map(|rect| transform_au_rectangle(rect, transform))
+        .collect()
+}
+
+/// Walks the fragments below one of the parent's fragments the way the display list traversal
+/// accumulates positions (`parent_origin` is the origin of the content box the fragment is in),
+/// and pushes the rectangle of `range` in every text fragment of `target`.
+fn collect_range_rects(
+    fragment: &Fragment,
+    parent_origin: PhysicalPoint<Au>,
+    line_box: Option<PhysicalRect<Au>>,
+    target: OpaqueNode,
+    range: &Range<Utf32CodeUnits>,
+    rects: &mut Vec<PhysicalRect<Au>>,
+) {
+    match fragment {
+        Fragment::LayoutRoot(layout_root) => collect_range_rects(
+            &layout_root.inner(),
+            parent_origin,
+            line_box,
+            target,
+            range,
+            rects,
+        ),
+        Fragment::Box(box_fragment) | Fragment::Float(box_fragment) => {
+            let origin = parent_origin + box_fragment.content_rect().origin.to_vector();
+            // Only an inline box stays inside the line box it is in.
+            let line_box = line_box.filter(|_| box_fragment.with_style().is_inline_box());
+            for child in &box_fragment.children {
+                collect_range_rects(child, origin, line_box, target, range, rects);
+            }
+        },
+        Fragment::Positioning(positioning_fragment) => {
+            let rect = positioning_fragment.base.rect();
+            let origin = parent_origin + rect.origin.to_vector();
+            let line_box = if positioning_fragment.is_line_box() {
+                Some(PhysicalRect::new(origin, rect.size))
+            } else {
+                line_box
+            };
+            for child in &positioning_fragment.children {
+                collect_range_rects(child, origin, line_box, target, range, rects);
+            }
+        },
+        Fragment::Text(text_fragment) => {
+            if text_fragment.base.tag.is_some_and(|tag| tag.node == target) {
+                let origin = parent_origin + text_fragment.base.rect().origin.to_vector();
+                rects.extend(text_fragment_range_rect(
+                    text_fragment,
+                    origin,
+                    line_box,
+                    range,
+                ));
+            }
+        },
+        Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
+        | Fragment::Image(_)
+        | Fragment::IFrame(_) => {},
+    }
+}
+
+/// The rectangle of `range` (DOM characters) inside one text fragment, whose origin is at
+/// `fragment_origin`, or `None` when the range does not touch the fragment or covers no width.
+/// The glyph advance slicing is `fonts::advance_extent::range_extent`, which the painter of the
+/// text selection uses too.
+fn text_fragment_range_rect(
+    fragment: &TextFragment,
+    fragment_origin: PhysicalPoint<Au>,
+    line_box: Option<PhysicalRect<Au>>,
+    range: &Range<Utf32CodeUnits>,
+) -> Option<PhysicalRect<Au>> {
+    // The range is in DOM characters; the fragment is in characters after white space collapse
+    // and text transformation.
+    let transformed = fragment
+        .run_data
+        .map_dom_range_to_transformed_range(RangeAny::new(Some(range.start), Some(range.end)));
+    let in_dom_node = &fragment.character_range_in_dom_node;
+    if in_dom_node.start >= transformed.end || in_dom_node.end <= transformed.start {
+        return None;
+    }
+    let (start_x, end_x) = range_extent(
+        &fragment.glyphs,
+        in_dom_node.start,
+        fragment.justification_adjustment,
+        &transformed,
+    );
+    if end_x <= start_x {
+        return None;
+    }
+    let (y, height) = match line_box {
+        Some(line_box) => (line_box.min_y(), line_box.height()),
+        None => (fragment_origin.y, fragment.base.rect().height()),
+    };
+    Some(Rect::new(
+        Point2D::new(fragment_origin.x + start_x, y),
+        Size2D::new(end_x - start_x, height),
+    ))
 }
 
 pub fn process_client_rect_request(node: ServoLayoutNode<'_>) -> Rect<i32, CSSPixel> {
@@ -291,14 +444,14 @@ pub fn process_resolved_style_request(
 
     let computed_style = |fragment: Option<&Fragment>| match longhand_id {
         LonghandId::MinWidth
-            if style.get_min_width() == &Size::Auto &&
-                !should_honor_min_size_auto(fragment, style) =>
+            if style.get_min_width() == &Size::Auto
+                && !should_honor_min_size_auto(fragment, style) =>
         {
             String::from("0px")
         },
         LonghandId::MinHeight
-            if style.get_min_height() == &Size::Auto &&
-                !should_honor_min_size_auto(fragment, style) =>
+            if style.get_min_height() == &Size::Auto
+                && !should_honor_min_size_auto(fragment, style) =>
         {
             String::from("0px")
         },
@@ -338,17 +491,14 @@ pub fn process_resolved_style_request(
     }
 
     let resolve_for_fragment = |fragment: &Fragment| {
-        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
-            let Some(initial_containing_block) = initial_containing_block &&
-            matches!(
+        if let Some(box_fragment) = fragment.retrieve_box_fragment()
+            && let Some(initial_containing_block) = initial_containing_block
+            && matches!(
                 longhand_id,
                 LonghandId::Top | LonghandId::Right | LonghandId::Bottom | LonghandId::Left,
-            ) &&
-            let Some(insets) = box_fragment.resolved_insets_for_non_static(
-                node,
-                style,
-                initial_containing_block,
             )
+            && let Some(insets) =
+                box_fragment.resolved_insets_for_non_static(node, style, initial_containing_block)
         {
             match longhand_id {
                 LonghandId::Top => return insets.top.to_css_string(),
@@ -361,9 +511,9 @@ pub fn process_resolved_style_request(
 
         // If we can compute the string do it, but otherwise fallback to a cruder
         // serialization of the value.
-        if let Some(box_fragment) = fragment.retrieve_box_fragment() &&
-            longhand_id == LonghandId::Transform &&
-            let Ok(string) = serialize_transform_value(Some(&box_fragment))
+        if let Some(box_fragment) = fragment.retrieve_box_fragment()
+            && longhand_id == LonghandId::Transform
+            && let Ok(string) = serialize_transform_value(Some(&box_fragment))
         {
             return string;
         }
@@ -383,9 +533,9 @@ pub fn process_resolved_style_request(
         let specific_layout_info = fragment
             .retrieve_box_fragment()
             .and_then(|box_fragment| box_fragment.specific_layout_info().as_deref().cloned());
-        if display.inside() == DisplayInside::Grid &&
-            let Some(SpecificLayoutInfo::Grid(info)) = specific_layout_info &&
-            let Some(value) = resolve_grid_template(&info, style, longhand_id)
+        if display.inside() == DisplayInside::Grid
+            && let Some(SpecificLayoutInfo::Grid(info)) = specific_layout_info
+            && let Some(value) = resolve_grid_template(&info, style, longhand_id)
         {
             return value;
         }
@@ -445,11 +595,11 @@ fn resolved_size_should_be_used_value(fragment: &Fragment) -> bool {
             resolved_size_should_be_used_value(&layout_root.inner())
         },
         Fragment::Box(box_fragment) => !box_fragment.with_style().is_inline_box(),
-        Fragment::Float(_) |
-        Fragment::Positioning(_) |
-        Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
-        Fragment::Image(_) |
-        Fragment::IFrame(_) => true,
+        Fragment::Float(_)
+        | Fragment::Positioning(_)
+        | Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
+        | Fragment::Image(_)
+        | Fragment::IFrame(_) => true,
         Fragment::Text(_) => false,
     }
 }
@@ -467,8 +617,8 @@ fn should_honor_min_size_auto(fragment: Option<&Fragment>, style: &ComputedValue
         return false;
     };
     let flags = box_fragment.base.flags;
-    flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM) ||
-        style.get_aspect_ratio() != &AspectRatio::auto()
+    flags.contains(FragmentFlags::IS_FLEX_OR_GRID_ITEM)
+        || style.get_aspect_ratio() != &AspectRatio::auto()
 }
 
 fn resolve_grid_template(
@@ -644,8 +794,8 @@ fn offset_parent_fragments(node: ServoLayoutNode<'_>) -> Option<OffsetParentFrag
 
             let flags = parent_fragment.base.flags;
             if flags.intersects(
-                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT |
-                    FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
+                FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT
+                    | FragmentFlags::IS_TABLE_TH_OR_TD_ELEMENT,
             ) {
                 return Some(OffsetParentFragments {
                     parent: parent_fragment.clone(),
@@ -706,8 +856,8 @@ pub fn process_offset_parent_query(
     let parent_is_static_body_element = parent_fragment
         .base
         .flags
-        .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT) &&
-        parent_fragment.style().get_box().position == Position::Static;
+        .contains(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT)
+        && parent_fragment.style().get_box().position == Position::Static;
 
     // For `offsetLeft`:
     // 3. Return the result of subtracting the y-coordinate of the top padding edge of the
@@ -810,28 +960,30 @@ fn containing_block_fragment(
     fragment: &BoxFragment,
 ) -> Option<Arc<BoxFragment>> {
     let containing_block_node = containing_block_for_node(node)?;
-    containing_block_node.with_layout_box_base(|layout_box_base| {
-        let fragments = layout_box_base.fragments();
+    containing_block_node
+        .with_layout_box_base(|layout_box_base| {
+            let fragments = layout_box_base.fragments();
 
-        // When there is more than a single fragment the containing block has been fragmented,
-        // so we need to search for the fragment that contains the one we are looking for.
-        if fragments.len() > 1 {
-            for potential_fragment in fragments.iter() {
-                if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment() &&
-                    potential_box_fragment
-                        .children
-                        .iter()
-                        .any(|child_fragment| child_fragment.is_box_fragment(fragment))
-                {
-                    return Some(potential_box_fragment.clone());
+            // When there is more than a single fragment the containing block has been fragmented,
+            // so we need to search for the fragment that contains the one we are looking for.
+            if fragments.len() > 1 {
+                for potential_fragment in fragments.iter() {
+                    if let Some(potential_box_fragment) = potential_fragment.retrieve_box_fragment()
+                        && potential_box_fragment
+                            .children
+                            .iter()
+                            .any(|child_fragment| child_fragment.is_box_fragment(fragment))
+                    {
+                        return Some(potential_box_fragment.clone());
+                    }
                 }
             }
-        }
 
-        // Fall back to the first fragment which is necessary for the case of inline
-        // formatting contexts which establish containing blocks for their nested contents.
-        Some(fragments.first()?.retrieve_box_fragment()?.clone())
-    }).flatten()
+            // Fall back to the first fragment which is necessary for the case of inline
+            // formatting contexts which establish containing blocks for their nested contents.
+            Some(fragments.first()?.retrieve_box_fragment()?.clone())
+        })
+        .flatten()
 }
 
 /// An implementation of `scrollParent` that can also be used to for `scrollIntoView`:
@@ -861,16 +1013,16 @@ pub(crate) fn process_scroll_container_query(
     //
     // Note: We only do this for `scrollParent`, which needs to be null. But `scrollIntoView` on the
     // `<body>` or root element should still bring it into view by scrolling the viewport.
-    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent) &&
-        flags.intersects(
+    if query_flags.contains(ScrollContainerQueryFlags::ForScrollParent)
+        && flags.intersects(
             FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
         )
     {
         return None;
     }
 
-    if query_flags.contains(ScrollContainerQueryFlags::Inclusive) &&
-        style.establishes_scroll_container(flags)
+    if query_flags.contains(ScrollContainerQueryFlags::Inclusive)
+        && style.establishes_scroll_container(flags)
     {
         return Some(ScrollContainerResponse::Element(
             node.opaque().into(),
@@ -1047,13 +1199,13 @@ fn rendered_text_collection_steps(
                 match parent_node.type_id() {
                     // Any text contained in these elements must be ignored.
                     Some(
-                        LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLImageElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLObjectElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLInputElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
-                        LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
+                        LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLImageElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLObjectElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLInputElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement)
+                        | LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                     ) => {
                         return items;
                     },
@@ -1124,8 +1276,8 @@ fn rendered_text_collection_steps(
                         // Even if set to Display::None, Option/OptGroup elements need to
                         // be rendered.
                         Some(
-                            LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement) |
-                            LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
+                            LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement)
+                            | LayoutNodeType::Element(LayoutElementType::HTMLOptionElement),
                         ) => {},
                         _ => {
                             return items;
@@ -1322,8 +1474,8 @@ fn rendered_text_collection_steps(
                 // Option/OptGroup elements should go on separate lines, by treating them like
                 // Block elements we can achieve that.
                 Some(
-                    LayoutNodeType::Element(LayoutElementType::HTMLOptionElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement),
+                    LayoutNodeType::Element(LayoutElementType::HTMLOptionElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLOptGroupElement),
                 ) => {
                     surrounding_line_breaks = 1;
                 },
@@ -1344,13 +1496,13 @@ fn rendered_text_collection_steps(
                 // space, since for example <span>asd <input> qwe</span> must
                 // product "asd  qwe" (note the 2 spaces)
                 Some(
-                    LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLImageElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLObjectElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLInputElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement) |
-                    LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
+                    LayoutNodeType::Element(LayoutElementType::HTMLCanvasElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLImageElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLIFrameElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLObjectElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLInputElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLTextAreaElement)
+                    | LayoutNodeType::Element(LayoutElementType::HTMLMediaElement),
                 ) => {
                     if display != Display::Block && state.did_truncate_trailing_white_space {
                         items.push(InnerOrOuterTextItem::Text(Cow::Borrowed(" ")));

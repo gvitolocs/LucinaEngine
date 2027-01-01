@@ -169,8 +169,8 @@ impl LayoutBoxBase {
     pub(crate) fn invalidate_caches(&self, damage_set: &ElementDamageSet) -> bool {
         self.cached_layout_result_dirty
             .store(true, Ordering::Relaxed);
-        if !damage_set.on_element.is_empty() ||
-            damage_set
+        if !damage_set.on_element.is_empty()
+            || damage_set
                 .from_children
                 .contains(LayoutDamage::RecomputeInlineContentSizes)
         {
@@ -187,8 +187,9 @@ impl LayoutBoxBase {
         // clear the cached intrinsic sizes of the parent. But if the contributions are
         // purely extrinsic, then the intrinsic sizes of the ancestors won't be affected,
         // and we can keep the cache.
-        !self.base_fragment_info.is_anonymous() &&
-            self.outer_inline_content_sizes_depend_on_content
+        !self.base_fragment_info.is_anonymous()
+            && self
+                .outer_inline_content_sizes_depend_on_content
                 .load(Ordering::Relaxed)
     }
 
@@ -306,13 +307,13 @@ impl LayoutBoxBase {
             return None;
         };
 
-        if result.containing_block_size != containing_block.size ||
-            result.containing_block_writing_mode != containing_block.style.writing_mode ||
-            result.containing_block_justify_items !=
-                containing_block.style.get_justify_items().computed.0.0 ||
-            result.collapsible_with_parent_start_margin != collapsible_with_parent_start_margin ||
-            result.ignore_block_margins_for_stretch != ignore_block_margins_for_stretch ||
-            result.has_inline_parent != has_inline_parent
+        if result.containing_block_size != containing_block.size
+            || result.containing_block_writing_mode != containing_block.style.writing_mode
+            || result.containing_block_justify_items
+                != containing_block.style.get_justify_items().computed.0.0
+            || result.collapsible_with_parent_start_margin != collapsible_with_parent_start_margin
+            || result.ignore_block_margins_for_stretch != ignore_block_margins_for_stretch
+            || result.has_inline_parent != has_inline_parent
         {
             return None;
         }

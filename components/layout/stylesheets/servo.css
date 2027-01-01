@@ -441,13 +441,11 @@ details[open]::details-content {
 }
 
 /*
- * Until servo supports svg properly, make sure to at least prevent svg
- * children from being layed out and rendered like usual html.
- * https://github.com/servo/servo/issues/10646
+ * SVG children must not be hidden here: an inline `<svg>` is rasterised from a copy of itself
+ * that carries the computed style of the page, so a user-agent `display: none` would reach the
+ * copy and make usvg drop the whole drawing. The children generate no box anyway, because the
+ * `<svg>` element itself is laid out as a replaced element (components/layout/replaced.rs:203).
  */
-svg > * {
-  display: none;
-}
 
 *|*::-servo-anonymous-box {
   unicode-bidi: inherit;

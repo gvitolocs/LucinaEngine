@@ -10,6 +10,7 @@ use app_units::{AU_PER_PX, Au};
 use clip::Clip;
 pub(crate) use clip::ClipId;
 use euclid::{Box2D, Point2D, Rect, Scale, SideOffsets2D, Size2D, UnknownUnit, Vector2D};
+use fonts::advance_extent::range_extent;
 use fonts::{FontMetrics, ShapedTextSlice};
 use gradient::WebRenderGradient;
 use layout_api::ReflowStatistics;
@@ -26,6 +27,7 @@ use style::computed_values::background_blend_mode::SingleComputedValue as Backgr
 use style::computed_values::border_image_outset::T as BorderImageOutset;
 use style::computed_values::mix_blend_mode::T as ComputedMixBlendMode;
 use style::computed_values::overflow_x::T as ComputedOverflow;
+use style::computed_values::pointer_events::T as PointerEvents;
 use style::computed_values::text_decoration_style::T as ComputedTextDecorationStyle;
 use style::computed_values::text_decoration_thickness::T as TextDecorationThickness;
 use style::dom::OpaqueNode;
@@ -33,8 +35,9 @@ use style::properties::ComputedValues;
 use style::properties::longhands::visibility::computed_value::T as Visibility;
 use style::properties::style_structs::Border;
 use style::values::computed::basic_shape::ClipPath as ComputedClipPath;
+use style::values::computed::image::Image as ComputedImage;
 use style::values::computed::{
-    BorderImageSideWidth, BorderImageWidth, BorderStyle, LengthPercentage,
+    BorderImageSideWidth, BorderImageWidth, BorderStyle, Inert, Interactivity, LengthPercentage,
     NonNegativeLengthOrNumber, NumberOrPercentage, OutlineStyle,
 };
 use style::values::generics::NonNegative;
@@ -336,7 +339,14 @@ impl DisplayListBuilder<'_> {
                         info.origin,
                         *parent_spatial_node_id,
                         info.transform_style,
-                        PropertyBinding::Value(*info.transform.to_transform()),
+                        match info.animation_binding {
+                            // LucinaNet: an animated transform, updated without a new display list.
+                            Some(id) => PropertyBinding::Binding(
+                                PropertyBindingKey::new(id),
+                                *info.transform.to_transform(),
+                            ),
+                            None => PropertyBinding::Value(*info.transform.to_transform()),
+                        },
                         info.kind,
                     );
                     self.wr().pop_reference_frame();
@@ -450,9 +460,9 @@ impl DisplayListBuilder<'_> {
             .used_transform_style(fragment.base.flags)
             .to_webrender();
 
-        if !style.has_effective_transform_or_perspective(FragmentFlags::empty()) &&
-            (transform_style == TransformStyle::Flat &&
-                !stacking_context.participates_in_a_3d_rendering_context)
+        if !style.has_effective_transform_or_perspective(FragmentFlags::empty())
+            && (transform_style == TransformStyle::Flat
+                && !stacking_context.participates_in_a_3d_rendering_context)
         {
             return false;
         }
@@ -516,12 +526,13 @@ impl DisplayListBuilder<'_> {
 
                 // WebRender only uses the stacking context to apply certain effects. If we don't
                 // actually need to create a stacking context, just avoid creating one.
-                if !is_blend_container &&
-                    effects.filter.0.is_empty() &&
-                    effects.backdrop_filter.0.is_empty() &&
-                    effects.opacity == 1.0 &&
-                    effects.mix_blend_mode == ComputedMixBlendMode::Normal &&
-                    style.get_svg().clip_path == ComputedClipPath::None
+                if !is_blend_container
+                    && effects.filter.0.is_empty()
+                    && effects.backdrop_filter.0.is_empty()
+                    && effects.opacity == 1.0
+                    && stacking_context.compositor_opacity_binding.is_none()
+                    && effects.mix_blend_mode == ComputedMixBlendMode::Normal
+                    && style.get_svg().clip_path == ComputedClipPath::None
                 {
                     return false;
                 }
@@ -533,7 +544,13 @@ impl DisplayListBuilder<'_> {
                     .iter()
                     .map(|filter| FilterToWebRender::to_webrender(filter, &style))
                     .collect();
-                if effects.opacity != 1.0 {
+                if let Some(id) = stacking_context.compositor_opacity_binding {
+                    // LucinaNet: an animated opacity, updated without a new display list.
+                    filters.push(wr::FilterOp::Opacity(
+                        PropertyBinding::Binding(PropertyBindingKey::new(id), effects.opacity),
+                        effects.opacity,
+                    ));
+                } else if effects.opacity != 1.0 {
                     filters.push(wr::FilterOp::Opacity(
                         effects.opacity.into(),
                         effects.opacity,
@@ -594,6 +611,27 @@ impl DisplayListBuilder<'_> {
             clip_chain_id: self.clip_chain_id(state.clip_id),
             flags: style.webrender_primitive_flags(),
         }
+    }
+
+    /// Push a hit test item covering `rect`, so that WebRender knows that this pipeline is the one
+    /// under the cursor there and not a pipeline painted below this fragment's own.
+    fn push_hit_test_with_common(
+        &mut self,
+        state: &TraversalState,
+        rect: LayoutRect,
+        style: &ComputedValues,
+    ) {
+        let external_scroll_node_id = self
+            .paint_info
+            .external_scroll_id_for_scroll_tree_node(state.spatial_id);
+        let common = self.common_properties(state, rect, style);
+        self.wr().push_hit_test(
+            common.clip_rect,
+            common.clip_chain_id,
+            common.spatial_id,
+            common.flags,
+            (external_scroll_node_id.0, 0), /* tag */
+        );
     }
 
     /// Draw highlights around the node that is currently hovered in the devtools.
@@ -866,8 +904,8 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
     fn visit_box(&mut self, state: &TraversalState, fragment: &BoxFragmentWithStyle<'_>) {
         fragment.base.visit_fragment(self);
 
-        if let Some(mut inspector_highlight) = self.inspector_highlight.take() &&
-            fragment.base.tag == Some(inspector_highlight.tag)
+        if let Some(mut inspector_highlight) = self.inspector_highlight.take()
+            && fragment.base.tag == Some(inspector_highlight.tag)
         {
             inspector_highlight.register_fragment_of_highlighted_dom_node(self, state, fragment);
             self.inspector_highlight = Some(inspector_highlight);
@@ -934,15 +972,69 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             .to_webrender();
         let common = self.common_properties(state, clip, &style);
 
-        if let Some(image_key) = fragment.image_key {
-            self.wr().push_image(
-                &common,
+        // LucinaNet: a video frame is the only image whose `yuv` planes are set, and the only one
+        // that carries no `load_time`; those two mark the traces of the video image race, which
+        // otherwise would print for every image of the page.
+        if fragment.yuv.is_some() || fragment.load_time.is_none() {
+            profile_traits::video_trace!(
+                "display list: {:?} key={:?} planes={} rect={:?} natural={:?}{} url={:?}",
+                if fragment.yuv.is_some() {
+                    "video"
+                } else {
+                    "image"
+                },
+                fragment.image_key,
+                fragment.yuv.is_some(),
                 rect,
-                image_rendering,
-                wr::AlphaType::PremultipliedAlpha,
-                image_key,
-                wr::ColorF::WHITE,
+                (fragment.natural_width, fragment.natural_height),
+                if fragment.image_key.is_none() {
+                    " -> NO PRIM"
+                } else {
+                    ""
+                },
+                fragment.url.as_ref().map(|url| url.as_str())
             );
+        }
+
+        if let Some(image_key) = fragment.image_key {
+            if let Some(planes) = fragment.yuv {
+                // LucinaNet: a video frame as three planes. WebRender may composite it as a
+                // surface of its own, which is what Gecko asks of it for video, but its
+                // software compositor blits that surface at the plane's coded size: it only
+                // fills the box when the box is exactly that big in device pixels. Otherwise
+                // the prim has to stay with the image shader, which is the path that scales.
+                let mut common = common;
+                let one_to_one = compositor_surface_is_one_to_one(
+                    &rect,
+                    fragment.natural_width.zip(fragment.natural_height),
+                    self.device_pixel_ratio.get(),
+                );
+                profile_traits::video_trace!(
+                    "display list: yuv prim compositor_surface={one_to_one} rect={rect:?}"
+                );
+                if one_to_one {
+                    common.flags |= wr::PrimitiveFlags::PREFER_COMPOSITOR_SURFACE
+                        | wr::PrimitiveFlags::SUPPORTS_EXTERNAL_COMPOSITOR_SURFACE;
+                }
+                self.wr().push_yuv_image(
+                    &common,
+                    rect,
+                    wr::YuvData::PlanarYCbCr(image_key, planes.u, planes.v),
+                    wr::ColorDepth::Color8,
+                    planes.color_space,
+                    planes.color_range,
+                    image_rendering,
+                );
+            } else {
+                self.wr().push_image(
+                    &common,
+                    rect,
+                    image_rendering,
+                    wr::AlphaType::PremultipliedAlpha,
+                    image_key,
+                    wr::ColorF::WHITE,
+                );
+            }
 
             if self
                 .paint_timing_handler
@@ -980,6 +1072,12 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
                     );
                 }
             }
+        }
+
+        // LucinaNet: WebRender picks the hit test item nearest the top of the display list, so an
+        // image painted over an iframe has to claim its own rectangle or the iframe steals the click.
+        if !rect.is_empty() && style_receives_pointer_events(&style) {
+            self.push_hit_test_with_common(state, rect, &style);
         }
 
         if fragment.showing_broken_image_icon {
@@ -1097,6 +1195,7 @@ impl PaintTraversalHandler for DisplayListBuilder<'_> {
             style: &source_style,
             painting_area_override: Some(painting_area),
             positioning_area_override: None,
+            mask: false,
         };
         fragment_builder.build_background_image(self, state, &painter);
     }
@@ -1236,16 +1335,45 @@ impl Fragment {
         // For glyphs, we use `-webkit-text-fill-color` resolved against `color`, rather than `color` directly.
         // See <https://compat.spec.whatwg.org/#the-webkit-text-fill-color>.
         let glyph_fill_color =
-            parent_style.resolve_color(parent_style.get__webkit_text_fill_color());
+            rgba(parent_style.resolve_color(parent_style.get__webkit_text_fill_color()));
 
-        builder.webrender_display_list_builder.push_text(
-            &common,
-            glyph_bounds,
-            &builder.glyph_buffer,
-            fragment.font_key,
-            rgba(glyph_fill_color),
-            None,
-        );
+        if let Some(background) = state.text_background_clip.as_deref() {
+            // `background-clip: text`: the enclosing background is sampled at each glyph and drawn
+            // as the glyph color, because WebRender cannot clip a primitive to a glyph run. With
+            // the `-webkit-text-fill-color: transparent` idiom the glyph shows the background
+            // alone. Consecutive glyphs which sample to the same color share one text run.
+            let colors: Vec<wr::ColorF> = builder
+                .glyph_buffer
+                .iter()
+                .map(|glyph| background.color_at(glyph.point, glyph_fill_color))
+                .collect();
+            let mut start = 0;
+            while start < colors.len() {
+                let color = colors[start];
+                let mut end = start + 1;
+                while end < colors.len() && quantized(colors[end]) == quantized(color) {
+                    end += 1;
+                }
+                builder.webrender_display_list_builder.push_text(
+                    &common,
+                    glyph_bounds,
+                    &builder.glyph_buffer[start..end],
+                    fragment.font_key,
+                    color,
+                    None,
+                );
+                start = end;
+            }
+        } else {
+            builder.webrender_display_list_builder.push_text(
+                &common,
+                glyph_bounds,
+                &builder.glyph_buffer,
+                fragment.font_key,
+                glyph_fill_color,
+                None,
+            );
+        }
 
         if builder
             .paint_timing_handler
@@ -1269,8 +1397,8 @@ impl Fragment {
                 );
 
                 // Accumulate this text fragment for LCP by the containing element's tag
-                if let Some(tag) = state.containing_element_tag &&
-                    builder.largest_contentful_paint_enabled
+                if let Some(tag) = state.containing_element_tag
+                    && builder.largest_contentful_paint_enabled
                 {
                     let transform = builder
                         .paint_info
@@ -1344,8 +1472,8 @@ impl Fragment {
                 TextDecorationLine::UNDERLINE => (
                     text_decoration.color,
                     text_decoration.style,
-                    font_metrics.ascent - font_metrics.underline_offset +
-                        text_decoration.underline_offset,
+                    font_metrics.ascent - font_metrics.underline_offset
+                        + text_decoration.underline_offset,
                     resolve_thickness(&text_decoration.thickness),
                 ),
                 // <https://drafts.csswg.org/css-text-decor-4/#valdef-text-decoration-line-spelling-error>
@@ -1412,9 +1540,9 @@ impl Fragment {
             // the original rectangle.
             if matches!(
                 style,
-                ComputedTextDecorationStyle::Dotted |
-                    ComputedTextDecorationStyle::Dashed |
-                    ComputedTextDecorationStyle::Wavy,
+                ComputedTextDecorationStyle::Dotted
+                    | ComputedTextDecorationStyle::Dashed
+                    | ComputedTextDecorationStyle::Wavy,
             ) {
                 rect.min.x = rect.min.x.min(0.0);
             }
@@ -1490,8 +1618,8 @@ impl Fragment {
         // offsets. This allows updating this selection directly from the DOM (skipping layout).
         let selection_character_range = run_data.map_dom_range_to_transformed_range(selection);
 
-        if fragment.character_range_in_dom_node.start > selection_character_range.end ||
-            fragment.character_range_in_dom_node.end < selection_character_range.start
+        if fragment.character_range_in_dom_node.start > selection_character_range.end
+            || fragment.character_range_in_dom_node.end < selection_character_range.start
         {
             return;
         }
@@ -1500,53 +1628,20 @@ impl Fragment {
         // layout will push an empty fragment in order to trigger painting of the cursor on an empty line.
         // This code ensure that it is only painted if the cursor is on the starting index of the empty
         // fragment.
-        if fragment.is_empty_for_text_cursor &&
-            !fragment
+        if fragment.is_empty_for_text_cursor
+            && !fragment
                 .character_range_in_dom_node
                 .contains(&selection_character_range.start)
         {
             return;
         }
 
-        let mut current_character_index = fragment.character_range_in_dom_node.start;
-        let mut current_advance = Au::zero();
-        let mut start_advance = None;
-        let mut end_advance = None;
-        for glyph_store in fragment.glyphs.iter() {
-            let glyph_store_character_count = glyph_store.character_count();
-            if current_character_index + glyph_store_character_count <
-                selection_character_range.start
-            {
-                current_advance += glyph_store.total_advance() +
-                    (fragment.justification_adjustment *
-                        glyph_store.total_word_separators() as i32);
-                current_character_index += glyph_store_character_count;
-                continue;
-            }
-
-            if current_character_index >= selection_character_range.end {
-                break;
-            }
-
-            for glyph in glyph_store.glyphs() {
-                if current_character_index >= selection_character_range.start {
-                    start_advance = start_advance.or(Some(current_advance));
-                }
-
-                current_character_index += glyph.character_count();
-                current_advance += glyph.advance();
-                if glyph.char_is_word_separator() {
-                    current_advance += fragment.justification_adjustment;
-                }
-
-                if current_character_index <= selection_character_range.end {
-                    end_advance = Some(current_advance);
-                }
-            }
-        }
-
-        let start_x = start_advance.unwrap_or(current_advance);
-        let end_x = end_advance.unwrap_or(current_advance);
+        let (start_x, end_x) = range_extent(
+            &fragment.glyphs,
+            fragment.character_range_in_dom_node.start,
+            fragment.justification_adjustment,
+            &selection_character_range,
+        );
 
         let fragment_rect = fragment.base.rect();
         let fragment_origin =
@@ -1624,6 +1719,15 @@ impl Fragment {
             property_binding,
         );
     }
+}
+
+/// Whether a fragment takes part in hit testing at all, mirroring what [`HitTest`] requires of a
+/// fragment when hit testing in layout (<https://drafts.csswg.org/css-ui-4/#inertness>).
+fn style_receives_pointer_events(style: &ComputedValues) -> bool {
+    let ui = style.get_inherited_ui();
+    ui.pointer_events != PointerEvents::None
+        && ui._moz_inert != Inert::Inert
+        && ui.interactivity != Interactivity::Inert
 }
 
 struct BuilderForBoxFragment<'a> {
@@ -1774,17 +1878,20 @@ impl<'a> BuilderForBoxFragment<'a> {
             .effective_overflow(self.fragment.base.flags);
         let scrolls_via_user_input =
             |overflow| matches!(overflow, ComputedOverflow::Scroll | ComputedOverflow::Auto);
-        if (scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y)) &&
-            self.fragment.style().get_inherited_ui().pointer_events !=
-                style::computed_values::pointer_events::T::None
-        {
-            let mut inner_state = state.clone();
-            inner_state.spatial_id = self
-                .fragment
-                .generated_scroll_tree_node_id()
-                .unwrap_or(state.spatial_id);
-            inner_state.clip_id = self.fragment.generated_clip_id().unwrap_or(state.clip_id);
+        let scrolls = scrolls_via_user_input(overflow.x) || scrolls_via_user_input(overflow.y);
 
+        if !style_receives_pointer_events(self.fragment.style()) {
+            return;
+        }
+
+        let mut inner_state = state.clone();
+        inner_state.spatial_id = self
+            .fragment
+            .generated_scroll_tree_node_id()
+            .unwrap_or(state.spatial_id);
+        inner_state.clip_id = self.fragment.generated_clip_id().unwrap_or(state.clip_id);
+
+        if scrolls {
             self.build_hit_test(
                 builder,
                 &inner_state,
@@ -1793,6 +1900,16 @@ impl<'a> BuilderForBoxFragment<'a> {
                     .translate(self.containing_block_origin.to_vector())
                     .to_webrender(),
             );
+        } else if !self
+            .fragment
+            .base
+            .flags
+            .contains(FragmentFlags::IS_ROOT_ELEMENT)
+            && !self.border_rect.is_empty()
+        {
+            // The root element is not pushed here because the viewport sized hit test at the
+            // bottom of the display list already covers it.
+            self.build_hit_test(builder, &inner_state, self.border_rect);
         }
     }
 
@@ -1802,18 +1919,109 @@ impl<'a> BuilderForBoxFragment<'a> {
         state: &TraversalState,
         rect: LayoutRect,
     ) {
-        let external_scroll_node_id = builder
-            .paint_info
-            .external_scroll_id_for_scroll_tree_node(state.spatial_id);
+        builder.push_hit_test_with_common(state, rect, self.fragment.style());
+    }
 
-        let common = builder.common_properties(state, rect, self.fragment.style());
-        builder.wr().push_hit_test(
-            common.clip_rect,
-            common.clip_chain_id,
-            common.spatial_id,
-            common.flags,
-            (external_scroll_node_id.0, 0), /* tag */
+    /// CSS masking for what icons use it for: a solid colour seen through one mask image, the box's
+    /// `background-color` drawn in the shape of `mask-image`. The filter replaces the image's colour with
+    /// the box's and keeps its alpha. Masks over images, gradients or children are not painted.
+    ///
+    /// Returns whether the `background-color` was handled, so that a mask this cannot paint does not
+    /// take the background down with it.
+    fn build_masked_color(
+        &mut self,
+        builder: &mut DisplayListBuilder,
+        state: &TraversalState,
+        style: &ComputedValues,
+        color: AbsoluteColor,
+    ) -> bool {
+        let Some(mask) = style.get_svg().mask_image.0.first() else {
+            return false;
+        };
+        // Only a mask taken from an image is supported. A `mask-image` that is a gradient or a
+        // colour would need a masking primitive which WebRender does not offer from layout.
+        if !matches!(mask, ComputedImage::Url(_) | ComputedImage::ImageSet(_)) {
+            return false;
+        }
+        let node = self.fragment.base.tag.map(|tag| tag.node);
+        // Until it loads, and if it never does, the mask shows nothing.
+        let Ok(ResolvedImage::Image { image, size, .. }) =
+            builder.image_resolver.resolve_image(node, mask)
+        else {
+            return true;
+        };
+        let painter = BackgroundPainter {
+            style,
+            painting_area_override: None,
+            positioning_area_override: Some(self.border_rect),
+            mask: true,
+        };
+        // A vector image which only has a `viewBox` still reports its natural size, but an image
+        // whose size came back degenerate must not make `mask-size: auto` degenerate with it.
+        let intrinsic = if size.width > 0.0 && size.height > 0.0 {
+            NaturalSizes::from_width_and_height(size.width, size.height)
+        } else {
+            NaturalSizes::empty()
+        };
+        let Some(layer) = background::layout_layer(self, &painter, builder, state, 0, intrinsic)
+        else {
+            return true;
+        };
+        let scale = builder.device_pixel_ratio.get();
+        // Rasterize to whole device pixels, and never to none: a `mask-size` below one pixel would
+        // otherwise truncate to a zero-sized image, which paints nothing at all.
+        let tile = Size2D::new(
+            (layer.tile_size.width * scale).ceil().max(1.0),
+            (layer.tile_size.height * scale).ceil().max(1.0),
         );
+        let Some(image_key) =
+            builder
+                .image_resolver
+                .image_key_from_cached_image(&image, tile.to_i32(), node)
+        else {
+            return true;
+        };
+        let color = rgba(color);
+        let mut matrix = [0.0; 20];
+        matrix[15] = color.a;
+        matrix[16..19].copy_from_slice(&[color.r, color.g, color.b]);
+        let spatial_id = builder.spatial_id(state.spatial_id);
+        builder.wr().push_stacking_context(
+            spatial_id,
+            PrimitiveFlags::default(),
+            None,
+            TransformStyle::Flat,
+            wr::MixBlendMode::Normal,
+            &[wr::FilterOp::ColorMatrix(matrix)],
+            &[],
+            RasterSpace::Screen,
+            Default::default(),
+            None,
+        );
+        if layer.repeat {
+            builder.wr().push_repeating_image(
+                &layer.common,
+                layer.bounds,
+                layer.tile_size,
+                layer.tile_spacing,
+                style.get_image_rendering().to_webrender(),
+                wr::AlphaType::PremultipliedAlpha,
+                image_key,
+                wr::ColorF::WHITE,
+            );
+        } else {
+            builder.wr().push_image(
+                &layer.common,
+                layer.bounds,
+                style.get_image_rendering().to_webrender(),
+                wr::AlphaType::PremultipliedAlpha,
+                image_key,
+                wr::ColorF::WHITE,
+            );
+        }
+        builder.wr().pop_stacking_context();
+        builder.mark_is_paintable();
+        true
     }
 
     fn build_background_for_painter(
@@ -1824,13 +2032,24 @@ impl<'a> BuilderForBoxFragment<'a> {
     ) {
         let b = painter.style.get_background();
         let background_color = painter.style.resolve_color(&b.background_color);
-        if background_color.alpha > 0.0 {
-            // https://drafts.csswg.org/css-backgrounds/#background-color
-            // “The background color is clipped according to the background-clip
-            //  value associated with the bottom-most background image layer.”
-            let layer_index = b.background_image.0.len() - 1;
-            let bounds = painter.painting_area(self, builder, layer_index);
-            let common = painter.common_properties(self, builder, state, layer_index, bounds);
+        let is_none = |image: &ComputedImage| matches!(image, ComputedImage::None);
+        // https://drafts.csswg.org/css-backgrounds/#background-color
+        // “The background color is clipped according to the background-clip
+        //  value associated with the bottom-most background image layer.”
+        let bottom_most_layer = b.background_image.0.len() - 1;
+        // A `background-clip: text` color is never a rectangle; it is sampled into the glyphs, see
+        // [`background::TextBackgroundClip`].
+        let color_clips_to_text = painter.layer_clips_to_text(bottom_most_layer);
+        if background_color.alpha > 0.0
+            && !color_clips_to_text
+            && b.background_image.0.iter().all(is_none)
+            && self.build_masked_color(builder, state, painter.style, background_color)
+        {
+            return;
+        }
+        if background_color.alpha > 0.0 && !color_clips_to_text {
+            let bounds = painter.painting_area(self, builder, bottom_most_layer);
+            let common = painter.common_properties(self, builder, state, bottom_most_layer, bounds);
             builder
                 .wr()
                 .push_rect(&common, bounds, rgba(background_color));
@@ -1888,8 +2107,8 @@ impl<'a> BuilderForBoxFragment<'a> {
             return;
         }
         // If the `<body>` background was inherited by the root element, don't paint it again here.
-        if !builder.paint_body_background &&
-            flags.intersects(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT)
+        if !builder.paint_body_background
+            && flags.intersects(FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT)
         {
             return;
         }
@@ -1913,6 +2132,7 @@ impl<'a> BuilderForBoxFragment<'a> {
                             .translate(self.containing_block_origin.to_vector())
                             .to_webrender(),
                     ),
+                    mask: false,
                 };
                 self.build_background_for_painter(builder, state, &painter);
             }
@@ -1922,6 +2142,7 @@ impl<'a> BuilderForBoxFragment<'a> {
             style: self.fragment.style(),
             painting_area_override: None,
             positioning_area_override: None,
+            mask: false,
         };
         self.build_background_for_painter(builder, state, &painter);
     }
@@ -1972,6 +2193,11 @@ impl<'a> BuilderForBoxFragment<'a> {
         let node = self.fragment.base.tag.map(|tag| tag.node);
         // Reverse because the property is top layer first, we want to paint bottom layer first.
         for (index, image) in b.background_image.0.iter().enumerate().rev() {
+            // A `background-clip: text` layer is sampled into the glyphs of this box's text, and
+            // must not also paint the box: see [`background::TextBackgroundClip`].
+            if painter.layer_clips_to_text(index) {
+                continue;
+            }
             let Ok(resolved_image) = builder.image_resolver.resolve_image(node, image) else {
                 continue;
             };
@@ -2509,6 +2735,14 @@ fn rgba(color: AbsoluteColor) -> wr::ColorF {
     )
 }
 
+/// A [`wr::ColorF`] rounded to eight bits per channel, which is how it is stored and blended
+/// anyway. Two `background-clip: text` samples which agree here are indistinguishable, so the
+/// glyphs between them can share one WebRender text run.
+fn quantized(color: wr::ColorF) -> [u8; 4] {
+    let byte = |channel: f32| (channel.clamp(0.0, 1.0) * 255.0).round() as u8;
+    [byte(color.r), byte(color.g), byte(color.b), byte(color.a)]
+}
+
 /// Clear `glyphs` and fill it with a [`GlyphInstance`] for every glyph in the given
 /// `shaped_text_slices`. Return a tuple that contains:
 ///
@@ -2743,10 +2977,10 @@ impl BoxFragment {
     fn border_radius(&self) -> BorderRadius {
         let style = self.style();
         let border = style.get_border();
-        if border.border_top_left_radius.0.is_zero() &&
-            border.border_top_right_radius.0.is_zero() &&
-            border.border_bottom_right_radius.0.is_zero() &&
-            border.border_bottom_left_radius.0.is_zero()
+        if border.border_top_left_radius.0.is_zero()
+            && border.border_top_right_radius.0.is_zero()
+            && border.border_bottom_right_radius.0.is_zero()
+            && border.border_bottom_left_radius.0.is_zero()
         {
             return BorderRadius::zero();
         }
@@ -2790,5 +3024,99 @@ impl BaseFragment {
             },
             FragmentStatus::Clean => {},
         }
+    }
+}
+
+/// Would a compositor surface, which WebRender sizes from the YUV plane alone, cover `rect`
+/// exactly? `coded_size` is that plane size, kept as the natural size in CSS pixels at `dppx` 1.
+fn compositor_surface_is_one_to_one(
+    rect: &LayoutRect,
+    coded_size: Option<(Au, Au)>,
+    dppx: f32,
+) -> bool {
+    coded_size.is_some_and(|(coded_width, coded_height)| {
+        (rect.width() * dppx).round() == coded_width.to_f32_px().round()
+            && (rect.height() * dppx).round() == coded_height.to_f32_px().round()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use app_units::Au;
+    use webrender_api::units::{LayoutPoint, LayoutRect, LayoutSize};
+
+    use super::compositor_surface_is_one_to_one;
+
+    fn coded_size(width: f32, height: f32) -> Option<(Au, Au)> {
+        Some((Au::from_f32_px(width), Au::from_f32_px(height)))
+    }
+
+    fn box_rect(width: f32, height: f32) -> LayoutRect {
+        LayoutRect::from_origin_and_size(LayoutPoint::new(0.0, 0.0), LayoutSize::new(width, height))
+    }
+
+    #[test]
+    fn a_box_the_size_of_the_frame_is_promoted() {
+        assert!(compositor_surface_is_one_to_one(
+            &box_rect(640.0, 360.0),
+            coded_size(640.0, 360.0),
+            1.0
+        ));
+    }
+
+    #[test]
+    fn a_box_the_size_of_the_frame_at_its_device_size_is_promoted() {
+        assert!(compositor_surface_is_one_to_one(
+            &box_rect(320.0, 180.0),
+            coded_size(640.0, 360.0),
+            2.0
+        ));
+        assert!(compositor_surface_is_one_to_one(
+            &box_rect(1280.0, 720.0),
+            coded_size(640.0, 360.0),
+            0.5
+        ));
+    }
+
+    #[test]
+    fn a_scaled_box_is_not_promoted() {
+        // `object-fit: contain` of a 640x360 frame in a 960x270 box.
+        assert!(!compositor_surface_is_one_to_one(
+            &box_rect(480.0, 270.0),
+            coded_size(640.0, 360.0),
+            1.0
+        ));
+        assert!(!compositor_surface_is_one_to_one(
+            &box_rect(960.0, 270.0),
+            coded_size(640.0, 360.0),
+            1.0
+        ));
+    }
+
+    #[test]
+    fn only_one_dimension_matching_is_not_promoted() {
+        assert!(!compositor_surface_is_one_to_one(
+            &box_rect(640.0, 300.0),
+            coded_size(640.0, 360.0),
+            1.0
+        ));
+    }
+
+    #[test]
+    fn subpixel_rounding_still_counts_as_one_to_one() {
+        assert!(compositor_surface_is_one_to_one(
+            &box_rect(639.6, 360.4),
+            coded_size(640.0, 360.0),
+            1.0
+        ));
+    }
+
+    #[test]
+    fn an_unknown_coded_size_is_not_promoted() {
+        assert!(!compositor_surface_is_one_to_one(
+            &box_rect(640.0, 360.0),
+            None,
+            1.0
+        ));
     }
 }

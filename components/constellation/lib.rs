@@ -16,6 +16,7 @@ mod constellation_webview;
 mod embedder;
 mod event_loop;
 mod logging;
+pub mod pending_requests;
 mod pipeline;
 #[cfg(feature = "multiprocess")]
 mod process_manager;

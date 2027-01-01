@@ -1,5 +1,5 @@
 [package]
-name = "servo-allocator"
+name = "lucina-allocator"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -11,6 +11,7 @@ description.workspace = true
 build = "build.rs"
 
 [lib]
+name = "servo_allocator"
 path = "lib.rs"
 
 [features]

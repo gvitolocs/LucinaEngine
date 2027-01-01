@@ -1,5 +1,5 @@
 [package]
-name = "servo-fonts"
+name = "lucina-fonts"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -16,11 +16,9 @@ test = true
 doctest = false
 
 [features]
-# Compile FreeType from source (freetype-sys/bundled) instead of searching
-# via pkg-config. If this feature is disabled, and pkg-config fails to find a
-# suitable freetype version, the build will fail!
-# Only affects targets where freetype-sys is a dependency (Linux/Android/OHOS)
-bundled_freetype = ["freetype-sys/bundled"]
+# Kept so that `servo/bundled_freetype` still resolves: fonts no longer use FreeType
+# (read-fonts, skrifa and lucina-fontface read them), so there is nothing to bundle.
+bundled_freetype = []
 tracing = ["dep:tracing"]
 
 [dependencies]
@@ -31,12 +29,13 @@ content-security-policy = { workspace = true }
 euclid = { workspace = true }
 font-types = { workspace = true }
 fonts_traits = { workspace = true }
-fontsan = { workspace = true }
 # FIXME (#34517): macOS only needs this when building servo without `--features media-gstreamer`
-harfbuzz-sys = { workspace = true, default-features = false, features = ["bundled"] }
+harfrust = "0.15"
 icu_locale_core = { workspace = true }
 icu_properties = { workspace = true, features = ["compiled_data"] }
 itertools = { workspace = true }
+# WOFF/WOFF2 decoding and OTS's checks in Rust, instead of fontsan (OTS, C++).
+lucina-fontsan = { path = "../../third_party/fonts/crates/lucina-fontsan" }
 libc = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
@@ -70,30 +69,22 @@ webrender_api = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 byteorder = { workspace = true }
-harfbuzz-sys = { workspace = true, features = ["coretext"] }
 objc2 = { workspace = true }
 objc2-core-foundation = { workspace = true }
 objc2-core-graphics = { workspace = true }
 objc2-core-text = { workspace = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))'.dependencies]
-freetype-sys = { workspace = true }
-harfbuzz-sys = { workspace = true, features = ["freetype"] }
+lucina-fontface = { path = "../../third_party/fonts/crates/lucina-fontface" }
 servo-allocator = { workspace = true }
 
 [target.'cfg(all(any(target_os = "linux", target_os = "freebsd"), not(target_env = "ohos")))'.dependencies]
-fontconfig_sys = { workspace = true }
 
 [target.'cfg(target_os = "android")'.dependencies]
 xml = { workspace = true }
 
-[target.'cfg(any(target_os = "android",target_env = "ohos"))'.dependencies]
-# Always bundle freetype on android and openharmony
-freetype-sys = { workspace = true, features = ["bundled"] }
-
 [target.'cfg(target_os = "windows")'.dependencies]
 dwrote = { workspace = true }
-harfbuzz-sys = { workspace = true, features = ["directwrite"] }
 winapi = { workspace = true }
 
 [lints]

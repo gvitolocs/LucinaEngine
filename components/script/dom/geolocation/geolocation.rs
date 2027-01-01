@@ -370,8 +370,8 @@ impl Geolocation {
     /// registered, and the next update from the embedder begins a fresh acquisition.
     fn complete_acquisition(&self, request_id: RequestId, completion: Completion) {
         self.queue_completion(request_id, completion);
-        if let Some(request) = self.requests.borrow().get(&request_id) &&
-            request.is_watch()
+        if let Some(request) = self.requests.borrow().get(&request_id)
+            && request.is_watch()
         {
             request.settled.set(false);
         }
@@ -490,8 +490,8 @@ impl Geolocation {
         };
 
         // Step 1. If watchId was passed and [[watchIDs]] does not contain watchId, terminate.
-        if let Some(watch_id) = watch_id &&
-            !self.watch_ids.borrow().contains(&watch_id)
+        if let Some(watch_id) = watch_id
+            && !self.watch_ids.borrow().contains(&watch_id)
         {
             self.discard_request(request_id);
             return;
@@ -503,8 +503,8 @@ impl Geolocation {
 
         // Step 5.1 and 5.2. Re-check the permission state now that acquisition is starting; it
         // may have been revoked while the document was hidden.
-        if descriptor_permission_state(PermissionName::Geolocation, Some(&self.global())) ==
-            PermissionState::Denied
+        if descriptor_permission_state(PermissionName::Geolocation, Some(&self.global()))
+            == PermissionState::Denied
         {
             self.terminate_with_error(
                 request_id,
@@ -518,12 +518,12 @@ impl Geolocation {
 
         // Step 5.3.2 and 5.3.3. Reuse the cached position if it is fresh enough and was acquired
         // in the same accuracy mode.
-        if options.maximum_age > 0 &&
-            let Some(cached_position) = self.cached_position.get()
+        if options.maximum_age > 0
+            && let Some(cached_position) = self.cached_position.get()
         {
             let cache_time = acquisition_time.saturating_sub(options.maximum_age as u64);
-            if cached_position.timestamp() > cache_time &&
-                cached_position.is_high_accuracy() == options.enable_high_accuracy
+            if cached_position.timestamp() > cache_time
+                && cached_position.is_high_accuracy() == options.enable_high_accuracy
             {
                 self.settle(request_id);
                 self.complete_acquisition(
@@ -558,8 +558,8 @@ impl Geolocation {
             );
             return;
         };
-        if watch_id.is_some() &&
-            let Some(request) = self.requests.borrow().get(&request_id)
+        if watch_id.is_some()
+            && let Some(request) = self.requests.borrow().get(&request_id)
         {
             request.watching.set(true);
         }
@@ -627,8 +627,8 @@ impl Geolocation {
         // A watch that was cleared while a reply was in flight produces nothing. A watch that
         // was terminated by an error is left alone: its completion task will remove it once the
         // error callback has run.
-        if let Some(watch_id) = watch_id &&
-            !self.watch_ids.borrow().contains(&watch_id)
+        if let Some(watch_id) = watch_id
+            && !self.watch_ids.borrow().contains(&watch_id)
         {
             let terminated = self
                 .requests

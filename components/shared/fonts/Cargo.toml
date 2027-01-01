@@ -1,5 +1,5 @@
 [package]
-name = "servo-fonts-traits"
+name = "lucina-fonts-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

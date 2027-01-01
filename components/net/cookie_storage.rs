@@ -25,7 +25,7 @@ use servo_base::generic_channel::GenericCallback;
 use servo_base::id::CookieStoreId;
 use servo_url::ServoUrl;
 
-use crate::cookie::ServoCookie;
+use crate::cookie::{SameSiteContext, ServoCookie};
 
 #[derive(Clone, Debug, Deserialize, Serialize, MallocSizeOf)]
 pub struct CookieStorage {
@@ -131,11 +131,11 @@ impl CookieStorage {
                 let existing_domain = c.cookie.domain().as_ref().unwrap().to_owned();
                 let existing_path = c.cookie.path().as_ref().unwrap().to_owned();
 
-                c.cookie.name() == cookie.cookie.name() &&
-                    c.cookie.secure().unwrap_or(false) &&
-                    (ServoCookie::domain_match(new_domain, existing_domain) ||
-                        ServoCookie::domain_match(existing_domain, new_domain)) &&
-                    ServoCookie::path_match(new_path, existing_path)
+                c.cookie.name() == cookie.cookie.name()
+                    && c.cookie.secure().unwrap_or(false)
+                    && (ServoCookie::domain_match(new_domain, existing_domain)
+                        || ServoCookie::domain_match(existing_domain, new_domain))
+                    && ServoCookie::path_match(new_path, existing_path)
             });
 
             if any_overlapping {
@@ -145,9 +145,10 @@ impl CookieStorage {
 
         // Step 11.1
         let position = cookies.iter().position(|c| {
-            c.cookie.domain() == cookie.cookie.domain() &&
-                c.cookie.path() == cookie.cookie.path() &&
-                c.cookie.name() == cookie.cookie.name()
+            c.cookie.domain() == cookie.cookie.domain()
+                && c.cookie.path() == cookie.cookie.path()
+                && c.cookie.name() == cookie.cookie.name()
+                && same_partition(c, cookie)
         });
 
         if let Some(ind) = position {
@@ -194,6 +195,18 @@ impl CookieStorage {
             .for_each(|cookie| cookie.set_expiry_time_in_past());
     }
 
+    /// LucinaNet: Chromium never restores session-only cookies (`!cookie.persistent`) into a
+    /// fresh startup session. Restoring stale session cookies from `cookie_jar.json` across
+    /// restarts (e.g. AU SAML `Identify_SessionId`/`AuthenticationConnectionId`, MitID
+    /// `Flow`/`Challenge`, Entra ID `esctx`) traps users in "Restart login" errors, so call
+    /// this right after deserializing the jar at startup.
+    pub fn retain_persistent_cookies(&mut self) {
+        self.cookies_map
+            .values_mut()
+            .for_each(|cookies| cookies.retain(|cookie| cookie.persistent));
+        self.cookies_map.retain(|_, cookies| !cookies.is_empty());
+    }
+
     pub fn clear_storage(&mut self, url: Option<&ServoUrl>) {
         if let Some(url) = url {
             let domain = reg_host(url.host_str().unwrap_or(""));
@@ -219,7 +232,23 @@ impl CookieStorage {
     }
 
     // http://tools.ietf.org/html/rfc6265#section-5.3
-    pub fn push(&mut self, mut cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
+    pub fn push(&mut self, cookie: ServoCookie, url: &ServoUrl, source: CookieSource) {
+        self.push_in_context(cookie, url, source, &SameSiteContext::default());
+    }
+
+    /// As [`CookieStorage::push`], scoping a CHIPS `Partitioned` cookie to the top-level site the
+    /// response was received in.
+    pub fn push_in_context(
+        &mut self,
+        mut cookie: ServoCookie,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &SameSiteContext,
+    ) {
+        if cookie.partitioned {
+            cookie.partition_key = context.site_for_cookies.clone();
+        }
+
         // https://www.ietf.org/id/draft-ietf-httpbis-cookie-alone-01.txt Step 1
         if cookie.cookie.secure().unwrap_or(false) && !url.is_secure_scheme() {
             return;
@@ -352,8 +381,19 @@ impl CookieStorage {
 
     // http://tools.ietf.org/html/rfc6265#section-5.4
     pub fn cookies_for_url(&mut self, url: &ServoUrl, source: CookieSource) -> Option<String> {
+        self.cookies_for_url_in_context(url, source, &SameSiteContext::default())
+    }
+
+    /// As [`CookieStorage::cookies_for_url`], applying the `SameSite` and `Partitioned` rules of
+    /// RFC 6265bis and CHIPS for the site the retrieval is made from.
+    pub fn cookies_for_url_in_context(
+        &mut self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &SameSiteContext,
+    ) -> Option<String> {
         // Let cookie-list be the set of cookies from the cookie store
-        let cookie_list = self.cookies_data_for_url(url, source);
+        let cookie_list = self.cookies_data_for_url_in_context(url, source, context);
 
         let reducer = |acc: String, cookie: Cookie<'static>| -> String {
             // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order:
@@ -365,9 +405,9 @@ impl CookieStorage {
             (match acc.len() {
                 0 => acc,
                 _ => acc + "; ",
-            }) + cookie.name() +
-                "=" +
-                cookie.value()
+            }) + cookie.name()
+                + "="
+                + cookie.value()
         };
 
         // Serialize the cookie-list into a cookie-string by processing each cookie in the cookie-list in order
@@ -406,12 +446,28 @@ impl CookieStorage {
         url: &'a ServoUrl,
         source: CookieSource,
     ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
+        static DEFAULT_CONTEXT: SameSiteContext = SameSiteContext {
+            site_for_cookies: None,
+            is_top_level_navigation: false,
+            is_safe_method: false,
+        };
+        self.cookies_data_for_url_in_context(url, source, &DEFAULT_CONTEXT)
+    }
+
+    /// As [`CookieStorage::cookies_data_for_url`], applying the `SameSite` and `Partitioned` rules
+    /// of RFC 6265bis and CHIPS for the site the retrieval is made from.
+    pub fn cookies_data_for_url_in_context<'a>(
+        &'a mut self,
+        url: &'a ServoUrl,
+        source: CookieSource,
+        context: &'a SameSiteContext,
+    ) -> impl Iterator<Item = cookie::Cookie<'static>> + 'a {
         let domain = reg_host(url.host_str().unwrap_or(""));
         let cookies = self.cookies_map.entry(domain).or_default();
 
         cookies
             .iter_mut()
-            .filter(move |c| c.appropriate_for_url(url, source))
+            .filter(move |c| c.appropriate_for_url_in_context(url, source, context))
             .sorted_by(|a: &&mut ServoCookie, b: &&mut ServoCookie| {
                 // The user agent SHOULD sort the cookie-list
                 CookieStorage::cookie_comparator(a, b)
@@ -468,6 +524,17 @@ fn is_cookie_expired(cookie: &ServoCookie) -> bool {
     matches!(cookie.expiry_time, Some(date_time) if date_time <= SystemTime::now())
 }
 
+/// Whether an incoming cookie replaces a stored one, i.e. whether both belong to the same CHIPS
+/// partition.
+///
+/// A partitioned cookie and an unpartitioned cookie with the same name, domain and path are two
+/// distinct cookies (<https://datatracker.ietf.org/doc/draft-west-cookie-partitioning>), so an
+/// incoming cookie may only replace a stored one when both agree on the `Partitioned` attribute and
+/// on the top-level site the cookie is partitioned by.
+fn same_partition(stored: &ServoCookie, incoming: &ServoCookie) -> bool {
+    stored.partitioned == incoming.partitioned && stored.partition_key == incoming.partition_key
+}
+
 fn evict_one_cookie(is_secure_cookie: bool, cookies: &mut Vec<ServoCookie>) -> Option<ServoCookie> {
     // Remove non-secure cookie with oldest access time
     if let Some((index, _)) = get_oldest_accessed(false, cookies) {
@@ -500,8 +567,8 @@ fn get_oldest_accessed(
 ) -> Option<(usize, SystemTime)> {
     let mut oldest_accessed = None;
     for (i, c) in cookies.iter().enumerate() {
-        if (c.cookie.secure().unwrap_or(false) == is_secure_cookie) &&
-            oldest_accessed
+        if (c.cookie.secure().unwrap_or(false) == is_secure_cookie)
+            && oldest_accessed
                 .as_ref()
                 .is_none_or(|(_, current_oldest_time)| c.last_access < *current_oldest_time)
         {

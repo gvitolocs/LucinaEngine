@@ -124,8 +124,8 @@ impl StylesheetContext {
         };
 
         let mut style_content = std::mem::take(&mut self.data).to_vec();
-        if let Some((input, mut output)) = create_temp_files() &&
-            execute_js_beautify(
+        if let Some((input, mut output)) = create_temp_files()
+            && execute_js_beautify(
                 input.path(),
                 output.try_clone().unwrap(),
                 BeautifyFileType::Css,
@@ -349,8 +349,8 @@ impl FetchResponseListener for StylesheetContext {
         _: RequestId,
         metadata: Result<FetchMetadata, NetworkError>,
     ) {
-        if let Ok(metadata) = metadata.as_ref() &&
-            metadata.cors_status() == CorsStatus::Unsafe
+        if let Ok(metadata) = metadata.as_ref()
+            && metadata.cors_status() == CorsStatus::Unsafe
         {
             self.origin_clean = false;
         }
@@ -387,6 +387,14 @@ impl FetchResponseListener for StylesheetContext {
 
         let element = self.element.root();
 
+        // A network-level failure means the resource never fully arrived. Parsing whatever partial
+        // payload was buffered would report a truncated stylesheet as a successful load.
+        if status.is_err() {
+            let empty_stylesheet = self.empty_stylesheet(&document);
+            self.do_post_parse_tasks(false, empty_stylesheet, cx);
+            return;
+        }
+
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:process-the-linked-resource
         if element.is::<HTMLLinkElement>() {
             // Step 1. If the resource's Content-Type metadata is not text/css, then set success to false.
@@ -398,8 +406,8 @@ impl FetchResponseListener for StylesheetContext {
                 // > the URL of the external resource, and the Content-Type metadata of the
                 // > external resource is not a supported style sheet type, the user agent must
                 // > instead assume it to be text/css.
-                document.quirks_mode() == QuirksMode::Quirks &&
-                    document.origin().immutable().clone() == metadata.final_url.origin()
+                document.quirks_mode() == QuirksMode::Quirks
+                    && document.origin().immutable().clone() == metadata.final_url.origin()
             );
 
             if !is_css {
@@ -418,7 +426,9 @@ impl FetchResponseListener for StylesheetContext {
             }
         }
 
-        if metadata.status != http::StatusCode::OK {
+        // Any 2xx status carries a usable payload; only 200 used to be accepted, which discarded
+        // valid responses such as a 203 with a `text/css` content type.
+        if !metadata.status.is_success() {
             let empty_stylesheet = self.empty_stylesheet(&document);
             self.do_post_parse_tasks(false, empty_stylesheet, cx);
             return;
@@ -520,9 +530,9 @@ impl ElementStylesheetLoader<'_> {
 
         // If element's media attribute's value matches the environment and
         // element is potentially render-blocking, then block rendering on element.
-        context.is_render_blocking = element.media_attribute_matches_media_environment() &&
-            owner.potentially_render_blocking() &&
-            document.allows_adding_render_blocking_elements();
+        context.is_render_blocking = element.media_attribute_matches_media_environment()
+            && owner.potentially_render_blocking()
+            && document.allows_adding_render_blocking_elements();
         if context.is_render_blocking {
             document.increment_render_blocking_element_count();
         }

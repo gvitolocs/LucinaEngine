@@ -684,8 +684,8 @@ impl IndependentFormattingContext {
             box_offsets: inline_box_offsets,
             static_position_rect_axis: static_position_rect.get_axis(LogicalAxis::Inline),
             alignment: inline_alignment,
-            flip_anchor: original_parent_writing_mode.is_bidi_ltr() !=
-                containing_block_writing_mode.is_bidi_ltr(),
+            flip_anchor: original_parent_writing_mode.is_bidi_ltr()
+                != containing_block_writing_mode.is_bidi_ltr(),
             is_table_or_replaced,
         };
 
@@ -828,9 +828,9 @@ impl IndependentFormattingContext {
             .as_physical_deprecated(containing_block)
             .translate(containing_block_origin);
 
-        if is_cached &&
-            let Some(old_fragment) = self.base.fragments().first() &&
-            let Some(old_box_fragment) = old_fragment
+        if is_cached
+            && let Some(old_fragment) = self.base.fragments().first()
+            && let Some(old_box_fragment) = old_fragment
                 .retrieve_box_fragment()
                 .map(|fragment| fragment.clone()) &&
             physical_adjusted_content_rect == old_box_fragment.content_rect()
@@ -908,9 +908,9 @@ impl AbsoluteAxisSolver {
         ) {
             (None, None) => {
                 if self.flip_anchor {
-                    self.containing_size -
-                        self.static_position_rect_axis.origin -
-                        self.static_position_rect_axis.length
+                    self.containing_size
+                        - self.static_position_rect_axis.origin
+                        - self.static_position_rect_axis.length
                 } else {
                     self.static_position_rect_axis.origin
                 }
@@ -941,10 +941,10 @@ impl AbsoluteAxisSolver {
     #[inline]
     fn stretch_size(&self) -> Au {
         Au::zero().max(
-            self.available_space() -
-                self.padding_border_sum -
-                self.computed_margin_start.auto_is(Au::zero) -
-                self.computed_margin_end.auto_is(Au::zero),
+            self.available_space()
+                - self.padding_border_sum
+                - self.computed_margin_start.auto_is(Au::zero)
+                - self.computed_margin_end.auto_is(Au::zero),
         )
     }
 
@@ -1019,8 +1019,8 @@ impl AbsoluteAxisSolver {
         // TODO: https://drafts.csswg.org/css-writing-modes/#orthogonal-flows
 
         let self_value_matches_container = || {
-            self.axis == LogicalAxis::Block ||
-                self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
+            self.axis == LogicalAxis::Block
+                || self_writing_mode.is_bidi_ltr() == alignment_container_writing_mode.is_bidi_ltr()
         };
 
         // Here we resolve the alignment to either start, center, or end.
@@ -1047,9 +1047,9 @@ impl AbsoluteAxisSolver {
             //   and the block-end edge in `vertical-rl`; `right` is the reverse.
             // https://drafts.csswg.org/css-align/#valdef-justify-content-left
             AlignFlags::LEFT if self.axis == LogicalAxis::Block => {
-                if alignment_container_writing_mode.is_horizontal() ||
-                    alignment_container_writing_mode.block_start_physical_side() ==
-                        PhysicalSide::Left
+                if alignment_container_writing_mode.is_horizontal()
+                    || alignment_container_writing_mode.block_start_physical_side()
+                        == PhysicalSide::Left
                 {
                     AlignFlags::START
                 } else {
@@ -1058,9 +1058,9 @@ impl AbsoluteAxisSolver {
             },
             // https://drafts.csswg.org/css-align/#valdef-justify-content-right
             AlignFlags::RIGHT if self.axis == LogicalAxis::Block => {
-                if alignment_container_writing_mode.is_horizontal() ||
-                    alignment_container_writing_mode.block_start_physical_side() ==
-                        PhysicalSide::Right
+                if alignment_container_writing_mode.is_horizontal()
+                    || alignment_container_writing_mode.block_start_physical_side()
+                        == PhysicalSide::Right
                 {
                     AlignFlags::START
                 } else {
@@ -1106,8 +1106,8 @@ impl AbsoluteAxisSolver {
             AlignFlags::END => alignment_container.origin + free_space,
             _ => unreachable!(),
         };
-        if matches!(flags, AlignFlags::SAFE | AlignFlags::UNSAFE) ||
-            matches!(
+        if matches!(flags, AlignFlags::SAFE | AlignFlags::UNSAFE)
+            || matches!(
                 self.alignment,
                 AlignFlags::NORMAL | AlignFlags::AUTO | AlignFlags::STRETCH
             )

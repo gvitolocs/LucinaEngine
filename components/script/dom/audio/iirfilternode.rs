@@ -68,8 +68,8 @@ impl IIRFilterNodeMethods<crate::DomTypeHolder> for IIRFilterNode {
         context: &BaseAudioContext,
         options: &IIRFilterOptions,
     ) -> Fallible<DomRoot<IIRFilterNode>> {
-        if !(1..=20).contains(&options.feedforward.len()) ||
-            !(1..=20).contains(&options.feedback.len())
+        if !(1..=20).contains(&options.feedforward.len())
+            || !(1..=20).contains(&options.feedback.len())
         {
             return Err(Error::NotSupported(Some(
                 "Invalid number of filter coefficients".into(),

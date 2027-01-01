@@ -5,16 +5,16 @@
 use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use euclid::default::Size2D;
-use layout_api::MediaFrame;
+use layout_api::{MediaFrame, MediaFrameYuv};
 use media::{GLPlayerMsg, GLPlayerMsgForward, WindowGLContext};
 use paint_api::{CrossProcessPaintApi, ImageUpdate, SerializableImageData};
 use pixels::RasterImage;
 use servo_base::generic_channel::{GenericCallback, GenericSharedMemory};
 use servo_base::id::WebViewId;
-use servo_media::player::video::{VideoFrame, VideoFrameRenderer};
+use servo_media::player::video::{ExternalYuv, VideoFrame, VideoFrameRenderer, YuvMatrix};
 use webrender_api::{
-    ExternalImageData, ExternalImageId, ExternalImageType, ImageBufferKind, ImageDescriptor,
-    ImageDescriptorFlags, ImageFormat, ImageKey,
+    ColorRange, ExternalImageData, ExternalImageId, ExternalImageType, ImageBufferKind,
+    ImageDescriptor, ImageDescriptorFlags, ImageFormat, ImageKey, YuvColorSpace,
 };
 
 use crate::tasks::task_source::SendableTaskSource;
@@ -82,6 +82,14 @@ pub(crate) struct MediaFrameRenderer {
     current_frame_holder: Option<FrameHolder>,
     /// <https://html.spec.whatwg.org/multipage/#poster-frame>
     poster_frame: Option<MediaFrame>,
+    /// LucinaNet: U and V plane keys of YUV frames no longer shown, deleted a frame later as
+    /// `old_frame` and `very_old_frame` are (the display list may still name them).
+    old_planes: Vec<ImageKey>,
+    very_old_planes: Vec<ImageKey>,
+    /// LucinaNet: `render` installed an image key that no display list can name yet, because the
+    /// last layout pass read no frame. The element damages its node once for such a key so that
+    /// layout re-reads it; see `HTMLMediaElement::playback_video_frame_updated`.
+    new_image_key: bool,
 }
 
 impl MediaFrameRenderer {
@@ -101,7 +109,16 @@ impl MediaFrameRenderer {
             very_old_frame: None,
             current_frame_holder: None,
             poster_frame: None,
+            old_planes: Vec::new(),
+            very_old_planes: Vec::new(),
+            new_image_key: false,
         }
+    }
+
+    /// LucinaNet: take and clear the flag saying that a frame is now shown under a freshly
+    /// generated image key, which the display list built from the last layout pass cannot name.
+    pub(crate) fn take_new_image_key(&mut self) -> bool {
+        std::mem::take(&mut self.new_image_key)
     }
 
     pub(crate) fn current_frame(&self) -> Option<MediaFrame> {
@@ -187,6 +204,18 @@ impl MediaFrameRenderer {
 
         if let Some(current_frame) = self.current_frame.take() {
             updates.push(ImageUpdate::DeleteImage(current_frame.image_key));
+            if let Some(planes) = current_frame.yuv {
+                updates.push(ImageUpdate::DeleteImage(planes.u));
+                updates.push(ImageUpdate::DeleteImage(planes.v));
+            }
+        }
+
+        for key in self
+            .old_planes
+            .drain(..)
+            .chain(self.very_old_planes.drain(..))
+        {
+            updates.push(ImageUpdate::DeleteImage(key));
         }
 
         if let Some(old_image_key) = self.old_frame.take() {
@@ -209,8 +238,127 @@ impl MediaFrameRenderer {
                 image_key,
                 width: image.metadata.width as i32,
                 height: image.metadata.height as i32,
+                yuv: None,
             })
         });
+    }
+
+    /// LucinaNet: a frame whose Y, U and V planes the backend holds as external images. The
+    /// three keys stay while the size does; each frame updates them, which gives WebRender a new
+    /// generation to composite, and no pixels pass through here.
+    fn render_external_yuv(&mut self, frame: &VideoFrame, yuv: ExternalYuv) {
+        let (width, height) = (frame.get_width(), frame.get_height());
+        let mut updates = smallvec::smallvec![];
+
+        for key in self.very_old_planes.drain(..) {
+            updates.push(ImageUpdate::DeleteImage(key));
+        }
+        self.very_old_planes = std::mem::take(&mut self.old_planes);
+        if let Some(old_image_key) =
+            std::mem::replace(&mut self.very_old_frame, self.old_frame.take())
+        {
+            updates.push(ImageUpdate::DeleteImage(old_image_key));
+        }
+
+        let chroma = ((width + 1) / 2, (height + 1) / 2);
+        let sizes = [(width, height), chroma, chroma];
+        let descriptor = |plane: usize| {
+            ImageDescriptor::new(
+                sizes[plane].0,
+                sizes[plane].1,
+                ImageFormat::R8,
+                ImageDescriptorFlags::empty(),
+            )
+        };
+        let data = |plane: usize| {
+            SerializableImageData::External(ExternalImageData {
+                id: ExternalImageId(yuv.ids[plane]),
+                channel_index: 0,
+                image_type: ExternalImageType::TextureHandle(ImageBufferKind::Texture2D),
+                normalized_uvs: false,
+            })
+        };
+        let color_space = match yuv.matrix {
+            YuvMatrix::Bt601 => YuvColorSpace::Rec601,
+            YuvMatrix::Bt709 => YuvColorSpace::Rec709,
+            YuvMatrix::Bt2020 => YuvColorSpace::Rec2020,
+        };
+        let color_range = if yuv.full_range {
+            ColorRange::Full
+        } else {
+            ColorRange::Limited
+        };
+
+        match &mut self.current_frame {
+            Some(current)
+                if current.width == width && current.height == height && current.yuv.is_some() =>
+            {
+                let planes = current.yuv.expect("checked above");
+                let keys = [current.image_key, planes.u, planes.v];
+                profile_traits::video_trace!("renderer: yuv planes updated in place {:?}", keys);
+                for (plane, key) in keys.into_iter().enumerate() {
+                    updates.push(ImageUpdate::UpdateImage(
+                        key,
+                        descriptor(plane),
+                        data(plane),
+                        None,
+                    ));
+                }
+                current.yuv = Some(MediaFrameYuv {
+                    color_space,
+                    color_range,
+                    ..planes
+                });
+            },
+            _ => {
+                let mut keys = [ImageKey::DUMMY; 3];
+                for key in &mut keys {
+                    let Some(new_key) = self.paint_api.generate_image_key_blocking(self.webview_id)
+                    else {
+                        return;
+                    };
+                    *key = new_key;
+                }
+                if let Some(old) = self.current_frame.take() {
+                    self.old_frame = Some(old.image_key);
+                    if let Some(planes) = old.yuv {
+                        self.old_planes.extend([planes.u, planes.v]);
+                    }
+                }
+                profile_traits::video_trace!(
+                    "renderer: yuv AddImage {:?} of {}x{}, old_frame={:?}",
+                    keys,
+                    width,
+                    height,
+                    self.old_frame
+                );
+                for (plane, key) in keys.into_iter().enumerate() {
+                    updates.push(ImageUpdate::AddImage(
+                        key,
+                        descriptor(plane),
+                        data(plane),
+                        false,
+                    ));
+                }
+                self.new_image_key = true;
+                self.current_frame = Some(MediaFrame {
+                    image_key: keys[0],
+                    width,
+                    height,
+                    yuv: Some(MediaFrameYuv {
+                        u: keys[1],
+                        v: keys[2],
+                        color_space,
+                        color_range,
+                    }),
+                });
+            },
+        }
+
+        // The GL player's lock and unlock are for texture frames only.
+        self.current_frame_holder = None;
+        self.paint_api
+            .update_images(self.webview_id.into(), updates);
     }
 }
 
@@ -222,11 +370,37 @@ impl Drop for MediaFrameRenderer {
 
 impl VideoFrameRenderer for MediaFrameRenderer {
     fn render(&mut self, frame: VideoFrame) {
-        if self.player_id.is_none() ||
-            (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
+        if self.player_id.is_none()
+            || (frame.is_gl_texture() && self.glplayer_id.read().unwrap().is_none())
         {
+            profile_traits::video_trace!(
+                "renderer: frame dropped, player_id={:?} gl={} glplayer_id={:?}",
+                self.player_id,
+                frame.is_gl_texture(),
+                *self.glplayer_id.read().unwrap()
+            );
             return;
         }
+
+        if let Some(yuv) = frame.external_yuv() {
+            profile_traits::video_trace!(
+                "renderer: yuv frame {}x{} ids={:?} current={:?}",
+                frame.get_width(),
+                frame.get_height(),
+                yuv.ids,
+                self.current_frame.map(|frame| frame.image_key)
+            );
+            self.render_external_yuv(&frame, yuv);
+            return;
+        }
+
+        profile_traits::video_trace!(
+            "renderer: bgra frame {}x{} gl={} current={:?}",
+            frame.get_width(),
+            frame.get_height(),
+            frame.is_gl_texture(),
+            self.current_frame.map(|frame| frame.image_key)
+        );
 
         let mut updates = smallvec::smallvec![];
 
@@ -245,8 +419,9 @@ impl VideoFrameRenderer for MediaFrameRenderer {
 
         match &mut self.current_frame {
             Some(current_frame)
-                if current_frame.width == frame.get_width() &&
-                    current_frame.height == frame.get_height() =>
+                if current_frame.width == frame.get_width()
+                    && current_frame.height == frame.get_height()
+                    && current_frame.yuv.is_none() =>
             {
                 if !frame.is_gl_texture() {
                     updates.push(ImageUpdate::UpdateImage(
@@ -269,17 +444,29 @@ impl VideoFrameRenderer for MediaFrameRenderer {
             },
             Some(current_frame) => {
                 self.old_frame = Some(current_frame.image_key);
+                if let Some(planes) = current_frame.yuv.take() {
+                    self.old_planes.extend([planes.u, planes.v]);
+                }
 
                 let Some(new_image_key) =
                     self.paint_api.generate_image_key_blocking(self.webview_id)
                 else {
+                    profile_traits::video_trace!("renderer: Paint gave no image key");
                     return;
                 };
+
+                profile_traits::video_trace!(
+                    "renderer: bgra AddImage {new_image_key:?} of {}x{}, old_frame={:?}",
+                    frame.get_width(),
+                    frame.get_height(),
+                    self.old_frame
+                );
 
                 /* update current_frame */
                 current_frame.image_key = new_image_key;
                 current_frame.width = frame.get_width();
                 current_frame.height = frame.get_height();
+                self.new_image_key = true;
 
                 // FIXME: This code is duplicated below this branch
                 let image_data = self
@@ -321,13 +508,23 @@ impl VideoFrameRenderer for MediaFrameRenderer {
             None => {
                 let Some(image_key) = self.paint_api.generate_image_key_blocking(self.webview_id)
                 else {
+                    profile_traits::video_trace!("renderer: Paint gave no image key");
                     return;
                 };
 
+                profile_traits::video_trace!(
+                    "renderer: bgra AddImage {image_key:?} of {}x{}, first frame, gl={}",
+                    frame.get_width(),
+                    frame.get_height(),
+                    frame.is_gl_texture()
+                );
+
+                self.new_image_key = true;
                 self.current_frame = Some(MediaFrame {
                     image_key,
                     width: frame.get_width(),
                     height: frame.get_height(),
+                    yuv: None,
                 });
 
                 let image_data = self

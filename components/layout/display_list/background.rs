@@ -11,13 +11,15 @@ use style::computed_values::background_origin::single_value::T as Origin;
 use style::properties::ComputedValues;
 use style::values::computed::LengthPercentage;
 use style::values::computed::background::BackgroundSize as Size;
+use style::values::computed::image::Image as ComputedImage;
 use style::values::specified::background::{
     BackgroundRepeat as RepeatXY, BackgroundRepeatKeyword as Repeat,
 };
 use webrender_api::{self as wr, units};
 use wr::ClipChainId;
 
-use crate::display_list::{DisplayListBuilder, TraversalState};
+use super::gradient;
+use crate::display_list::{DisplayListBuilder, TraversalState, rgba};
 use crate::replaced::NaturalSizes;
 
 pub(super) struct BackgroundLayer {
@@ -45,6 +47,8 @@ pub(super) struct BackgroundPainter<'a> {
     pub style: &'a ComputedValues,
     pub positioning_area_override: Option<units::LayoutRect>,
     pub painting_area_override: Option<units::LayoutRect>,
+    /// Lay out from the `mask-*` properties, which have the types and meanings of `background-*`.
+    pub mask: bool,
 }
 
 impl<'a> BackgroundPainter<'a> {
@@ -65,8 +69,8 @@ impl<'a> BackgroundPainter<'a> {
         }
 
         let background = self.style.get_background();
-        if &BackgroundAttachment::Fixed ==
-            get_cyclic(&background.background_attachment.0, layer_index)
+        if &BackgroundAttachment::Fixed
+            == get_cyclic(&background.background_attachment.0, layer_index)
         {
             return builder.paint_info.viewport_details.layout_size().into();
         }
@@ -95,8 +99,8 @@ impl<'a> BackgroundPainter<'a> {
 
         // The 'backgound-clip' property maps directly to `clip_rect` in `CommonItemProperties`:
         let background = self.style.get_background();
-        let force_clip_creation = get_cyclic(&background.background_attachment.0, layer_index) ==
-            &BackgroundAttachment::Fixed;
+        let force_clip_creation = get_cyclic(&background.background_attachment.0, layer_index)
+            == &BackgroundAttachment::Fixed;
         match get_cyclic(&background.background_clip.0, layer_index) {
             Clip::ContentBox => {
                 fragment_builder.content_edge_clip(builder, state, force_clip_creation)
@@ -107,7 +111,12 @@ impl<'a> BackgroundPainter<'a> {
             Clip::BorderBox => {
                 fragment_builder.border_edge_clip(builder, state, force_clip_creation)
             },
-            Clip::BorderArea | Clip::Text => unreachable!("Should be disabled behind a pref"),
+            // A `border-area` background is clipped to the border shape, which the border edge
+            // clip already is. A `text` background is never painted as a box rectangle at all:
+            // see [`TextBackgroundClip`] and `BuilderForBoxFragment::build_background_image`.
+            Clip::BorderArea | Clip::Text => {
+                fragment_builder.border_edge_clip(builder, state, force_clip_creation)
+            },
         }
     }
 
@@ -128,8 +137,8 @@ impl<'a> BackgroundPainter<'a> {
         if let Some(clip_chain_id) = clip {
             common.clip_chain_id = clip_chain_id;
         }
-        if &BackgroundAttachment::Fixed ==
-            get_cyclic(&style.get_background().background_attachment.0, layer_index)
+        if &BackgroundAttachment::Fixed
+            == get_cyclic(&style.get_background().background_attachment.0, layer_index)
         {
             common.spatial_id = builder.spatial_id(builder.current_reference_frame_scroll_node_id);
         }
@@ -163,6 +172,139 @@ impl<'a> BackgroundPainter<'a> {
             },
             BackgroundAttachment::Fixed => builder.paint_info.viewport_details.layout_size().into(),
         }
+    }
+
+    /// Whether the layer at `layer_index` has `background-clip: text`, which means it must not be
+    /// painted as a box rectangle but sampled into the glyphs of the box's text instead. See
+    /// [`text_background_clip`].
+    ///
+    /// The `mask-*` properties share their types with `background-*`, but have no `text` meaning
+    /// of their own here, so a mask painter never reports a text clip.
+    pub(super) fn layer_clips_to_text(&self, layer_index: usize) -> bool {
+        !self.mask && is_text_clip(&self.style.get_background().background_clip.0, layer_index)
+    }
+}
+
+/// Whether the `background-clip` of the layer at `layer_index` is `text`, cycling over the list
+/// the way the `background` shorthand layers do.
+fn is_text_clip(clips: &[Clip], layer_index: usize) -> bool {
+    !clips.is_empty() && matches!(get_cyclic(clips, layer_index), Clip::Text)
+}
+
+/// A box's `background-clip: text` painting, resolved into concrete colors so that it can be
+/// sampled at each glyph position. This is how LucinaNet paints a gradient into text: WebRender
+/// has no way to use a glyph run as a clip, and the primitive that would be needed for it is
+/// also what makes `background-clip: text` expensive to paint elsewhere.
+///
+/// Sampling is an approximation in one respect: the background is evaluated at the glyph origin,
+/// so a single glyph of a large font shows one color rather than a stretch of the gradient.
+#[derive(Clone, Debug)]
+pub(crate) struct TextBackgroundClip {
+    /// The border box of the element that owns the background, in layout space. `background-clip:
+    /// text` makes it both the painting area and the positioning area.
+    bounds: units::LayoutRect,
+    /// The layers to paint, bottom-up: the `background-color` first, when it is clipped to text.
+    layers: Vec<TextBackgroundLayer>,
+}
+
+#[derive(Clone, Debug)]
+enum TextBackgroundLayer {
+    Solid(wr::ColorF),
+    Gradient(gradient::SampledGradient),
+}
+
+impl TextBackgroundClip {
+    /// The color of this background at `point`, in layout space, with the text's own fill color
+    /// `fill` composited over it. A fully transparent `fill`, as written by `color: transparent`
+    /// or `-webkit-text-fill-color: transparent`, leaves the background color showing.
+    pub(crate) fn color_at(&self, point: units::LayoutPoint, fill: wr::ColorF) -> wr::ColorF {
+        let local = point - self.bounds.min.to_vector();
+        let mut background = wr::ColorF::TRANSPARENT;
+        for layer in self.layers.iter() {
+            let color = match layer {
+                TextBackgroundLayer::Solid(color) => *color,
+                TextBackgroundLayer::Gradient(gradient) => gradient.sample(local),
+            };
+            background = composite(color, background);
+        }
+        composite(fill, background)
+    }
+}
+
+/// Resolve the `background-clip: text` layers of `style`, painted within `bounds`, for text
+/// descendants of that box. Returns `None` when no layer of the background is clipped to text.
+pub(crate) fn text_background_clip(
+    style: &ComputedValues,
+    bounds: units::LayoutRect,
+) -> Option<TextBackgroundClip> {
+    let background = style.get_background();
+    let clips = &background.background_clip.0;
+    let images = &background.background_image.0;
+    if clips.is_empty() || images.is_empty() {
+        return None;
+    }
+
+    // Top layer first, matching the order of the property lists.
+    let mut painted = Vec::new();
+    for (index, image) in images.iter().enumerate() {
+        if !is_text_clip(clips, index) {
+            continue;
+        }
+        match image {
+            ComputedImage::Gradient(specified) => {
+                if let Some(gradient) = gradient::sample_for_text(style, specified, bounds.size()) {
+                    painted.push(TextBackgroundLayer::Gradient(gradient));
+                }
+            },
+            // `background-image: <color>` paints uniformly, so it needs no sampling.
+            ComputedImage::Image(color) => {
+                painted.push(TextBackgroundLayer::Solid(rgba(style.resolve_color(color))));
+            },
+            _ => {},
+        }
+    }
+
+    // https://drafts.csswg.org/css-backgrounds/#background-color
+    // > The background color is clipped according to the background-clip value associated with
+    // > the bottom-most background image layer.
+    let bottom_most_layer = images.len() - 1;
+    let background_color = if is_text_clip(clips, bottom_most_layer) {
+        let color = rgba(style.resolve_color(&background.background_color));
+        (color.a > 0.0).then_some(color)
+    } else {
+        None
+    };
+
+    if painted.is_empty() && background_color.is_none() {
+        return None;
+    }
+
+    painted.reverse();
+    if let Some(color) = background_color {
+        painted.insert(0, TextBackgroundLayer::Solid(color));
+    }
+    Some(TextBackgroundClip {
+        bounds,
+        layers: painted,
+    })
+}
+
+/// `source` over `destination`, both with straight (non-premultiplied) alpha.
+fn composite(source: wr::ColorF, destination: wr::ColorF) -> wr::ColorF {
+    let alpha = source.a + destination.a * (1.0 - source.a);
+    if alpha <= 0.0 {
+        return wr::ColorF::TRANSPARENT;
+    }
+    let destination_weight = destination.a * (1.0 - source.a);
+    let channel = |source_channel: f32, destination_channel: f32| {
+        ((source_channel * source.a + destination_channel * destination_weight) / alpha)
+            .clamp(0.0, 1.0)
+    };
+    wr::ColorF {
+        r: channel(source.r, destination.r),
+        g: channel(source.g, destination.g),
+        b: channel(source.b, destination.b),
+        a: alpha.clamp(0.0, 1.0),
     }
 }
 
@@ -205,7 +347,23 @@ pub(super) fn layout_layer(
     };
 
     let b = painter.style.get_background();
-    let mut tile_size = match get_cyclic(&b.background_size.0, layer_index) {
+    let svg = painter.style.get_svg();
+    let (sizes, repeats, positions_x, positions_y) = if painter.mask {
+        (
+            &svg.mask_size.0[..],
+            &svg.mask_repeat.0[..],
+            &svg.mask_position_x.0[..],
+            &svg.mask_position_y.0[..],
+        )
+    } else {
+        (
+            &b.background_size.0[..],
+            &b.background_repeat.0[..],
+            &b.background_position_x.0[..],
+            &b.background_position_y.0[..],
+        )
+    };
+    let mut tile_size = match get_cyclic(sizes, layer_index) {
         Size::Contain => size_contain_or_cover(ContainOrCover::Contain),
         Size::Cover => size_contain_or_cover(ContainOrCover::Cover),
         Size::ExplicitSize { width, height } => {
@@ -257,11 +415,11 @@ pub(super) fn layout_layer(
         return None;
     }
 
-    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(&b.background_repeat.0, layer_index);
+    let RepeatXY(repeat_x, repeat_y) = *get_cyclic(repeats, layer_index);
     let result_x = layout_1d(
         &mut tile_size.width,
         repeat_x,
-        get_cyclic(&b.background_position_x.0, layer_index),
+        get_cyclic(positions_x, layer_index),
         painting_area.min.x - positioning_area.min.x,
         painting_area.size().width,
         positioning_area.size().width,
@@ -269,7 +427,7 @@ pub(super) fn layout_layer(
     let result_y = layout_1d(
         &mut tile_size.height,
         repeat_y,
-        get_cyclic(&b.background_position_y.0, layer_index),
+        get_cyclic(positions_y, layer_index),
         painting_area.min.y - positioning_area.min.y,
         painting_area.size().height,
         positioning_area.size().height,
@@ -377,5 +535,132 @@ fn layout_1d(
                 tile_spacing: 0.0,
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: wr::ColorF = wr::ColorF {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    const HALF_BLUE: wr::ColorF = wr::ColorF {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 0.5,
+    };
+
+    fn clip(layers: Vec<TextBackgroundLayer>) -> TextBackgroundClip {
+        TextBackgroundClip {
+            bounds: units::LayoutRect::new(
+                units::LayoutPoint::new(10.0, 20.0),
+                units::LayoutSize::new(100.0, 50.0),
+            ),
+            layers,
+        }
+    }
+
+    #[test]
+    fn background_clip_cycles_over_the_layers() {
+        let clips = [Clip::BorderBox, Clip::Text];
+        assert!(!is_text_clip(&clips, 0));
+        assert!(is_text_clip(&clips, 1));
+        // The list repeats over the background layers, the way every `background` list does.
+        assert!(!is_text_clip(&clips, 2));
+        assert!(is_text_clip(&clips, 3));
+        // A box with no `background-clip` at all must not be treated as one, nor panic.
+        assert!(!is_text_clip(&[], 0));
+    }
+
+    #[test]
+    fn a_solid_text_background_shows_through_transparent_text() {
+        let clip = clip(vec![TextBackgroundLayer::Solid(RED)]);
+        let glyph = units::LayoutPoint::new(30.0, 40.0);
+        // `color: transparent` leaves the background alone.
+        assert_eq!(clip.color_at(glyph, wr::ColorF::TRANSPARENT), RED);
+        // An opaque fill covers it, exactly as text over a normal background does.
+        assert_eq!(clip.color_at(glyph, RED), RED);
+        // A translucent fill lets it through, blended.
+        assert_eq!(
+            clip.color_at(glyph, HALF_BLUE),
+            wr::ColorF::new(0.5, 0.0, 0.5, 1.0)
+        );
+    }
+
+    /// The background is positioned relative to the box which owns it, so a glyph at the left edge
+    /// of that box samples the start of the gradient no matter where the box is.
+    #[test]
+    fn a_text_background_samples_the_gradient_at_the_glyph() {
+        let clip = clip(vec![TextBackgroundLayer::Gradient(
+            gradient::SampledGradient::Linear {
+                start: units::LayoutPoint::new(0.0, 0.0),
+                end: units::LayoutPoint::new(100.0, 0.0),
+                stops: vec![
+                    wr::GradientStop {
+                        offset: 0.0,
+                        color: wr::ColorF::BLACK,
+                    },
+                    wr::GradientStop {
+                        offset: 1.0,
+                        color: wr::ColorF::WHITE,
+                    },
+                ]
+                .into(),
+                repeating: false,
+            },
+        )]);
+        assert_eq!(
+            clip.color_at(units::LayoutPoint::new(10.0, 45.0), wr::ColorF::TRANSPARENT),
+            wr::ColorF::BLACK
+        );
+        assert_eq!(
+            clip.color_at(units::LayoutPoint::new(60.0, 45.0), wr::ColorF::TRANSPARENT),
+            wr::ColorF::new(0.5, 0.5, 0.5, 1.0)
+        );
+        assert_eq!(
+            clip.color_at(
+                units::LayoutPoint::new(110.0, 45.0),
+                wr::ColorF::TRANSPARENT
+            ),
+            wr::ColorF::WHITE
+        );
+    }
+
+    /// Layers are stored bottom-up, so the last one is what the text is drawn over.
+    #[test]
+    fn text_background_layers_paint_over_each_other() {
+        let clip = clip(vec![
+            TextBackgroundLayer::Solid(RED),
+            TextBackgroundLayer::Solid(HALF_BLUE),
+        ]);
+        let glyph = units::LayoutPoint::new(30.0, 40.0);
+        assert_eq!(
+            clip.color_at(glyph, wr::ColorF::TRANSPARENT),
+            wr::ColorF::new(0.5, 0.0, 0.5, 1.0)
+        );
+        assert_eq!(
+            clip.color_at(glyph, wr::ColorF::new(0.0, 1.0, 0.0, 0.25)),
+            wr::ColorF::new(0.375, 0.25, 0.375, 1.0)
+        );
+    }
+
+    #[test]
+    fn compositing_is_source_over() {
+        assert_eq!(
+            composite(HALF_BLUE, RED),
+            wr::ColorF::new(0.5, 0.0, 0.5, 1.0)
+        );
+        assert_eq!(composite(wr::ColorF::TRANSPARENT, RED), RED);
+        assert_eq!(composite(RED, wr::ColorF::TRANSPARENT), RED);
+        // Two fully transparent layers have no color to divide by.
+        assert_eq!(
+            composite(wr::ColorF::TRANSPARENT, wr::ColorF::TRANSPARENT),
+            wr::ColorF::TRANSPARENT
+        );
     }
 }

@@ -11,10 +11,37 @@ pub enum VideoFrameData {
     Raw(#[conditional_malloc_size_of] Arc<Vec<u8>>),
     Texture(u32),
     OESTexture(u32),
+    /// LucinaNet: a 4:2:0 picture whose Y, U and V planes the backend holds as WebRender external
+    /// images of the `Media` handler type (one id per plane), so that WebRender converts and scales
+    /// it while compositing. Readers that want pixels get BGRA from [`Buffer::bgra`].
+    ExternalYuv(ExternalYuv),
+}
+
+/// The matrix of a YUV picture.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub enum YuvMatrix {
+    Bt601,
+    Bt709,
+    Bt2020,
+}
+
+/// LucinaNet: where WebRender finds a picture's planes, and how to turn them into colour.
+#[derive(Clone, Copy, Debug, MallocSizeOf, PartialEq)]
+pub struct ExternalYuv {
+    /// External image ids of the Y, U and V planes, allocated by the backend for the `Media`
+    /// handler type. They stay the same for a player; each new frame is a new generation.
+    pub ids: [u64; 3],
+    pub matrix: YuvMatrix,
+    pub full_range: bool,
 }
 
 pub trait Buffer: Send + Sync {
     fn to_vec(&self) -> Option<VideoFrameData>;
+
+    /// The picture as BGRA, for frames whose data is not raw (LucinaNet: `ExternalYuv`).
+    fn bgra(&self) -> Option<Arc<Vec<u8>>> {
+        None
+    }
 }
 
 #[derive(Clone, MallocSizeOf)]
@@ -48,6 +75,9 @@ impl VideoFrame {
     pub fn get_data(&self) -> Arc<Vec<u8>> {
         match self.data {
             VideoFrameData::Raw(ref data) => data.clone(),
+            VideoFrameData::ExternalYuv(_) => self._buffer.bgra().unwrap_or_else(|| {
+                Arc::new(vec![0; self.width.max(0) as usize * self.height.max(0) as usize * 4])
+            }),
             _ => unreachable!("invalid raw data request for texture frame"),
         }
     }
@@ -68,6 +98,14 @@ impl VideoFrame {
 
     pub fn is_external_oes(&self) -> bool {
         matches!(self.data, VideoFrameData::OESTexture(_))
+    }
+
+    /// LucinaNet: the planes' external images, for a frame WebRender composites as YUV.
+    pub fn external_yuv(&self) -> Option<ExternalYuv> {
+        match self.data {
+            VideoFrameData::ExternalYuv(yuv) => Some(yuv),
+            _ => None,
+        }
     }
 }
 

@@ -9,7 +9,9 @@
 #![deny(unsafe_code)]
 
 mod accessibility;
+pub mod accessibility_rules;
 mod container_timing_record;
+pub mod html_roles;
 mod largest_contentful_paint_candidate;
 mod layout_damage;
 mod layout_dom;
@@ -27,7 +29,7 @@ use std::time::Duration;
 
 pub use accessibility::{
     ACCESSKIT_ROLE_TO_ARIA_ROLE, ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage,
-    SUPPORTED_ARIA_ROLES,
+    AccessibilityFacts, SUPPORTED_ARIA_ROLES,
 };
 use accesskit::{Action, ActionData, ActionRequest};
 use app_units::Au;
@@ -35,7 +37,7 @@ use background_hang_monitor_api::BackgroundHangMonitorRegister;
 use bitflags::bitflags;
 pub use container_timing_record::ContainerTimingRecord;
 use embedder_traits::{Cursor, ScriptToEmbedderChan, Theme, UntrustedNodeAddress, ViewportDetails};
-use euclid::{Point2D, Rect};
+use euclid::{Point2D, Rect, default::Size2D};
 use fonts::{FontContext, WebFontDocumentContext, WebFontSetDifference};
 pub use largest_contentful_paint_candidate::LCPCandidate;
 pub use layout_damage::LayoutDamage;
@@ -107,6 +109,53 @@ pub trait GenericLayoutDataTrait: Any + MallocSizeOfTrait + Send + Sync + 'stati
     /// Get the text rendered by this node, if it is a `CharacterData` node and produces
     /// a `TextRun` in the box tree.
     fn rendered_text(&self, range: RangeAny<Utf32CodeUnits>) -> Option<String>;
+
+    /// The laid-out size of this node's content box, used by Stylo to resolve container
+    /// query units and container size queries. Each axis is `None` when this node has no
+    /// laid-out fragment yet.
+    fn query_container_size(&self) -> Size2D<Option<Au>> {
+        Size2D::new(None, None)
+    }
+}
+
+/// The maximum number of extra style and layout passes that a size container may cause. This
+/// bounds the case where a container's own size depends on container query units used by its
+/// descendants, which makes the container size and the descendant sizes mutually dependent.
+pub const CONTAINER_SIZE_RESTYLE_MAX: usize = 2;
+
+/// Whether container query units that were resolved against `queried` have to be recomputed now
+/// that layout has produced `laid`. An axis that layout has not resolved is not a change, because
+/// restyling would resolve the very same fallback value. An axis that `queried` left unresolved but
+/// layout has resolved *is* a change, because Stylo fell back to the viewport size for it.
+pub fn container_size_changed(queried: Size2D<Option<Au>>, laid: Size2D<Option<Au>>) -> bool {
+    let axis_changed = |queried, laid| match (queried, laid) {
+        (Some(queried), Some(laid)) => queried != laid,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    axis_changed(queried.width, laid.width) || axis_changed(queried.height, laid.height)
+}
+
+/// Drives the bounded container-size restyle passes of a single reflow.
+#[derive(Debug, Default)]
+pub struct ContainerSizeRestyleFixup {
+    passes_run: usize,
+}
+
+impl ContainerSizeRestyleFixup {
+    /// Whether one more container-size restyle and relayout pass may run during this reflow.
+    pub fn next_pass_allowed(&mut self) -> bool {
+        if self.passes_run >= CONTAINER_SIZE_RESTYLE_MAX {
+            return false;
+        }
+        self.passes_run += 1;
+        true
+    }
+
+    /// The number of container-size restyle passes that have been started.
+    pub fn passes_run(&self) -> usize {
+        self.passes_run
+    }
 }
 
 pub trait LayoutDataTrait: GenericLayoutDataTrait + Default {}
@@ -228,9 +277,23 @@ pub struct PendingRasterizationImage {
 
 #[derive(Clone, Copy, Debug, MallocSizeOf)]
 pub struct MediaFrame {
+    /// The picture, or with `yuv` its Y plane.
     pub image_key: webrender_api::ImageKey,
     pub width: i32,
     pub height: i32,
+    /// LucinaNet: the frame is three planes WebRender composites as YUV.
+    pub yuv: Option<MediaFrameYuv>,
+}
+
+/// LucinaNet: the U and V planes of a YUV media frame, and how to turn the three into colour.
+#[derive(Clone, Copy, Debug, MallocSizeOf)]
+pub struct MediaFrameYuv {
+    pub u: webrender_api::ImageKey,
+    pub v: webrender_api::ImageKey,
+    #[ignore_malloc_size_of = "Copy enum"]
+    pub color_space: webrender_api::YuvColorSpace,
+    #[ignore_malloc_size_of = "Copy enum"]
+    pub color_range: webrender_api::ColorRange,
 }
 
 pub struct MediaMetadata {
@@ -378,6 +441,16 @@ pub trait Layout {
     ) -> Option<Rect<Au, CSSPixel>>;
     fn query_box_areas(&self, node: TrustedNodeAddress, area: BoxAreaType) -> CSSPixelRectVec;
     fn query_client_rect(&self, node: TrustedNodeAddress) -> Rect<i32, CSSPixel>;
+    /// The rectangles of the characters `start..end` (in the text node's own text, before white
+    /// space collapse and text transformation) of the text node `node`: one per line the range
+    /// touches, in the space of [`Self::query_box_areas`] of the node's parent element. Empty when
+    /// nothing is rendered for the range. Creates no DOM object.
+    fn query_range_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: Utf32CodeUnits,
+        end: Utf32CodeUnits,
+    ) -> CSSPixelRectVec;
     fn query_current_css_zoom(&self, node: TrustedNodeAddress) -> f32;
     fn query_element_inner_outer_text(&self, node: TrustedNodeAddress) -> String;
     fn query_offset_parent(&self, node: TrustedNodeAddress) -> OffsetParentResponse;
@@ -591,6 +664,7 @@ pub enum QueryMsg {
     StyleQuery,
     TextIndexOrSegmentQuery,
     PaddingQuery,
+    RangeRectQuery,
     FlushForUpdateTheRenderingQuery,
     AccessKitNodeQuery,
 }
@@ -691,13 +765,19 @@ bitflags! {
         /// progressing to a new animated image frame.
         const UpdatedImageData = 1 << 5;
         const UpdatedAccessibilityTree = 1 << 6;
+        /// Transform and opacity values animated on the compositor were sent to `Paint`, without a
+        /// new display list (LucinaNet).
+        const UpdatedAnimatedProperties = 1 << 7;
     }
 }
 
 impl ReflowPhasesRun {
     pub fn needs_frame(&self) -> bool {
         self.intersects(
-            Self::BuiltDisplayList | Self::UpdatedScrollNodeOffset | Self::UpdatedImageData,
+            Self::BuiltDisplayList
+                | Self::UpdatedScrollNodeOffset
+                | Self::UpdatedImageData
+                | Self::UpdatedAnimatedProperties,
         )
     }
 }
@@ -750,6 +830,9 @@ pub struct ReflowRequestAccessibility {
     /// [`AccessibilityData`]. Only set if [`pref::expensive_accessibility_test_assertions_enabled`]
     /// is set.
     pub rooted_nodes_for_integrity_check: Option<FxHashSet<OpaqueNode>>,
+    /// Elements whose [`AccessibilityFacts`] changed since the last reflow; `None` when an element
+    /// no longer has any. Each also has [`AccessibilityDamage::Node`] in `damage`.
+    pub facts: Vec<(OpaqueNode, Option<AccessibilityFacts>)>,
 }
 
 /// Information needed for a script-initiated reflow.
@@ -909,8 +992,9 @@ impl ImageAnimationState {
             return false;
         }
         let time_interval_since_last_update = now - self.frame_start_time;
-        let mut remain_time_interval = time_interval_since_last_update -
-            self.image
+        let mut remain_time_interval = time_interval_since_last_update
+            - self
+                .image
                 .frames
                 .get(self.active_frame)
                 .unwrap()

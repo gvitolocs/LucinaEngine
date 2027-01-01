@@ -17,10 +17,11 @@ use net_traits::image_cache::{
     ImageResponse, PendingImageId,
 };
 use net_traits::request::{Destination, Initiator, ParserMetadata, RequestBuilder};
-use net_traits::{NetworkError, ReferrerPolicy};
+use net_traits::{CoreResourceMsg, NetworkError, ReferrerPolicy};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
 use servo_arc::Arc;
+use servo_url::ServoUrl;
 use style::attr::AttrValue;
 use style::media_queries::MediaList as StyleMediaList;
 use style::stylesheets::Stylesheet;
@@ -217,16 +218,17 @@ impl HTMLLinkElement {
     }
 
     pub(crate) fn is_alternate(&self) -> bool {
-        self.relations.get().contains(LinkRelations::ALTERNATE) &&
-            !self
+        self.relations.get().contains(LinkRelations::ALTERNATE)
+            && !self
                 .upcast::<Element>()
                 .get_string_attribute(&local_name!("title"))
                 .is_empty()
     }
 
     pub(crate) fn is_effectively_disabled(&self) -> bool {
-        (self.is_alternate() && !self.is_explicitly_enabled.get()) ||
-            self.upcast::<Element>()
+        (self.is_alternate() && !self.is_explicitly_enabled.get())
+            || self
+                .upcast::<Element>()
                 .has_attribute(&local_name!("disabled"))
     }
 
@@ -280,9 +282,9 @@ impl VirtualMethods for HTMLLinkElement {
 
         // For stylesheets, we should only refetch when the actual attribute value
         // has been changed.
-        if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-            let AttributeMutation::Set(Some(previous_value)) = mutation &&
-            **previous_value == **attr.value()
+        if self.relations.get().contains(LinkRelations::STYLESHEET)
+            && let AttributeMutation::Set(Some(previous_value)) = mutation
+            && **previous_value == **attr.value()
         {
             return;
         }
@@ -303,6 +305,13 @@ impl VirtualMethods for HTMLLinkElement {
 
                 if self.relations.get().contains(LinkRelations::ICON) {
                     self.owner_document().set_ever_had_favicon_link(true);
+                }
+
+                if let Some(href) = self
+                    .upcast::<Element>()
+                    .get_attribute_string_value(&local_name!("href"))
+                {
+                    self.handle_connection_hint(&href);
                 }
             },
             local_name!("href") => {
@@ -331,6 +340,8 @@ impl VirtualMethods for HTMLLinkElement {
                 if self.relations.get().contains(LinkRelations::PREFETCH) {
                     self.fetch_and_process_prefetch_link(&attr.value());
                 }
+
+                self.handle_connection_hint(&attr.value());
 
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the href attribute of the link element of an external resource link
@@ -381,8 +392,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // https://html.spec.whatwg.org/multipage/#link-type-preload
                 // When the as attribute of the link element of an external resource link
                 // that is already browsing-context connected is changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    let AttributeMutation::Set(Some(_)) = mutation
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && let AttributeMutation::Set(Some(_)) = mutation
                 {
                     self.handle_preload_url(cx.no_gc());
                 }
@@ -404,8 +415,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // is already browsing-context connected, but was previously not obtained due to
                 // the type attribute specifying an unsupported type for the request destination,
                 // is set, removed, or changed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    !self.previous_type_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && !self.previous_type_matched.get()
                 {
                     self.handle_preload_url(cx.no_gc());
                 }
@@ -415,8 +426,8 @@ impl VirtualMethods for HTMLLinkElement {
                 // When the media attribute of the link element of an external resource link that
                 // is already browsing-context connected, but was previously not obtained due to
                 // the media attribute not matching the environment, is changed or removed.
-                if self.relations.get().contains(LinkRelations::PRELOAD) &&
-                    !self.previous_media_environment_matched.get()
+                if self.relations.get().contains(LinkRelations::PRELOAD)
+                    && !self.previous_media_environment_matched.get()
                 {
                     match mutation {
                         AttributeMutation::Removed | AttributeMutation::Set(Some(_)) => {
@@ -424,8 +435,8 @@ impl VirtualMethods for HTMLLinkElement {
                         },
                         _ => {},
                     };
-                } else if self.relations.get().contains(LinkRelations::STYLESHEET) &&
-                    let Some(ref stylesheet) = *self.stylesheet.safe_borrow_mut(cx.no_gc())
+                } else if self.relations.get().contains(LinkRelations::STYLESHEET)
+                    && let Some(ref stylesheet) = *self.stylesheet.safe_borrow_mut(cx.no_gc())
                 {
                     let document = self.owner_document();
                     let shared_lock = document.style_shared_author_lock().clone();
@@ -471,9 +482,9 @@ impl VirtualMethods for HTMLLinkElement {
             self.owner_document().set_ever_had_favicon_link(true);
         }
 
-        if context.tree_connected &&
-            (href.as_ref().is_some_and(|x| !x.is_empty()) ||
-                element.has_attribute(&local_name!("imagesrcset")))
+        if context.tree_connected
+            && (href.as_ref().is_some_and(|x| !x.is_empty())
+                || element.has_attribute(&local_name!("imagesrcset")))
         {
             let relations = self.relations.get();
             // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:fetch-and-process-the-linked-resource
@@ -490,6 +501,8 @@ impl VirtualMethods for HTMLLinkElement {
                 if relations.contains(LinkRelations::PREFETCH) {
                     self.fetch_and_process_prefetch_link(&href);
                 }
+
+                self.handle_connection_hint(&href);
 
                 // https://html.spec.whatwg.org/multipage/#link-type-modulepreload
                 if relations.contains(LinkRelations::MODULE_PRELOAD) {
@@ -772,11 +785,37 @@ impl HTMLLinkElement {
         if is_removal {
             self.is_explicitly_enabled.set(true);
         }
-        if let Some(stylesheet) = self.get_stylesheet() &&
-            stylesheet.set_disabled(!is_removal)
+        if let Some(stylesheet) = self.get_stylesheet()
+            && stylesheet.set_disabled(!is_removal)
         {
             self.stylesheet_list_owner().invalidate_stylesheets(no_gc);
         }
+    }
+
+    /// LucinaNet: `rel=preconnect` and `rel=dns-prefetch`, which the HTML standard leaves to the user agent:
+    /// <https://html.spec.whatwg.org/multipage/#link-type-preconnect>. The network thread opens the connection
+    /// (name, TCP, TLS) or resolves the host now, so the first request of the page finds it ready.
+    fn handle_connection_hint(&self, href: &str) {
+        let relations = self.relations.get();
+        let preconnect = relations.contains(LinkRelations::PRECONNECT);
+        let dns_prefetch = relations.contains(LinkRelations::DNS_PREFETCH);
+        if href.is_empty() || !(preconnect || dns_prefetch) {
+            return;
+        }
+        let Ok(url) = self.Href().parse::<ServoUrl>() else {
+            return;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            return;
+        }
+        let thread = self.owner_global().core_resource_thread();
+        // Preconnect covers the name lookup too.
+        let message = if preconnect {
+            CoreResourceMsg::Preconnect(url)
+        } else {
+            CoreResourceMsg::DnsPrefetch(url)
+        };
+        let _ = thread.send(message);
     }
 
     fn handle_favicon_url(&self, href: &str) {
@@ -814,8 +853,8 @@ impl HTMLLinkElement {
             }) => {
                 self.owner_document().process_favicon_image(image, false);
             },
-            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id)) |
-            ImageCacheResult::Pending(id) => {
+            ImageCacheResult::Available(ImageOrMetadataAvailable::MetadataAvailable(_, id))
+            | ImageCacheResult::Pending(id) => {
                 let sender = self.register_image_cache_callback(id);
                 window.image_cache().add_listener(ImageLoadListener::new(
                     sender,
@@ -1078,8 +1117,9 @@ impl StylesheetOwner for HTMLLinkElement {
         //
         // https://html.spec.whatwg.org/multipage/#link-type-stylesheet:implicitly-potentially-render-blocking
         // > A link element of this type is implicitly potentially render-blocking if the element was created by its node document's parser.
-        self.parser_inserted() ||
-            self.blocking
+        self.parser_inserted()
+            || self
+                .blocking
                 .get()
                 .is_some_and(|list| list.Contains(DOMString::from_static("render")))
     }

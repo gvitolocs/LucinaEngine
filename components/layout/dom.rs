@@ -5,7 +5,9 @@
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 
+use app_units::Au;
 use atomic_refcell::{AtomicRef, AtomicRefCell, AtomicRefMut};
+use euclid::default::Size2D;
 use layout_api::{
     GenericLayoutDataTrait, LayoutDataTrait, LayoutElement, LayoutElementType, LayoutNode,
     LayoutNodeType as ScriptLayoutNodeType, NodeRenderingType, SVGElementData,
@@ -53,6 +55,12 @@ pub struct PseudoLayoutData {
 pub struct InnerDOMLayoutData {
     pub(super) self_box: ArcRefCell<Option<LayoutBox>>,
     pub(super) pseudo_boxes: SmallVec<[PseudoLayoutData; 2]>,
+    /// The size Stylo last read through `query_container_size`, which is the size that the
+    /// container query units of this node's descendants were resolved against. `None` means this
+    /// node has never been a query container, which happens on the very first pass, when a node
+    /// below a size container is styled before the container has any layout data of its own. The
+    /// container-size restyle pass has to look at those nodes too.
+    pub(super) queried_container_size: AtomicRefCell<Option<Size2D<Option<Au>>>>,
 }
 
 impl InnerDOMLayoutData {
@@ -90,6 +98,27 @@ impl InnerDOMLayoutData {
         let self_box = self.self_box.borrow();
         let layout_box = self_box.as_ref()?;
         layout_box.with_base(|base| callback(&base.fragments()))
+    }
+
+    /// The container size that Stylo should resolve container query units against, which is
+    /// the content box of this node's own fragment. `None` if this node has no box at all;
+    /// an axis is `None` when that box has not been laid out yet.
+    fn laid_out_container_size(&self) -> Option<Size2D<Option<Au>>> {
+        let self_box = self.self_box.try_borrow().ok()?;
+        let layout_box = self_box.as_ref()?;
+        Some(
+            layout_box
+                .container_size()
+                .unwrap_or(Size2D::new(None, None)),
+        )
+    }
+
+    /// Forget whatever Stylo answered last and remember the size the container query units below
+    /// this node are considered resolved against, for `NodeExt::record_queried_container_size`.
+    fn record_queried_container_size(&self, size: Size2D<Option<Au>>) {
+        if let Ok(mut queried) = self.queried_container_size.try_borrow_mut() {
+            *queried = Some(size);
+        }
     }
 
     fn repair_style(&self, node: &ServoLayoutNode, context: &SharedStyleContext) {
@@ -194,6 +223,39 @@ impl LayoutBox {
         })
     }
 
+    /// The content box size of the fragment that this box generated during the last fragment
+    /// tree layout. `None` if this box cannot be a query container or is not laid out.
+    ///
+    /// This never panics: a box that is borrowed while it is being laid out simply reports
+    /// no size, because Stylo re-queries container sizes after layout completes.
+    fn container_size(&self) -> Option<Size2D<Option<Au>>> {
+        let size_of_base = |base: &LayoutBoxBase| -> Option<Size2D<Option<Au>>> {
+            let fragments = base.fragments.try_borrow().ok()?;
+            let box_fragment = fragments
+                .iter()
+                .find_map(|fragment| fragment.retrieve_box_fragment())?;
+            let rect = box_fragment.content_rect();
+            Some(Size2D::new(Some(rect.width()), Some(rect.height())))
+        };
+        match self {
+            LayoutBox::DisplayContents(..) | LayoutBox::Text(..) => None,
+            LayoutBox::BlockLevel(block_level_box) => {
+                block_level_box.try_borrow().ok()?.with_base(size_of_base)
+            },
+            LayoutBox::InlineLevel(inline_item) => inline_item.with_base(size_of_base),
+            LayoutBox::FlexLevel(flex_level_box) => {
+                flex_level_box.try_borrow().ok()?.with_base(size_of_base)
+            },
+            LayoutBox::TaffyItemBox(taffy_item_box) => {
+                taffy_item_box.try_borrow().ok()?.with_base(size_of_base)
+            },
+            LayoutBox::TableLevelBox(table_box) => table_box.with_base(size_of_base),
+            LayoutBox::Widget(widget_context) => {
+                size_of_base(&widget_context.try_borrow().ok()?.base)
+            },
+        }
+    }
+
     fn repair_style(
         &self,
         context: &SharedStyleContext,
@@ -290,8 +352,8 @@ impl LayoutBox {
                     callback(&positioned.borrow().context)
                 },
                 BlockLevelBox::OutOfFlowFloatBox(float) => callback(&float.contents),
-                BlockLevelBox::OutsideMarker(..) |
-                BlockLevelBox::SameFormattingContextBlock(..) => None,
+                BlockLevelBox::OutsideMarker(..)
+                | BlockLevelBox::SameFormattingContextBlock(..) => None,
             },
             LayoutBox::InlineLevel(inline_item) => match inline_item {
                 InlineItem::Atomic(atomic_item, ..) => callback(&atomic_item.borrow()),
@@ -299,10 +361,10 @@ impl LayoutBox {
                 InlineItem::OutOfFlowAbsolutelyPositionedBox(absolute, ..) => {
                     callback(&absolute.borrow().context)
                 },
-                InlineItem::StartInlineBox(..) |
-                InlineItem::EndInlineBox(..) |
-                InlineItem::TextRun(..) |
-                InlineItem::BlockLevel(..) => None,
+                InlineItem::StartInlineBox(..)
+                | InlineItem::EndInlineBox(..)
+                | InlineItem::TextRun(..)
+                | InlineItem::BlockLevel(..) => None,
             },
             LayoutBox::FlexLevel(flex_level_box) => match &*flex_level_box.borrow() {
                 FlexLevelBox::FlexItem(flex_item) => {
@@ -336,10 +398,10 @@ impl LayoutBox {
         &self,
         callback: impl FnOnce(&InlineFormattingContext) -> Option<T>,
     ) -> Option<T> {
-        if let LayoutBox::BlockLevel(block_level_box) = self &&
-            let BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) =
-                &*block_level_box.borrow() &&
-            let Some(inline_formatting_context) = same_formatting_context_block
+        if let LayoutBox::BlockLevel(block_level_box) = self
+            && let BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) =
+                &*block_level_box.borrow()
+            && let Some(inline_formatting_context) = same_formatting_context_block
                 .contents
                 .inline_formatting_context()
         {
@@ -468,6 +530,22 @@ impl GenericLayoutDataTrait for DOMLayoutData {
             (range_in_text_run.end + start_in_ifc).to_utf8_code_units_in(AssumeUnder4GB, string);
         Some(string[start.0 as usize..end.0 as usize].to_owned())
     }
+
+    fn query_container_size(&self) -> Size2D<Option<Au>> {
+        let Ok(inner) = self.0.try_borrow() else {
+            return Size2D::new(None, None);
+        };
+        let container_size = inner
+            .laid_out_container_size()
+            .unwrap_or(Size2D::new(None, None));
+        // Recording the answer here means that every node which Stylo actually used as a query
+        // container is known after the style traversal, so the container-size restyle pass only
+        // has to scan the subtree of the containers which are missing this record.
+        if let Ok(mut queried) = inner.queried_container_size.try_borrow_mut() {
+            *queried = Some(container_size);
+        }
+        container_size
+    }
 }
 
 pub struct BoxSlot<'dom> {
@@ -557,6 +635,18 @@ pub(crate) trait NodeExt<'dom> {
 
     /// Run `callback` on the fragments without cloning them. Returns `None` if the node has no box.
     fn with_fragments<T>(&self, callback: impl FnOnce(&[Fragment]) -> T) -> Option<T>;
+    /// The content box size that fragment tree layout currently gives this node, or `None` if
+    /// this node has no layout data or no box. An axis is `None` when the box is not laid out.
+    fn laid_out_container_size(&self) -> Option<Size2D<Option<Au>>>;
+    /// The container size that Stylo last resolved container query units against for this
+    /// node, or `None` if this node has never been used as a query container.
+    fn queried_container_size(&self) -> Option<Size2D<Option<Au>>>;
+    /// Record `size` as the size that the container query units below this node were resolved
+    /// against, for the cases where the container-size restyle pass knows that answer without
+    /// Stylo having queried it: the size it is about to force a re-cascade against, and the size a
+    /// node which has nothing to re-cascade was checked against. Stylo overwrites the record
+    /// when it answers a query through `query_container_size` on its layout data.
+    fn record_queried_container_size(&self, size: Size2D<Option<Au>>);
     /// Run `callback` on the `LayoutBoxBase` of this node's box or the box of its pseudo-element.
     /// Returns `None` if there is no such box.
     fn with_layout_box_base<T>(&self, callback: impl FnOnce(&LayoutBoxBase) -> T) -> Option<T>;
@@ -639,6 +729,7 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         Some((
             VideoInfo {
                 image_key: data.current_frame.map(|frame| frame.image_key),
+                yuv: data.current_frame.and_then(|frame| frame.yuv),
                 poster_or_src_url: data.poster_or_src_url,
             },
             natural_size,
@@ -665,8 +756,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
     }
 
     fn as_typeless_object_with_data_attribute(&self) -> Option<String> {
-        if self.type_id() !=
-            Some(ScriptLayoutNodeType::Element(
+        if self.type_id()
+            != Some(ScriptLayoutNodeType::Element(
                 LayoutElementType::HTMLObjectElement,
             ))
         {
@@ -828,6 +919,41 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
         self.inner_layout_data()?.with_fragments(callback)
     }
 
+    fn laid_out_container_size(&self) -> Option<Size2D<Option<Au>>> {
+        let layout_data = self
+            .layout_data()?
+            .as_any()
+            .downcast_ref::<DOMLayoutData>()?;
+        layout_data.0.try_borrow().ok()?.laid_out_container_size()
+    }
+
+    fn queried_container_size(&self) -> Option<Size2D<Option<Au>>> {
+        let layout_data = self
+            .layout_data()?
+            .as_any()
+            .downcast_ref::<DOMLayoutData>()?;
+        let inner = layout_data.0.try_borrow().ok()?;
+        inner
+            .queried_container_size
+            .try_borrow()
+            .ok()
+            .and_then(|size| *size)
+    }
+
+    fn record_queried_container_size(&self, size: Size2D<Option<Au>>) {
+        let Some(layout_data) = self.layout_data() else {
+            return;
+        };
+        let Some(inner) = layout_data
+            .as_any()
+            .downcast_ref::<DOMLayoutData>()
+            .and_then(|data| data.0.try_borrow().ok())
+        else {
+            return;
+        };
+        inner.record_queried_container_size(size);
+    }
+
     fn repair_style(&self, context: &SharedStyleContext) {
         if let Some(layout_data) = self.inner_layout_data() {
             layout_data.repair_style(self, context);
@@ -856,9 +982,9 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             LayoutBox::DisplayContents(..) => false,
             LayoutBox::BlockLevel(block_level) => matches!(
                 &*block_level.borrow(),
-                BlockLevelBox::Independent(..) |
-                    BlockLevelBox::OutOfFlowFloatBox(..) |
-                    BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(..)
+                BlockLevelBox::Independent(..)
+                    | BlockLevelBox::OutOfFlowFloatBox(..)
+                    | BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(..)
             ),
             LayoutBox::InlineLevel(inline_level) => matches!(
                 inline_level,
@@ -919,8 +1045,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 let mut block_level = block_level.borrow_mut();
                 match &mut *block_level {
                     BlockLevelBox::Independent(independent_formatting_context) => {
-                        if box_style.position.is_absolutely_positioned() ||
-                            box_style.float.is_floating()
+                        if box_style.position.is_absolutely_positioned()
+                            || box_style.float.is_floating()
                         {
                             return false;
                         }
@@ -957,8 +1083,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                         // original display was inline-level, then the box needs to be handled as
                         // an inline-level in order to compute the static position correctly.
                         // See `BlockContainerBuilder::handle_absolutely_positioned_element()`.
-                        if !info.style.get_box().position.is_absolutely_positioned() ||
-                            box_style.original_display.outside() != StyloDisplayOutside::Block
+                        if !info.style.get_box().position.is_absolutely_positioned()
+                            || box_style.original_display.outside() != StyloDisplayOutside::Block
                         {
                             return false;
                         }
@@ -1000,8 +1126,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                 let mut flex_level_box = flex_level_box.borrow_mut();
                 match &mut *flex_level_box {
                     FlexLevelBox::FlexItem(flex_item_box) => {
-                        if info.style.get_box().position.is_absolutely_positioned() ||
-                            !flex_item_box.style().order_equals(&info.style)
+                        if info.style.get_box().position.is_absolutely_positioned()
+                            || !flex_item_box.style().order_equals(&info.style)
                         {
                             return false;
                         }
@@ -1023,8 +1149,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
             },
             LayoutBox::TableLevelBox(table_level_box) => match table_level_box {
                 TableLevelBox::Caption(caption) => {
-                    if display !=
-                        DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCaption)
+                    if display
+                        != DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCaption)
                     {
                         return false;
                     }
@@ -1032,8 +1158,8 @@ impl<'dom> NodeExt<'dom> for ServoLayoutNode<'dom> {
                     true
                 },
                 TableLevelBox::Cell(table_cell) => {
-                    if display !=
-                        DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell)
+                    if display
+                        != DisplayGeneratingBox::LayoutInternal(DisplayLayoutInternal::TableCell)
                     {
                         return false;
                     }

@@ -1,5 +1,5 @@
 [package]
-name = "servo-background-hang-monitor"
+name = "lucina-background-hang-monitor"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -16,6 +16,7 @@ test = false
 doctest = false
 
 [dependencies]
+background_hang_monitor_api = { workspace = true }
 backtrace = { workspace = true }
 crossbeam-channel = { workspace = true }
 libc = { workspace = true }
@@ -23,7 +24,6 @@ log = { workspace = true }
 rustc-demangle = { workspace = true, optional = true }
 rustc-hash = { workspace = true }
 serde_json = { workspace = true }
-servo-background-hang-monitor-api = { workspace = true }
 servo-base = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]

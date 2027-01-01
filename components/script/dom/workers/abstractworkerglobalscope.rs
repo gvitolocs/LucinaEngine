@@ -17,6 +17,7 @@ use crate::dom::dedicatedworkerglobalscope::AutoWorkerReset;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::worker::TrustedWorkerAddress;
 use crate::dom::workerglobalscope::WorkerGlobalScope;
+use crate::engine::edge_wrap::engine_turn;
 use crate::realms::enter_auto_realm;
 use crate::tasks::task_queue::{QueuedTaskConversion, TaskQueue};
 
@@ -145,20 +146,41 @@ pub(crate) fn run_worker_event_loop<T, WorkerMsg, Event>(
 
     // Step 3
     for event in sequential {
-        let mut realm = enter_auto_realm(cx, worker_scope);
-        let cx = &mut realm.current_realm();
-        let _ar = match worker {
-            Some(worker) => worker_scope.handle_worker_post_event(worker),
-            None => None,
-        };
-        if !worker_scope.handle_event(event, cx) {
-            // Shutdown
-            return;
+        // LucinaNet (LN-C051): each task is an engine turn (`edge_wrap::engine_turn`). The realm
+        // and the worker reset guard live inside the turn, so the turn's re-raise runs after
+        // both dropped, and it runs on the shutdown path (`handle_event` false, e.g. `Exit`) as
+        // well. A refused turn (a poisoned context with nothing left to re-raise) closes the
+        // scope: Servo's own shutdown path, which ends the caller's `while !is_closing()` loop.
+        let turn = engine_turn(|| {
+            let mut realm = enter_auto_realm(cx, worker_scope);
+            let cx = &mut realm.current_realm();
+            let _ar = match worker {
+                Some(worker) => worker_scope.handle_worker_post_event(worker),
+                None => None,
+            };
+            if !worker_scope.handle_event(event, cx) {
+                // Shutdown
+                return false;
+            }
+            // Step 6
+            scope.perform_a_microtask_checkpoint(cx);
+            true
+        });
+        match turn {
+            Err(_) => {
+                scope.close();
+                return;
+            },
+            Ok(false) => return,
+            Ok(true) => {},
         }
-        // Step 6
-        scope.perform_a_microtask_checkpoint(cx);
     }
-    worker_scope
-        .upcast::<GlobalScope>()
-        .perform_a_dom_garbage_collection_checkpoint();
+    let gc_checkpoint = engine_turn(|| {
+        worker_scope
+            .upcast::<GlobalScope>()
+            .perform_a_dom_garbage_collection_checkpoint();
+    });
+    if gc_checkpoint.is_err() {
+        scope.close();
+    }
 }

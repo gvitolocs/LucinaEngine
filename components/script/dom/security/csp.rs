@@ -21,6 +21,7 @@ use js::rust::describe_scripted_caller;
 use log::warn;
 use script_bindings::str::DOMString;
 use servo_constellation_traits::{LoadData, LoadOrigin};
+use servo_url::ImmutableOrigin;
 use url::Url;
 
 use super::csppolicyviolationreport::CSPViolationReportBuilder;
@@ -97,6 +98,33 @@ pub(crate) trait CspReporting {
         self_origin: &url::Origin,
     ) -> bool;
     fn concatenate(self, new_csp_list: Option<CspList>) -> Option<CspList>;
+}
+
+/// The `frame-ancestors` check wants each ancestor document's origin as a URL, which it gets
+/// by re-parsing the origin's ASCII serialisation. That serialisation is the string `"null"`
+/// for an opaque origin, and `"null"` is not a URL, so a page that puts an opaque origin in
+/// the frame chain -- a `sandbox`ed or `data:` frame is enough -- makes the parse fail. It is
+/// reported and the ancestor is passed on as `null_url_for_csp_matching()` instead, which has
+/// no host and a scheme of its own, so it matches no host-source, scheme-source, `*` or
+/// `'self'` expression: the `frame-ancestors` reading of an origin equal to nothing but
+/// itself. Skipping the ancestor instead would let `frame-ancestors` fail open.
+fn ancestor_origin_url(origin: &ImmutableOrigin, document_url: &Url) -> Url {
+    origin.ascii_url().unwrap_or_else(|| {
+        warn!(
+            "Content Security Policy check for {} has an ancestor document with an opaque \
+             origin, which no 'frame-ancestors' source except 'null' can match",
+            document_url.as_str()
+        );
+        null_url_for_csp_matching()
+    })
+}
+
+/// A URL standing in for an opaque origin in the URL-based CSP source matching.
+fn null_url_for_csp_matching() -> Url {
+    // Serialising an opaque origin and parsing it back is fallible ("null" is a relative
+    // URL), so this spells the same thing as an absolute one. Constant input, so the parse
+    // cannot fail.
+    Url::parse("null:").expect("\"null:\" is an absolute URL")
 }
 
 impl CspReporting for Option<CspList> {
@@ -203,15 +231,10 @@ impl CspReporting for Option<CspList> {
             // Same-origin parents can go via their own script-thread (fast-path)
             if let Some(container_element) = window_proxy.frame_element() {
                 let container_document = container_element.owner_document();
-                let parent_origin = Url::parse(
-                    container_document
-                        .origin()
-                        .immutable()
-                        .ascii_serialization()
-                        .as_ref(),
-                )
-                .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(ancestor_origin_url(
+                    container_document.origin().immutable(),
+                    &url,
+                ));
                 window_proxy = container_document.window().window_proxy();
                 continue;
             }
@@ -222,10 +245,7 @@ impl CspReporting for Option<CspList> {
                 else {
                     break;
                 };
-                let parent_origin = parent_origin.immutable().ascii_serialization();
-                let parent_origin = Url::parse(&parent_origin)
-                    .expect("Must always be able to parse document origin");
-                parent_navigable_origins.push(parent_origin);
+                parent_navigable_origins.push(ancestor_origin_url(parent_origin.immutable(), &url));
                 window_proxy = DomRoot::from_ref(parent_proxy);
                 continue;
             }

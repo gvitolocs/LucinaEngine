@@ -1,5 +1,5 @@
 [package]
-name = "servo-devtools-traits"
+name = "lucina-devtools-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

@@ -68,30 +68,38 @@ pub(crate) unsafe extern "C" fn shadow_check_callback(
     object: RawHandleObject,
     id: RawHandleId,
 ) -> DOMProxyShadowsResult {
-    // TODO: support OverrideBuiltins when #12978 is fixed.
+    let mut wrap_result = DOMProxyShadowsResult::ShadowCheckFailed;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> DOMProxyShadowsResult {
+            // TODO: support OverrideBuiltins when #12978 is fixed.
 
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    let object = unsafe { HandleObject::from_raw(object) };
-    rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
-    get_expando_object(object, expando.handle_mut());
-    if !expando.get().is_null() {
-        let mut has_own = false;
-        let raw_id = unsafe { Handle::from_raw(id) };
+            let object = unsafe { HandleObject::from_raw(object) };
+            rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+            get_expando_object(object, expando.handle_mut());
+            if !expando.get().is_null() {
+                let mut has_own = false;
+                let raw_id = unsafe { Handle::from_raw(id) };
 
-        if !unsafe { JS_AlreadyHasOwnPropertyById(cx, expando.handle(), raw_id, &mut has_own) } {
-            return DOMProxyShadowsResult::ShadowCheckFailed;
-        }
+                if !unsafe {
+                    JS_AlreadyHasOwnPropertyById(cx, expando.handle(), raw_id, &mut has_own)
+                } {
+                    return DOMProxyShadowsResult::ShadowCheckFailed;
+                }
 
-        if has_own {
-            return DOMProxyShadowsResult::ShadowsViaDirectExpando;
-        }
-    }
+                if has_own {
+                    return DOMProxyShadowsResult::ShadowsViaDirectExpando;
+                }
+            }
 
-    // Our expando, if any, didn't shadow, so we're not shadowing at all.
-    DOMProxyShadowsResult::DoesntShadow
+            // Our expando, if any, didn't shadow, so we're not shadowing at all.
+            DOMProxyShadowsResult::DoesntShadow
+        })()
+    });
+    wrap_result
 }
 
 /// Initialize the infrastructure for DOM proxy objects.
@@ -117,18 +125,24 @@ pub(crate) unsafe extern "C" fn define_property(
     desc: RawHandle<PropertyDescriptor>,
     result: *mut ObjectOpResult,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let desc = unsafe { Handle::from_raw(desc) };
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let desc = unsafe { Handle::from_raw(desc) };
 
-    rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
-    ensure_expando_object(cx, proxy, expando.handle_mut());
+            rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+            ensure_expando_object(cx, proxy, expando.handle_mut());
 
-    unsafe { JS_DefinePropertyById(cx, expando.handle(), id, desc, result) }
+            unsafe { JS_DefinePropertyById(cx, expando.handle(), id, desc, result) }
+        })()
+    });
+    wrap_result
 }
 
 /// Deletes an expando off the given `proxy`.
@@ -142,24 +156,30 @@ pub(crate) unsafe extern "C" fn delete(
     id: RawHandleId,
     bp: *mut ObjectOpResult,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
 
-    rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
-    get_expando_object(proxy, expando.handle_mut());
+            rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
+            get_expando_object(proxy, expando.handle_mut());
 
-    if expando.is_null() {
-        unsafe {
-            (*bp).code_ = 0 /* OkCode */
-        };
-        return true;
-    }
+            if expando.is_null() {
+                unsafe {
+                    (*bp).code_ = 0 /* OkCode */
+                };
+                return true;
+            }
 
-    unsafe { JS_DeletePropertyById(cx, expando.handle(), id, bp) }
+            unsafe { JS_DeletePropertyById(cx, expando.handle(), id, bp) }
+        })()
+    });
+    wrap_result
 }
 
 /// Controls whether the Extensible bit can be changed
@@ -174,8 +194,16 @@ pub unsafe extern "C" fn prevent_extensions(
     _proxy: RawHandleObject,
     result: *mut ObjectOpResult,
 ) -> bool {
-    unsafe { (*result).code_ = JSErrNum::JSMSG_CANT_PREVENT_EXTENSIONS as ::libc::uintptr_t };
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                (*result).code_ = JSErrNum::JSMSG_CANT_PREVENT_EXTENSIONS as ::libc::uintptr_t
+            };
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// Reports whether the object is Extensible
@@ -190,8 +218,14 @@ pub unsafe extern "C" fn is_extensible(
     _proxy: RawHandleObject,
     succeeded: *mut bool,
 ) -> bool {
-    unsafe { *succeeded = true };
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe { *succeeded = true };
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// If `proxy` (underneath any functionally-transparent wrapper proxies) has as
@@ -212,9 +246,15 @@ pub(crate) unsafe extern "C" fn get_prototype_if_ordinary(
     is_ordinary: *mut bool,
     proto: RawMutableHandleObject,
 ) -> bool {
-    unsafe { *is_ordinary = true };
-    proto.set(unsafe { GetStaticPrototype(proxy.get()) });
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe { *is_ordinary = true };
+            proto.set(unsafe { GetStaticPrototype(proxy.get()) });
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// Get the expando object, or null if there is none.
@@ -335,9 +375,15 @@ pub unsafe extern "C" fn maybe_cross_origin_get_prototype_if_ordinary_rawcx(
     is_ordinary: *mut bool,
     _proto: RawMutableHandleObject,
 ) -> bool {
-    // We have a custom `[[GetPrototypeOf]]`, so return `false`
-    unsafe { *is_ordinary = false };
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // We have a custom `[[GetPrototypeOf]]`, so return `false`
+            unsafe { *is_ordinary = false };
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// Implementation of `[[SetPrototypeOf]]` for [`Location`] and [`WindowProxy`].
@@ -353,32 +399,38 @@ pub unsafe extern "C" fn maybe_cross_origin_set_prototype_rawcx(
     proto: RawHandleObject,
     result: *mut ObjectOpResult,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-    // > 1. Return `! SetImmutablePrototype(this, V)`.
-    //
-    // <https://tc39.es/ecma262/#sec-set-immutable-prototype>:
-    //
-    // > 1. Assert: Either `Type(V)` is Object or `Type(V)` is Null.
-    //
-    // > 2. Let current be `? O.[[GetPrototypeOf]]()`.
-    rooted!(&in(cx) let mut current = ptr::null_mut::<JSObject>());
-    if !unsafe { GetObjectProto(cx, Handle::from_raw(proxy), current.handle_mut()) } {
-        return false;
-    }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
+            // > 1. Return `! SetImmutablePrototype(this, V)`.
+            //
+            // <https://tc39.es/ecma262/#sec-set-immutable-prototype>:
+            //
+            // > 1. Assert: Either `Type(V)` is Object or `Type(V)` is Null.
+            //
+            // > 2. Let current be `? O.[[GetPrototypeOf]]()`.
+            rooted!(&in(cx) let mut current = ptr::null_mut::<JSObject>());
+            if !unsafe { GetObjectProto(cx, Handle::from_raw(proxy), current.handle_mut()) } {
+                return false;
+            }
 
-    // > 3. If `SameValue(V, current)` is true, return true.
-    if proto.get() == current.get() {
-        unsafe {
-            (*result).code_ = 0 /* OkCode */
-        };
-        return true;
-    }
+            // > 3. If `SameValue(V, current)` is true, return true.
+            if proto.get() == current.get() {
+                unsafe {
+                    (*result).code_ = 0 /* OkCode */
+                };
+                return true;
+            }
 
-    // > 4. Return false.
-    unsafe { (*result).code_ = JSErrNum::JSMSG_CANT_SET_PROTO as usize };
-    true
+            // > 4. Return false.
+            unsafe { (*result).code_ = JSErrNum::JSMSG_CANT_SET_PROTO as usize };
+            true
+        })()
+    });
+    wrap_result
 }
 
 fn get_getter_object(d: &PropertyDescriptor, out: RawMutableHandleObject) {
@@ -427,8 +479,8 @@ pub(crate) fn cross_origin_has_own<D: DomTypes>(
         return false;
     }
 
-    if is_none &&
-        !cross_origin_property_fallback::<D>(
+    if is_none
+        && !cross_origin_property_fallback::<D>(
             cx,
             proxy,
             id,
@@ -625,15 +677,15 @@ fn ensure_cross_origin_property_holder(
     // holder in our current Realm.
     out_holder.set(JS_NewObjectWithGivenProto(cx, None, HandleObject::null()));
 
-    if out_holder.get().is_null() ||
-        !unsafe {
+    if out_holder.get().is_null()
+        || !unsafe {
             JS_DefineProperties(
                 cx,
                 out_holder.handle(),
                 cross_origin_properties.attributes.as_ptr(),
             )
-        } ||
-        !unsafe {
+        }
+        || !unsafe {
             JS_DefineFunctions(
                 cx,
                 out_holder.handle(),
@@ -713,50 +765,63 @@ pub(crate) unsafe extern "C" fn maybe_cross_origin_set_rawcx<D: DomTypes>(
     receiver: RawHandleValue,
     result: *mut ObjectOpResult,
 ) -> bool {
-    unsafe {
-        // SAFETY: it is safe to construct a JSContext from engine hook.
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        let mut realm = CurrentRealm::assert(&mut cx);
-        let proxy = HandleObject::from_raw(proxy);
-        let id = Handle::from_raw(id);
-        let v = Handle::from_raw(v);
-        let receiver = Handle::from_raw(receiver);
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                // SAFETY: it is safe to construct a JSContext from engine hook.
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                let mut realm = CurrentRealm::assert(&mut cx);
+                let proxy = HandleObject::from_raw(proxy);
+                let id = Handle::from_raw(id);
+                let v = Handle::from_raw(v);
+                let receiver = Handle::from_raw(receiver);
 
-        if !is_platform_object_same_origin(&realm, proxy) {
-            return cross_origin_set::<D>(&mut realm, proxy, id, v.into_handle(), receiver, result);
-        }
+                if !is_platform_object_same_origin(&realm, proxy) {
+                    return cross_origin_set::<D>(
+                        &mut realm,
+                        proxy,
+                        id,
+                        v.into_handle(),
+                        receiver,
+                        result,
+                    );
+                }
 
-        // Safe to enter the Realm of proxy now.
-        let mut realm = AutoRealm::new_from_handle(&mut realm, proxy);
+                // Safe to enter the Realm of proxy now.
+                let mut realm = AutoRealm::new_from_handle(&mut realm, proxy);
 
-        // OrdinarySet
-        // <https://tc39.es/ecma262/#sec-ordinaryset>
-        rooted!(&in(&mut realm) let mut own_desc = PropertyDescriptor::default());
-        let mut is_none = false;
-        if !JS_GetOwnPropertyDescriptorById(
-            &mut realm,
-            proxy,
-            id,
-            own_desc.handle_mut(),
-            &mut is_none,
-        ) {
-            return false;
-        }
+                // OrdinarySet
+                // <https://tc39.es/ecma262/#sec-ordinaryset>
+                rooted!(&in(&mut realm) let mut own_desc = PropertyDescriptor::default());
+                let mut is_none = false;
+                if !JS_GetOwnPropertyDescriptorById(
+                    &mut realm,
+                    proxy,
+                    id,
+                    own_desc.handle_mut(),
+                    &mut is_none,
+                ) {
+                    return false;
+                }
 
-        SetPropertyIgnoringNamedGetter(
-            &mut realm,
-            proxy,
-            id,
-            v,
-            receiver,
-            if is_none {
-                None
-            } else {
-                Some(own_desc.handle())
-            },
-            result,
-        )
-    }
+                SetPropertyIgnoringNamedGetter(
+                    &mut realm,
+                    proxy,
+                    id,
+                    v,
+                    receiver,
+                    if is_none {
+                        None
+                    } else {
+                        Some(own_desc.handle())
+                    },
+                    result,
+                )
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// Implementation of `[[GetPrototypeOf]]` for [`Location`].
@@ -1050,8 +1115,8 @@ where
         rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
         get_expando_object(proxy, expando.handle_mut());
 
-        if !expando.is_null() &&
-            !GetPropertyKeys(
+        if !expando.is_null()
+            && !GetPropertyKeys(
                 &mut cx,
                 expando.handle(),
                 JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
@@ -1115,8 +1180,8 @@ where
 
         rooted!(&in(cx) let mut expando = ptr::null_mut::<JSObject>());
         get_expando_object(proxy, expando.handle_mut());
-        if !expando.is_null() &&
-            !GetPropertyKeys(
+        if !expando.is_null()
+            && !GetPropertyKeys(
                 &mut cx,
                 expando.handle(),
                 JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,

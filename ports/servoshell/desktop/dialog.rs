@@ -23,6 +23,7 @@ use servo::{
 use winit::window::Window as WinitWindow;
 
 use crate::desktop::event_loop::RepaintEventLoopWaker;
+use crate::desktop::gui::text_field_ids;
 
 /// The minimum width of many UI elements including dialog boxes and menus,
 /// for the sake of consistency.
@@ -353,13 +354,20 @@ impl Dialog {
                     frame.content_ui.add_space(10.0);
 
                     frame.content_ui.label("Username:");
-                    frame.content_ui.text_edit_singleline(username);
+                    frame.content_ui.add(
+                        // The ids of the text fields are the ones the keyboard routing looks for,
+                        // so they are not left to egui to allocate.
+                        egui::TextEdit::singleline(username)
+                            .id(Id::new(text_field_ids::AUTHENTICATION_USERNAME)),
+                    );
                     frame.content_ui.add_space(10.0);
 
                     frame.content_ui.label("Password:");
-                    frame
-                        .content_ui
-                        .add(egui::TextEdit::singleline(password).password(true));
+                    frame.content_ui.add(
+                        egui::TextEdit::singleline(password)
+                            .password(true)
+                            .id(Id::new(text_field_ids::AUTHENTICATION_PASSWORD)),
+                    );
 
                     frame.end(ui);
 
@@ -777,7 +785,11 @@ fn make_dialog_label(message: &str, ui: &mut egui::Ui, input_text: Option<&mut S
     frame.content_ui.set_min_width(MINIMUM_UI_ELEMENT_WIDTH);
     frame.content_ui.label(message);
     if let Some(input_text) = input_text {
-        frame.content_ui.text_edit_singleline(input_text);
+        frame.content_ui.add(
+            // The id is the one the keyboard routing looks for, so it is not left to egui to
+            // allocate.
+            egui::TextEdit::singleline(input_text).id(Id::new(text_field_ids::PROMPT)),
+        );
     }
     frame.end(ui);
 }

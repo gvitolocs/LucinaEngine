@@ -15,6 +15,7 @@ use log::warn;
 use malloc_size_of::MallocSizeOf;
 use malloc_size_of_derive::MallocSizeOf;
 use net_traits::pub_domains::registered_domain_name;
+use profile_store::StoreError;
 use profile_traits::mem::{
     ProcessReports, ProfilerChan as MemProfilerChan, Report, ReportKind, perform_memory_report,
 };
@@ -30,7 +31,7 @@ use storage_traits::webstorage_thread::{OriginDescriptor, WebStorageThreadMsg, W
 use uuid::Uuid;
 
 use crate::webstorage::engines::WebStorageEngine;
-use crate::webstorage::engines::sqlite::SqliteEngine;
+use crate::webstorage::engines::redb::RedbEngine;
 
 const QUOTA_SIZE_LIMIT: usize = 5 * 1024 * 1024;
 
@@ -213,7 +214,7 @@ struct WebStorageManager {
     session_data: FxHashMap<WebViewId, FxHashMap<ImmutableOrigin, OriginEntry>>,
     config_dir: Option<PathBuf>,
     thread_pool: Arc<ThreadPool>,
-    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<SqliteEngine>>,
+    environments: FxHashMap<ImmutableOrigin, WebStorageEnvironment<RedbEngine>>,
 }
 
 impl WebStorageManager {
@@ -290,7 +291,11 @@ impl WebStorageManager {
                     sender.send(ProcessReports::new(reports));
                 },
                 WebStorageThreadMsg::Exit(sender) => {
-                    // Nothing to do since we save localstorage set eagerly.
+                    // LucinaNet: drop (and so save) every environment before the ack, so that
+                    // their redb files are closed once the thread is known to be gone (a redb
+                    // file may be open once per process; Servo saved them after the ack, when the
+                    // manager was dropped).
+                    self.environments.clear();
                     let _ = sender.send(());
                     break;
                 },
@@ -339,10 +344,10 @@ impl WebStorageManager {
         }
     }
 
-    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), rusqlite::Error> {
+    fn add_new_environment(&mut self, origin: &ImmutableOrigin) -> Result<(), StoreError> {
         let origin_location = self.get_origin_location(origin);
 
-        let engine = SqliteEngine::new(&origin_location, self.thread_pool.clone())?;
+        let engine = RedbEngine::new(&origin_location, self.thread_pool.clone())?;
         let environment = WebStorageEnvironment::new(engine);
         self.environments.insert(origin.clone(), environment);
         Ok(())
@@ -351,7 +356,7 @@ impl WebStorageManager {
     fn get_environment(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&WebStorageEnvironment<RedbEngine>, StoreError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments
@@ -370,7 +375,7 @@ impl WebStorageManager {
     fn get_environment_mut(
         &mut self,
         origin: &ImmutableOrigin,
-    ) -> Result<&mut WebStorageEnvironment<SqliteEngine>, rusqlite::Error> {
+    ) -> Result<&mut WebStorageEnvironment<RedbEngine>, StoreError> {
         if self.environments.contains_key(origin) {
             return Ok(self
                 .environments
@@ -590,8 +595,8 @@ impl WebStorageManager {
         let data = self.select_data_mut(storage_type, webview_id, origin.clone());
         let old_value = data.and_then(|entry| entry.remove(&name));
         sender.send(old_value).unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
+        if storage_type == WebStorageType::Local
+            && let Ok(env) = self.get_environment_mut(&origin)
         {
             env.delete(&name);
         }
@@ -615,8 +620,8 @@ impl WebStorageManager {
                 }
             }))
             .unwrap();
-        if storage_type == WebStorageType::Local &&
-            let Ok(env) = self.get_environment_mut(&origin)
+        if storage_type == WebStorageType::Local
+            && let Ok(env) = self.get_environment_mut(&origin)
         {
             env.clear();
         }

@@ -365,8 +365,8 @@ mod devtools {
             rooted!(&in(cx) let mut value = UndefinedValue());
 
             // Each map entry is a [key, value] pair.
-            if !unsafe { JS_GetElement(cx, entry_object.handle(), 0, key.handle_mut()) } ||
-                !unsafe { JS_GetElement(cx, entry_object.handle(), 1, value.handle_mut()) }
+            if !unsafe { JS_GetElement(cx, entry_object.handle(), 0, key.handle_mut()) }
+                || !unsafe { JS_GetElement(cx, entry_object.handle(), 1, value.handle_mut()) }
             {
                 return Err(().into());
             }
@@ -455,8 +455,8 @@ mod devtools {
 
             // https://console.spec.whatwg.org/#printer
             // Objects with either generic JavaScript object formatting or optimally useful formatting applied.
-            let is_accessor = (descriptor.hasGetter_() && !descriptor.getter_.is_null()) ||
-                (descriptor.hasSetter_() && !descriptor.setter_.is_null());
+            let is_accessor = (descriptor.hasGetter_() && !descriptor.getter_.is_null())
+                || (descriptor.hasSetter_() && !descriptor.setter_.is_null());
             let value = if is_accessor {
                 accessor_value_from_property_descriptor(&descriptor)
             } else {

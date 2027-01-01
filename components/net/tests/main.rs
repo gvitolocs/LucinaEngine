@@ -6,6 +6,8 @@
 #![expect(dead_code)]
 
 mod cookie;
+mod cert_exceptions;
+mod connector;
 mod cookie_http_state;
 mod data_loader;
 mod decoder;
@@ -22,6 +24,7 @@ mod http_loader;
 mod image_cache;
 mod resource_thread;
 mod subresource_integrity;
+mod ua_client_hints;
 use std::sync::Arc;
 
 use content_security_policy as csp;
@@ -29,7 +32,9 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use devtools_traits::DevtoolsControlMsg;
 use embedder_traits::{AuthenticationResponse, EmbedderMsg, EmbedderProxy, GenericEmbedderProxy};
 use net::async_runtime::spawn_blocking_task;
-use net::connector::{CACertificates, create_http_client, create_tls_config};
+use net::connector::{
+    CACertificates, CertificateErrorOverrideManager, create_http_client, create_tls_config,
+};
 use net::embedder::NetToEmbedderMsg;
 use net::fetch::cors_cache::CorsCache;
 use net::fetch::methods::{self, FetchContext};
@@ -38,7 +43,8 @@ use net::protocols::ProtocolRegistry;
 use net::request_interceptor::RequestInterceptor;
 use net::test::HttpState;
 use net::test_util::{
-    create_generic_embedder_proxy, make_body, make_server, make_ssl_server, replace_host_table,
+    Server, create_generic_embedder_proxy, make_body, make_server, make_ssl_server,
+    replace_host_table,
 };
 use net_traits::FetchTaskTarget;
 use net_traits::blob_url_store::BlobTokenCommunicator;
@@ -47,6 +53,7 @@ use net_traits::request::Request;
 use net_traits::response::Response;
 use parking_lot::RwLock;
 use rustc_hash::FxHashMap;
+use rustls_pki_types::ServerName;
 use servo_url::{ImmutableOrigin, ServoUrl};
 use tokio::sync::Mutex as TokioMutex;
 
@@ -124,6 +131,27 @@ fn create_http_state(fc: Option<GenericEmbedderProxy<NetToEmbedderMsg>>) -> Http
         )),
         override_manager,
         embedder_proxy: fc.unwrap_or_else(|| create_generic_embedder_proxy()),
+    }
+}
+
+/// Accept the self-signed certificate of a TLS test server, for the host and port its own URL names.
+/// A certificate exception belongs to one host, one port and one certificate, so a test that wants the
+/// connection to work has to say all three; `url` is the URL the test fetches.
+fn allow_server_certificate(
+    manager: &CertificateErrorOverrideManager,
+    url: &ServoUrl,
+    server: &Server,
+) {
+    let host = url.host_str().expect("the test server URL names a host");
+    let port = url.port().expect("the test server URL has a port");
+    let name = ServerName::try_from(host.to_owned())
+        .expect("the test server host is usable as a TLS server name");
+    for certificate in server
+        .certificates
+        .as_ref()
+        .expect("a TLS test server presents a certificate")
+    {
+        manager.add_exception(name.clone(), port, certificate);
     }
 }
 

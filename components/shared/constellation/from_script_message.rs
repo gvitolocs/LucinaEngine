@@ -13,8 +13,9 @@ use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use devtools_traits::{DevtoolScriptControlMsg, ScriptToDevtoolsControlMsg};
 use embedder_traits::user_contents::UserContentManagerId;
 use embedder_traits::{
-    AnimationState, FocusSequenceNumber, JSValue, JavaScriptEvaluationError,
-    JavaScriptEvaluationId, MediaSessionEvent, ScriptToEmbedderChan, ViewportDetails, WakeLockType,
+    AnimationState, FindScrollAck, FindScrollId, FocusSequenceNumber, JSValue,
+    JavaScriptEvaluationError, JavaScriptEvaluationId, MediaSessionEvent, PageText, PageTextId,
+    ScriptToEmbedderChan, ViewportDetails, WakeLockType,
 };
 use encoding_rs::Encoding;
 use euclid::default::Size2D as UntypedSize2D;
@@ -183,6 +184,10 @@ pub struct LoadData {
     pub container_document_encoding: Option<&'static Encoding>,
     /// If this request is for the initial about:blank document.
     pub is_initial_about_blank: bool,
+    /// The `download` attribute of the link that started this navigation, when the link may
+    /// download (same origin, or a `blob:` or `data:` URL). The response is then saved to a
+    /// file whatever its type, and the attribute is the fallback file name.
+    pub download_attribute: Option<String>,
     /// <https://html.spec.whatwg.org/multipage/#source-snapshot-params-activation>
     pub has_transient_activation: bool,
 }
@@ -227,6 +232,7 @@ impl LoadData {
             creation_sandboxing_flag_set,
             container_document_encoding: None,
             is_initial_about_blank: false,
+            download_attribute: None,
             has_transient_activation: false,
         }
     }
@@ -403,6 +409,11 @@ pub enum ServiceWorkerAlgorithm {
         client_url: ServoUrl,
         result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
     },
+    /// <https://w3c.github.io/ServiceWorker/#get-matching-service-worker-registrations>
+    GetMatchingServiceWorkerRegistrations {
+        storage_key: ImmutableOrigin,
+        result_handler: GenericCallback<ServiceWorkerAlgorithmResult>,
+    },
 }
 
 /// <https://w3c.github.io/ServiceWorker/#algorithms>
@@ -415,6 +426,9 @@ pub enum ServiceWorkerAlgorithmResult {
 
     /// <https://w3c.github.io/ServiceWorker/#match-service-worker-registration>
     MatchServiceWorkerRegistration(Option<ServiceWorkerRegistrationInfo>),
+
+    /// <https://w3c.github.io/ServiceWorker/#get-matching-service-worker-registrations>
+    GetMatchingServiceWorkerRegistrations(Vec<ServiceWorkerRegistrationInfo>),
 
     /// <https://w3c.github.io/ServiceWorker/#dom-client-postmessage-message-options>
     /// Note: this is not algorithm; re-using algo channel for convenience.
@@ -873,6 +887,10 @@ pub enum ScriptToConstellationMessage {
         JavaScriptEvaluationId,
         Result<JSValue, JavaScriptEvaluationError>,
     ),
+    /// The text of a pipeline's document, answering a `RequestPageText`.
+    FinishPageText(PageTextId, PageText),
+    /// The outcome of a scroll to a find match, answering a `ScrollToFindMatch`.
+    FinishFindScroll(FindScrollId, FindScrollAck),
     /// Forward a keyboard scroll operation from an `<iframe>` to a parent pipeline.
     ForwardKeyboardScroll(PipelineId, KeyboardScroll),
     /// Notify the Constellation of the screenshot readiness of a given pipeline.

@@ -20,6 +20,7 @@ use std::ffi::c_void;
 use std::fmt::{Debug, Display, Error, Formatter};
 use std::hash::Hash;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use accesskit::TreeUpdate;
@@ -294,6 +295,12 @@ pub trait RefreshDriver {
     /// Multiple callbacks may be registered for the same frame. It is up to the implementation
     /// to call *all* callbacks that have been registered since the last frame.
     fn observe_next_frame(&self, start_frame_callback: Box<dyn Fn() + Send + 'static>);
+
+    /// LucinaNet: whether this frame should also advance animations. A frame without them paints only
+    /// what input moved.
+    fn should_tick_animations(&self) -> bool {
+        true
+    }
 }
 
 /// Credentials to use in an HTTP authentication challenge.
@@ -371,6 +378,17 @@ impl TraversalId {
     #[expect(clippy::new_without_default)]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+}
+
+/// Identifies one download. It is made from a [`Uuid`] so that downloads started by different
+/// content processes never share an id.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct DownloadId(pub Uuid);
+
+impl Display for DownloadId {
+    fn fmt(&self, formatter: &mut Formatter) -> Result<(), Error> {
+        write!(formatter, "{}", self.0)
     }
 }
 
@@ -564,6 +582,19 @@ pub enum EmbedderMsg {
     InputEventsHandled(WebViewId, Vec<InputEventOutcome>),
     /// Send the embedder an accessibility tree update.
     AccessibilityTreeUpdate(WebViewId, TreeUpdate, Epoch),
+    /// A navigation response is being saved to a file instead of shown: its id, the file name
+    /// it is saved under, its size if the server gave one, and the callback that cancels it.
+    NotifyDownloadStarted(
+        WebViewId,
+        DownloadId,
+        String,
+        Option<u64>,
+        GenericCallback<()>,
+    ),
+    /// Bytes written so far and the size if known; sent at most four times a second.
+    NotifyDownloadProgress(WebViewId, DownloadId, u64, Option<u64>),
+    /// The download ended: the path of the complete file, or why it failed or was cancelled.
+    NotifyDownloadFinished(WebViewId, DownloadId, Result<PathBuf, String>),
 }
 
 impl Debug for EmbedderMsg {
@@ -1115,6 +1146,104 @@ pub enum JavaScriptEvaluationError {
     /// The script executed successfully, but Servo could not serialize the JavaScript return
     /// value into a [`JSValue`].
     SerializationError(JavaScriptEvaluationResultSerializationError),
+}
+
+/// An identifier for a particular page text request, used to track the request from the embedding
+/// layer to the script layer and then back.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct PageTextId(pub usize);
+
+/// One text node's text inside a [`TextBlock`].
+///
+/// `Debug` prints only the byte length, never the text: page text must not reach a log by
+/// accident (the constellation traces messages with `{:?}`).
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
+pub struct TextRun {
+    /// An opaque id for the text node, minted from a counter by the engine (never an address,
+    /// never an index). It is unique among the runs of one [`PageText`] and is only for the
+    /// embedder to tell runs apart and to map a run back to its node later, with
+    /// `WebView::scroll_to_find_match`. It is valid only until the next page text request for
+    /// the same page, or until the page goes away: after that the engine answers
+    /// [`FindScrollAck::Stale`]. It means nothing outside the engine process.
+    pub node: u64,
+    /// The text node's data, as it is in the DOM (whitespace is not collapsed).
+    pub text: String,
+}
+
+impl std::fmt::Debug for TextRun {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "TextRun {{ bytes: {} }}", self.text.len())
+    }
+}
+
+/// The text of one block-level element (a paragraph-like container), as the consecutive inline
+/// text nodes it directly holds, in document order. A search match may continue from one run to
+/// the next but never from one block to the next.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct TextBlock {
+    pub runs: Vec<TextRun>,
+}
+
+/// The text of the shown top document, as blocks of runs, for the embedder's find bar. See
+/// `WebView::request_page_text`.
+///
+/// `Debug` prints only counts, never the text.
+#[derive(Clone, Default, Deserialize, PartialEq, Serialize)]
+pub struct PageText {
+    pub blocks: Vec<TextBlock>,
+    /// True when the byte limit stopped the walk: more text exists than `blocks` holds.
+    pub partial: bool,
+}
+
+impl std::fmt::Debug for PageText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let runs: usize = self.blocks.iter().map(|block| block.runs.len()).sum();
+        write!(
+            f,
+            "PageText {{ blocks: {}, runs: {}, partial: {} }}",
+            self.blocks.len(),
+            runs,
+            self.partial
+        )
+    }
+}
+
+/// An identifier for a particular scroll-to-find-match request, used to track the request from the
+/// embedding layer to the script layer and then back.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+pub struct FindScrollId(pub usize);
+
+/// A range of bytes inside one [`TextRun`] of a [`PageText`]: where a find match lies.
+///
+/// `Debug` prints numbers only (the opaque node id and the byte offsets), never text.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct TextRunRange {
+    /// [`TextRun::node`] of the run.
+    pub node: u64,
+    /// Start of the match, as a byte offset into [`TextRun::text`] (a char boundary).
+    pub start_byte: usize,
+    /// End of the match (exclusive), as a byte offset into [`TextRun::text`] (a char boundary).
+    pub end_byte: usize,
+}
+
+/// The engine's answer to `WebView::scroll_to_find_match`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum FindScrollAck {
+    /// The match was not visible and the page was scrolled to bring it into view (an ordinary
+    /// scroll: the page sees a `scroll` event as for any scroll).
+    Scrolled,
+    /// The match is already inside the scrollports that contain it; nothing was scrolled.
+    AlreadyVisible,
+    /// The page text the ids belong to is no longer the current one: the page navigated, exited
+    /// or was asked for its text again, or the text node was removed or changed so that the
+    /// range no longer fits it. Nothing was scrolled; ask for the page text again.
+    Stale,
+    /// The ids belong to the current page text but the match cannot be located: no such text
+    /// node id, an empty or inverted range, or the text has no layout box (it is not rendered).
+    NoSuchMatch,
+    /// There is no page text to resolve against: the page has no document, or no page text was
+    /// ever requested for it.
+    NoText,
 }
 
 #[repr(i32)]

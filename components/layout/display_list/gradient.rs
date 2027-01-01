@@ -2,6 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::rc::Rc;
+
 use app_units::Au;
 use euclid::Size2D;
 use style::Zero;
@@ -84,16 +86,13 @@ pub(super) fn build(
     }
 }
 
+/// The gradient line of a `linear-gradient()`: a unit vector along it and its length.
+///
 /// <https://drafts.csswg.org/css-images-3/#linear-gradients>
-pub(super) fn build_linear(
-    style: &ComputedValues,
-    items: &[GradientItem<Color, LengthPercentage>],
+fn linear_line(
     line_direction: &LineDirection,
-    color_interpolation_method: &ColorInterpolationMethod,
-    flags: GradientFlags,
     gradient_box: Size2D<f32, LayoutPixel>,
-    builder: &mut super::DisplayListBuilder,
-) -> WebRenderGradient {
+) -> (units::LayoutVector2D, f32) {
     use style::values::specified::position::HorizontalPositionKeyword::*;
     use style::values::specified::position::VerticalPositionKeyword::*;
     use units::LayoutVector2D as Vec2;
@@ -166,16 +165,27 @@ pub(super) fn build_linear(
     let gradient_line_length =
         (gradient_box.width * direction.x).abs() + (gradient_box.height * direction.y).abs();
 
+    (direction, gradient_line_length)
+}
+
+/// <https://drafts.csswg.org/css-images-3/#linear-gradients>
+pub(super) fn build_linear(
+    style: &ComputedValues,
+    items: &[GradientItem<Color, LengthPercentage>],
+    line_direction: &LineDirection,
+    color_interpolation_method: &ColorInterpolationMethod,
+    flags: GradientFlags,
+    gradient_box: Size2D<f32, LayoutPixel>,
+    builder: &mut super::DisplayListBuilder,
+) -> WebRenderGradient {
+    let (direction, gradient_line_length) = linear_line(line_direction, gradient_box);
+
     let half_gradient_line = direction * (gradient_line_length / 2.);
     let center = (gradient_box / 2.).to_vector().to_point();
     let start_point = center - half_gradient_line;
     let end_point = center + half_gradient_line;
 
-    let extend_mode = if flags.contains(GradientFlags::REPEATING) {
-        wr::ExtendMode::Repeat
-    } else {
-        wr::ExtendMode::Clamp
-    };
+    let extend_mode = gradient_extend_mode(flags);
 
     let mut color_stops =
         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
@@ -189,18 +199,15 @@ pub(super) fn build_linear(
     ))
 }
 
+/// The resolved ending shape of a `radial-gradient()`: its center and radii within the
+/// gradient box.
+///
 /// <https://drafts.csswg.org/css-images-3/#radial-gradients>
-#[expect(clippy::too_many_arguments)]
-pub(super) fn build_radial(
-    style: &ComputedValues,
-    items: &[GradientItem<Color, LengthPercentage>],
+fn ending_shape(
     shape: &EndingShape,
     center: &Position,
-    color_interpolation_method: &ColorInterpolationMethod,
-    flags: GradientFlags,
     gradient_box: Size2D<f32, LayoutPixel>,
-    builder: &mut super::DisplayListBuilder,
-) -> WebRenderGradient {
+) -> (units::LayoutPoint, units::LayoutSize) {
     let center = units::LayoutPoint::new(
         center
             .horizontal
@@ -248,40 +255,52 @@ pub(super) fn build_radial(
                 abs_vector_to_corner(gradient_box, center, f32::max).to_size()
             },
             ShapeExtent::ClosestCorner => {
-                abs_vector_to_corner(gradient_box, center, f32::min).to_size() *
-                    (std::f32::consts::FRAC_1_SQRT_2 * 2.0)
+                abs_vector_to_corner(gradient_box, center, f32::min).to_size()
+                    * (std::f32::consts::FRAC_1_SQRT_2 * 2.0)
             },
             ShapeExtent::FarthestCorner | ShapeExtent::Cover => {
-                abs_vector_to_corner(gradient_box, center, f32::max).to_size() *
-                    (std::f32::consts::FRAC_1_SQRT_2 * 2.0)
+                abs_vector_to_corner(gradient_box, center, f32::max).to_size()
+                    * (std::f32::consts::FRAC_1_SQRT_2 * 2.0)
             },
         },
     };
+    (center, radii)
+}
 
-    /// Returns the distance to the nearest or farthest sides in the respective dimension,
-    /// depending on `select`.
-    fn abs_vector_to_corner(
-        gradient_box: units::LayoutSize,
-        center: units::LayoutPoint,
-        select: impl Fn(f32, f32) -> f32,
-    ) -> units::LayoutVector2D {
-        let left = center.x.abs();
-        let top = center.y.abs();
-        let right = (gradient_box.width - center.x).abs();
-        let bottom = (gradient_box.height - center.y).abs();
-        units::LayoutVector2D::new(select(left, right), select(top, bottom))
-    }
+/// Returns the distance to the nearest or farthest sides in the respective dimension,
+/// depending on `select`.
+fn abs_vector_to_corner(
+    gradient_box: units::LayoutSize,
+    center: units::LayoutPoint,
+    select: impl Fn(f32, f32) -> f32,
+) -> units::LayoutVector2D {
+    let left = center.x.abs();
+    let top = center.y.abs();
+    let right = (gradient_box.width - center.x).abs();
+    let bottom = (gradient_box.height - center.y).abs();
+    units::LayoutVector2D::new(select(left, right), select(top, bottom))
+}
+
+/// <https://drafts.csswg.org/css-images-3/#radial-gradients>
+#[expect(clippy::too_many_arguments)]
+pub(super) fn build_radial(
+    style: &ComputedValues,
+    items: &[GradientItem<Color, LengthPercentage>],
+    shape: &EndingShape,
+    center: &Position,
+    color_interpolation_method: &ColorInterpolationMethod,
+    flags: GradientFlags,
+    gradient_box: Size2D<f32, LayoutPixel>,
+    builder: &mut super::DisplayListBuilder,
+) -> WebRenderGradient {
+    let (center, radii) = ending_shape(shape, center, gradient_box);
 
     // “The gradient line’s starting point is at the center of the gradient,
     //  and it extends toward the right, with the ending point on the point
     //  where the gradient line intersects the ending shape.”
     let gradient_line_length = radii.width;
 
-    let extend_mode = if flags.contains(GradientFlags::REPEATING) {
-        wr::ExtendMode::Repeat
-    } else {
-        wr::ExtendMode::Clamp
-    };
+    let extend_mode = gradient_extend_mode(flags);
 
     let mut color_stops =
         gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
@@ -318,11 +337,7 @@ fn build_conic(
             .to_f32_px(),
     );
 
-    let extend_mode = if flags.contains(GradientFlags::REPEATING) {
-        wr::ExtendMode::Repeat
-    } else {
-        wr::ExtendMode::Clamp
-    };
+    let extend_mode = gradient_extend_mode(flags);
 
     let mut color_stops = conic_gradient_items_to_color_stops(style, items);
     let stops = create_webrender_stops(&mut color_stops, color_interpolation_method, extend_mode);
@@ -400,8 +415,8 @@ fn gradient_items_to_color_stops(
                     position: Some(if gradient_line_length.is_zero() {
                         0.
                     } else {
-                        position.to_used_value(gradient_line_length).to_f32_px() /
-                            gradient_line_length.to_f32_px()
+                        position.to_used_value(gradient_line_length).to_f32_px()
+                            / gradient_line_length.to_f32_px()
                     }),
                 }),
                 // FIXME: approximate like in:
@@ -523,8 +538,8 @@ fn interpolate_gradient_stop_colors(
     // gradient, we have to pretend there is another stop at position=1.0 that
     // duplicates the last stop, this is probably only used for things like a
     // color wheel.  No such problem for SVG as it doesn't have that complexity.
-    let extend = extend_mode == wr::ExtendMode::Clamp &&
-        interpolation_method.hue == HueInterpolationMethod::Longer;
+    let extend = extend_mode == wr::ExtendMode::Clamp
+        && interpolation_method.hue == HueInterpolationMethod::Longer;
 
     // We always emit at least two stops (start and end) for each input stop,
     // which avoids ambiguity with incomplete oklch/lch/hsv/hsb color stops for
@@ -610,4 +625,341 @@ fn interpolate_gradient_stop_colors(
     }
 
     output
+}
+
+/// `background-clip: text` samples the background at each glyph position instead of handing it to
+/// WebRender, because WebRender cannot clip a primitive to a glyph run. The gradient is therefore
+/// resolved here into concrete color stops, and evaluated at a point.
+///
+/// One approximation versus a real clip: the gradient is sampled once per glyph, at its origin,
+/// so a single glyph of a large font shows one color rather than a stretch of the gradient.
+#[derive(Clone, Debug)]
+pub(crate) enum SampledGradient {
+    Linear {
+        start: units::LayoutPoint,
+        end: units::LayoutPoint,
+        stops: Rc<[wr::GradientStop]>,
+        repeating: bool,
+    },
+    Radial {
+        center: units::LayoutPoint,
+        radii: units::LayoutSize,
+        stops: Rc<[wr::GradientStop]>,
+        repeating: bool,
+    },
+}
+
+impl SampledGradient {
+    /// The color of this gradient at `point`, which is in the same coordinate space as the
+    /// gradient box it was resolved against.
+    pub(crate) fn sample(&self, point: units::LayoutPoint) -> wr::ColorF {
+        match self {
+            SampledGradient::Linear {
+                start,
+                end,
+                stops,
+                repeating,
+            } => {
+                let line = *end - *start;
+                let length_squared = line.square_length();
+                // How far along the gradient line `point` is, as a fraction of its length.
+                let position = if length_squared > 0.0 {
+                    (point - *start).dot(line) / length_squared
+                } else {
+                    0.
+                };
+                sample_stops(stops, position, *repeating)
+            },
+            SampledGradient::Radial {
+                center,
+                radii,
+                stops,
+                repeating,
+            } => {
+                let offset = point - *center;
+                // The same point of the ending shape, expressed as a fraction of its radius.
+                let position = if radii.width > 0. && radii.height > 0. {
+                    let x = offset.x / radii.width;
+                    let y = offset.y / radii.height;
+                    (x * x + y * y).sqrt()
+                } else {
+                    0.
+                };
+                sample_stops(stops, position, *repeating)
+            },
+        }
+    }
+}
+
+/// Resolve the stops of `gradient`, sized to a `size` box, so that it can be sampled per glyph.
+/// `None` for `conic-gradient()`, which has no sampling support yet: such a background layer
+/// simply is not painted, rather than painting a box that `background-clip: text` forbids.
+pub(crate) fn sample_for_text(
+    style: &ComputedValues,
+    gradient: &Gradient,
+    size: units::LayoutSize,
+) -> Option<SampledGradient> {
+    match gradient {
+        Gradient::Linear {
+            items,
+            direction,
+            color_interpolation_method,
+            flags,
+            compat_mode: _,
+        } => {
+            let (direction, gradient_line_length) = linear_line(direction, size);
+            let half_gradient_line = direction * (gradient_line_length / 2.);
+            let center = (size / 2.).to_vector().to_point();
+            let extend_mode = gradient_extend_mode(*flags);
+            let mut color_stops =
+                gradient_items_to_color_stops(style, items, Au::from_f32_px(gradient_line_length));
+            Some(SampledGradient::Linear {
+                start: center - half_gradient_line,
+                end: center + half_gradient_line,
+                stops: create_webrender_stops(
+                    &mut color_stops,
+                    color_interpolation_method,
+                    extend_mode,
+                )
+                .into(),
+                repeating: extend_mode == wr::ExtendMode::Repeat,
+            })
+        },
+        Gradient::Radial {
+            shape,
+            position,
+            color_interpolation_method,
+            items,
+            flags,
+            compat_mode: _,
+        } => {
+            let (center, radii) = ending_shape(shape, position, size);
+            let extend_mode = gradient_extend_mode(*flags);
+            let mut color_stops =
+                gradient_items_to_color_stops(style, items, Au::from_f32_px(radii.width));
+            Some(SampledGradient::Radial {
+                center,
+                radii,
+                stops: create_webrender_stops(
+                    &mut color_stops,
+                    color_interpolation_method,
+                    extend_mode,
+                )
+                .into(),
+                repeating: extend_mode == wr::ExtendMode::Repeat,
+            })
+        },
+        Gradient::Conic { .. } => None,
+    }
+}
+
+fn gradient_extend_mode(flags: GradientFlags) -> ExtendMode {
+    if flags.contains(GradientFlags::REPEATING) {
+        wr::ExtendMode::Repeat
+    } else {
+        wr::ExtendMode::Clamp
+    }
+}
+
+/// The color of a gradient whose stops are `stops` at `position` along it, interpolating in
+/// premultiplied alpha like the spec requires for the colors of a gradient
+/// (<https://drafts.csswg.org/css-images-4/#gradients>).
+fn sample_stops(stops: &[wr::GradientStop], mut position: f32, repeating: bool) -> wr::ColorF {
+    let (Some(first), Some(last)) = (stops.first(), stops.last()) else {
+        return wr::ColorF::TRANSPARENT;
+    };
+    if repeating {
+        // A repeating gradient tiles the stop range along its axis, in both directions.
+        position -= position.floor();
+    } else if position <= first.offset {
+        // Outside of a non-repeating gradient, the end colors are padded infinitely.
+        return first.color;
+    } else if position >= last.offset {
+        return last.color;
+    }
+    // The stops are sorted by offset, so this is the last stop at or before `position`. There is
+    // always one, and always one after it, because of the checks above.
+    let upper = stops.partition_point(|stop| stop.offset <= position);
+    let before = &stops[upper - 1];
+    let after = &stops[upper];
+    let span = after.offset - before.offset;
+    let progress = if span > 0. {
+        (position - before.offset) / span
+    } else {
+        0.
+    };
+    mix_colors(before.color, after.color, progress)
+}
+
+fn mix_colors(from: wr::ColorF, to: wr::ColorF, progress: f32) -> wr::ColorF {
+    let premultiplied =
+        |color: wr::ColorF| [color.r * color.a, color.g * color.a, color.b * color.a];
+    let alpha = from.a + (to.a - from.a) * progress;
+    if alpha <= 0. {
+        return wr::ColorF::TRANSPARENT;
+    }
+    let from_rgb = premultiplied(from);
+    let to_rgb = premultiplied(to);
+    let channel = |index: usize| {
+        let from = from_rgb[index];
+        ((from + (to_rgb[index] - from) * progress) / alpha).clamp(0., 1.)
+    };
+    wr::ColorF {
+        r: channel(0),
+        g: channel(1),
+        b: channel(2),
+        a: alpha,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const RED: wr::ColorF = wr::ColorF {
+        r: 1.0,
+        g: 0.0,
+        b: 0.0,
+        a: 1.0,
+    };
+    const BLUE: wr::ColorF = wr::ColorF {
+        r: 0.0,
+        g: 0.0,
+        b: 1.0,
+        a: 1.0,
+    };
+
+    fn stops(stops: &[(f32, wr::ColorF)]) -> Rc<[wr::GradientStop]> {
+        stops
+            .iter()
+            .map(|(offset, color)| wr::GradientStop {
+                offset: *offset,
+                color: *color,
+            })
+            .collect()
+    }
+
+    fn gradient(v: Vec<(f32, wr::ColorF)>) -> SampledGradient {
+        SampledGradient::Linear {
+            start: units::LayoutPoint::new(0., 0.),
+            end: units::LayoutPoint::new(100., 0.),
+            stops: stops(&v),
+            repeating: false,
+        }
+    }
+
+    /// <https://drafts.csswg.org/css-images-4/#gradients>
+    #[test]
+    fn a_non_repeating_gradient_pads_its_end_colors() {
+        let stops = stops(&[(0.25, RED), (0.75, BLUE)]);
+        assert_eq!(sample_stops(&stops, 0.0, false), RED);
+        assert_eq!(sample_stops(&stops, 1.0, false), BLUE);
+    }
+
+    #[test]
+    fn stops_interpolate_linearly_between_their_offsets() {
+        let stops = stops(&[(0., RED), (1., BLUE)]);
+        assert_eq!(sample_stops(&stops, 0., false), RED);
+        assert_eq!(
+            sample_stops(&stops, 0.5, false),
+            wr::ColorF::new(0.5, 0.0, 0.5, 1.0)
+        );
+        assert_eq!(
+            sample_stops(&stops, 0.75, false),
+            wr::ColorF::new(0.25, 0.0, 0.75, 1.0)
+        );
+    }
+
+    #[test]
+    fn a_repeating_gradient_tiles_in_both_directions() {
+        let stops = stops(&[(0., RED), (1., BLUE)]);
+        assert_eq!(
+            sample_stops(&stops, 1.25, true),
+            sample_stops(&stops, 0.25, false)
+        );
+        assert_eq!(
+            sample_stops(&stops, -0.25, true),
+            sample_stops(&stops, 0.75, false)
+        );
+    }
+
+    #[test]
+    fn a_gradient_without_stops_paints_nothing() {
+        assert_eq!(sample_stops(&[], 0.5, false), wr::ColorF::TRANSPARENT);
+    }
+
+    /// Interpolating in straight alpha darkens the middle of a fade to transparency, which is why
+    /// both the spec and WebRender premultiply first.
+    #[test]
+    fn colors_mix_in_premultiplied_alpha() {
+        let color = mix_colors(wr::ColorF::TRANSPARENT, wr::ColorF::WHITE, 0.5);
+        assert_eq!(color.a, 0.5);
+        assert_eq!(
+            (color.r, color.g, color.b),
+            (1.0, 1.0, 1.0),
+            "got {color:?}"
+        );
+    }
+
+    #[test]
+    fn a_linear_gradient_ignores_the_perpendicular_axis() {
+        let gradient = gradient(vec![(0., wr::ColorF::BLACK), (1., wr::ColorF::WHITE)]);
+        assert_eq!(
+            gradient.sample(units::LayoutPoint::new(25., 40.)),
+            wr::ColorF::new(0.25, 0.25, 0.25, 1.0)
+        );
+        assert_eq!(
+            gradient.sample(units::LayoutPoint::new(50., -7.)),
+            wr::ColorF::new(0.5, 0.5, 0.5, 1.0)
+        );
+        assert_eq!(
+            gradient.sample(units::LayoutPoint::new(-10., 0.)),
+            wr::ColorF::BLACK
+        );
+    }
+
+    #[test]
+    fn a_gradient_line_of_zero_length_shows_its_first_color() {
+        let gradient = SampledGradient::Linear {
+            start: units::LayoutPoint::new(5., 5.),
+            end: units::LayoutPoint::new(5., 5.),
+            stops: stops(&[(0., RED), (1., BLUE)]),
+            repeating: false,
+        };
+        assert_eq!(gradient.sample(units::LayoutPoint::new(80., 3.)), RED);
+    }
+
+    #[test]
+    fn a_radial_gradient_follows_its_ending_shape() {
+        let gradient = SampledGradient::Radial {
+            center: units::LayoutPoint::new(50., 50.),
+            radii: units::LayoutSize::new(50., 25.),
+            stops: stops(&[(0., wr::ColorF::BLACK), (1., wr::ColorF::WHITE)]),
+            repeating: false,
+        };
+        assert_eq!(
+            gradient.sample(units::LayoutPoint::new(50., 50.)),
+            wr::ColorF::BLACK
+        );
+        // Half of either radius is halfway along the gradient, whichever axis it is measured on.
+        let halfway = wr::ColorF::new(0.5, 0.5, 0.5, 1.0);
+        assert_eq!(gradient.sample(units::LayoutPoint::new(75., 50.)), halfway);
+        assert_eq!(gradient.sample(units::LayoutPoint::new(50., 62.5)), halfway);
+        assert_eq!(
+            gradient.sample(units::LayoutPoint::new(200., 50.)),
+            wr::ColorF::WHITE
+        );
+    }
+
+    #[test]
+    fn an_empty_ending_shape_shows_its_first_color() {
+        let gradient = SampledGradient::Radial {
+            center: units::LayoutPoint::new(50., 50.),
+            radii: units::LayoutSize::new(0., 0.),
+            stops: stops(&[(0., RED), (1., BLUE)]),
+            repeating: false,
+        };
+        assert_eq!(gradient.sample(units::LayoutPoint::new(50., 50.)), RED);
+        assert_eq!(gradient.sample(units::LayoutPoint::new(10., 90.)), RED);
+    }
 }

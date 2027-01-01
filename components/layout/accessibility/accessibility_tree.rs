@@ -10,7 +10,8 @@ use std::sync::atomic::AtomicU64;
 
 use accesskit::{ActionRequest, NodeId, Role};
 use layout_api::{
-    AccessibilityActionRequest, AccessibilityDamage, LayoutNode, node_id_from_scroll_id,
+    AccessibilityActionRequest, AccessibilityDamage, AccessibilityFacts, LayoutNode,
+    node_id_from_scroll_id,
 };
 use paint_api::display_list::SpatialTreeNodeInfo;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -23,7 +24,7 @@ use style::dom::OpaqueNode;
 use webrender_api::ExternalScrollId;
 use webrender_api::units::LayoutVector2D;
 
-use super::accessibility_node::{AccessibilityNode, DirtyState};
+use super::accessibility_node::{AccessibilityNode, Ancestry, DirtyState};
 use crate::ArcRefCell;
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap};
 
@@ -76,6 +77,10 @@ pub struct AccessibilityTree {
     /// the tree immediately after the tree has been updated, and therefore should correspond to a
     /// live DOM node.
     pending_actions: Vec<AccessibilityActionRequest>,
+    /// The [`AccessibilityFacts`] script sent for each element that has some. Script sends the
+    /// ones which changed with each reflow, and damages those nodes, so this is complete for every
+    /// node an update visits.
+    facts: FxHashMap<OpaqueNode, AccessibilityFacts>,
     /// Debug options, copied from configuration to this `AccessibilityTree` in order
     /// to avoid having to constantly access the thread-safe global options.
     debug: DiagnosticsLogging,
@@ -149,6 +154,7 @@ impl AccessibilityTree {
             pending_scroll_updates: FxHashMap::default(),
             embedder_epoch,
             pending_actions: vec![],
+            facts: FxHashMap::default(),
             debug: opts::get().debug.clone(),
         }
     }
@@ -159,9 +165,16 @@ impl AccessibilityTree {
         &mut self,
         root_dom_node: &ServoLayoutNode<'update>,
         damage_from_dom: AccessibilityDamageMap<'update>,
+        facts: Vec<(OpaqueNode, Option<AccessibilityFacts>)>,
         action_requests: Vec<ActionRequest>,
         context: AccessibilityContext<'update>,
     ) -> (Option<accesskit::TreeUpdate>, UpdateCounters) {
+        for (opaque, facts) in facts {
+            match facts {
+                Some(facts) => self.facts.insert(opaque, facts),
+                None => self.facts.remove(&opaque),
+            };
+        }
         let mut update = AccessibilityUpdate::new(damage_from_dom, self);
 
         self.ensure_root_node(root_dom_node, &context, &mut update);
@@ -235,10 +248,12 @@ impl AccessibilityTree {
         };
         let damage_root = self.assert_node_for_id(&damage_root_id);
         let hidden = false;
+        let ancestry = Ancestry::of(&damage_root.borrow());
         let local_damage = damage_root.borrow_mut().update_subtree(
             damage_root.clone(),
             AccessibilityDamage::empty(),
             hidden,
+            ancestry,
             context,
             self,
             update,
@@ -469,23 +484,20 @@ impl AccessibilityTree {
     /// the tree.
     fn drop_removed_nodes(
         &mut self,
-        mut update: AccessibilityUpdate,
+        update: &mut AccessibilityUpdate,
         mut rooted_nodes_for_integrity_check: Option<FxHashSet<OpaqueNode>>,
     ) {
         if let Some(rooted_nodes) = rooted_nodes_for_integrity_check.as_mut() {
-            self.assert_removed_nodes_were_rooted(&update, rooted_nodes);
+            self.assert_removed_nodes_were_rooted(&*update, rooted_nodes);
         }
 
         let mut ids_to_remove: Vec<_> = update
             .tree_changes
             .iter()
             .filter_map(|(id, change)| match change {
-                TreeChange::Removed => Some(id),
-                TreeChange::PendingMove => None,
-                TreeChange::New => None,
-                TreeChange::Moved => None,
+                TreeChange::Removed => Some(*id),
+                TreeChange::Moved | TreeChange::New | TreeChange::PendingMove => None,
             })
-            .cloned()
             .collect();
 
         while let Some(id) = ids_to_remove.pop() {
@@ -500,17 +512,31 @@ impl AccessibilityTree {
             if let Some(opaque_node) = self.id_to_opaque_node.remove(&id) {
                 self.opaque_node_to_id.remove(&opaque_node);
             }
-            let node = self.nodes.remove(&id).expect("Node {id:?} already removed");
+            // The same node can be reached twice, once through its own `TreeChange::Removed` entry
+            // and once as the child of each of several removed nodes. The first visit dropped it.
+            let Some(node) = self.nodes.remove(&id) else {
+                continue;
+            };
             ids_to_remove.extend(node.borrow().child_ids());
         }
+
+        self.reconcile_pending_moves(update);
 
         update
             .tree_changes
             .drain()
             .for_each(|(id, change)| match change {
-                TreeChange::PendingMove => unreachable!(
-                    "Pending move found for node id {id:?} when draining tree state changes"
-                ),
+                // Every move the update left pending was resolved above, so reaching this arm means
+                // the reconciliation stopped working. It must never take the browser down: a node
+                // which a parent still claims is a well-formed tree for the embedder no matter what
+                // bookkeeping this update missed.
+                TreeChange::PendingMove => {
+                    if cfg!(debug_assertions) {
+                        unreachable!(
+                            "Pending move found for node id {id:?} when draining tree state changes"
+                        );
+                    }
+                },
                 TreeChange::Removed => (),
                 TreeChange::New => (),
                 TreeChange::Moved => (),
@@ -529,6 +555,68 @@ impl AccessibilityTree {
 
         if pref!(expensive_accessibility_test_assertions_enabled) {
             self.assert_integrity();
+        }
+    }
+
+    /// Finish every move the update left pending, so that no node ends up owned by two parents and
+    /// no [`TreeChange::PendingMove`] survives to be drained.
+    ///
+    /// A move stays pending when a node was added to its new parent while the old parent was never
+    /// visited: an ancestor and a descendant moved in the same flush, or the old parent sat outside
+    /// the damaged subtree the update walked. The node is then a child of both, and
+    /// [`accesskit::TreeUpdate`] may not hold a child twice, so every reference but the new parent's
+    /// is dropped here. The new parent is whichever node the child itself points at, which
+    /// `update_children_from_dom_node` sets as it claims the child.
+    fn reconcile_pending_moves(&mut self, update: &mut AccessibilityUpdate) {
+        let pending: FxHashSet<NodeId> = update
+            .tree_changes
+            .iter()
+            .filter(|(_id, change)| **change == TreeChange::PendingMove)
+            .map(|(id, _change)| *id)
+            .collect();
+        if pending.is_empty() {
+            return;
+        }
+
+        // Which cached nodes still reference a node that is mid-move, indexed by the referenced node.
+        // This walks the whole cache, so it only runs on a flush which actually has a pending move:
+        // the old parent can be anywhere, because the update never visited it.
+        let mut referrers: FxHashMap<NodeId, Vec<ArcRefCell<AccessibilityNode>>> =
+            FxHashMap::default();
+        for parent in self.nodes.values() {
+            let child_ids: Vec<_> = parent.borrow().child_ids().to_vec();
+            for child_id in child_ids {
+                if pending.contains(&child_id) {
+                    referrers.entry(child_id).or_default().push(parent.clone());
+                }
+            }
+        }
+
+        for id in pending {
+            let new_parent = self.node_for_id(id).and_then(|node| node.borrow().parent());
+            let Some(new_parent) =
+                new_parent.filter(|parent| self.nodes.contains_key(&parent.borrow().id()))
+            else {
+                // Either the node was dropped along with a removed ancestor, or it no longer points
+                // at a parent we can hand it to. Unhooking it from the parent which still lists it
+                // would make it unreachable, so leave the reference alone and just settle the state.
+                update.tree_changes.insert(id, TreeChange::Moved);
+                continue;
+            };
+            for parent in referrers.remove(&id).unwrap_or_default() {
+                if parent.ptr_eq(&new_parent) {
+                    // The parent which claimed the node: the move is complete as far as this one
+                    // reference goes.
+                    continue;
+                }
+                let mut parent = parent.borrow_mut();
+                // The old parent lost a child, so its own data changed and the embedder has to hear
+                // about the shorter list.
+                if parent.detach_child(id) {
+                    update.add(&mut parent);
+                }
+            }
+            update.tree_changes.insert(id, TreeChange::Moved);
         }
     }
 
@@ -580,6 +668,11 @@ impl AccessibilityTree {
 
     pub(super) fn existing_id_for_opaque(&self, opaque: OpaqueNode) -> Option<NodeId> {
         self.opaque_node_to_id.get(&opaque).cloned()
+    }
+
+    /// The facts script sent for a DOM node, if any.
+    pub(super) fn facts_for(&self, opaque: OpaqueNode) -> Option<&AccessibilityFacts> {
+        self.facts.get(&opaque)
     }
 
     pub(crate) fn embedder_epoch(&self) -> Epoch {
@@ -696,7 +789,7 @@ impl<'update> AccessibilityUpdate<'update> {
 
     /// Consume this `AccessibilityUpdate`, producing an [`accesskit::TreeUpdate`] if there have
     /// been any changes to `tree`.
-    /// This will pass `self` into [`AccessibilityTree::remove_stale_nodes()`] to consume
+    /// This will pass `self` into [`AccessibilityTree::drop_removed_nodes()`] to consume
     /// [`Self::tree_changes`].
     fn finalize(
         mut self,
@@ -710,10 +803,13 @@ impl<'update> AccessibilityUpdate<'update> {
             self.accesskit_tree.is_some() ||
             self.focused_node_changed
         {
-            let changed_nodes = std::mem::take(&mut self.changed_nodes);
             let accesskit_tree = std::mem::take(&mut self.accesskit_tree);
 
-            tree.drop_removed_nodes(self, rooted_nodes_for_integrity_check);
+            // Read the changed nodes only after the removals, so that a node which
+            // `drop_removed_nodes` had to repair is part of this update too.
+            tree.drop_removed_nodes(&mut self, rooted_nodes_for_integrity_check);
+
+            let changed_nodes = std::mem::take(&mut self.changed_nodes);
 
             let changed_nodes: Vec<_> = changed_nodes
                 .into_iter()
@@ -862,4 +958,195 @@ fn test_accessibility_update_add_some_nodes_twice() {
             focus: NodeId(2),
         }
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A node added to `tree`'s cache with no DOM node behind it, as `new_with_role` allows.
+    fn create(tree: &mut AccessibilityTree, id: u64, role: Role) -> ArcRefCell<AccessibilityNode> {
+        let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), tree);
+        let node = tree.get_or_create_node_with_id(NodeId(id), &mut update);
+        node.borrow_mut().set_role(role);
+        node
+    }
+
+    /// Make `parent` claim `children`, both in its child list and in each child's parent link, the
+    /// way `update_children_from_dom_node` does.
+    fn attach(
+        parent: &ArcRefCell<AccessibilityNode>,
+        children: Vec<ArcRefCell<AccessibilityNode>>,
+    ) {
+        for child in &children {
+            child.borrow_mut().set_parent_for_testing(parent);
+        }
+        let child_ids: Vec<_> = children.iter().map(|child| child.borrow().id()).collect();
+        parent
+            .borrow_mut()
+            .set_children_for_testing(child_ids, children);
+    }
+
+    fn id(node: &ArcRefCell<AccessibilityNode>) -> NodeId {
+        node.borrow().id()
+    }
+
+    /// Every cached node which still lists `node_id` as a child.
+    fn listing_parents(tree: &AccessibilityTree, node_id: NodeId) -> Vec<NodeId> {
+        tree.nodes
+            .iter()
+            .filter(|(_parent_id, parent)| parent.borrow().child_ids().contains(&node_id))
+            .map(|(parent_id, _parent)| *parent_id)
+            .collect()
+    }
+
+    /// Whether the update the tree produced describes `node_id` as having exactly `children`.
+    fn update_says(
+        tree_update: &accesskit::TreeUpdate,
+        node_id: NodeId,
+        children: &[NodeId],
+    ) -> bool {
+        tree_update
+            .nodes
+            .iter()
+            .any(|(id, node)| *id == node_id && node.children() == children)
+    }
+
+    /// Tell `update` that `node` changed, which is what makes the removal traversal run at all: an
+    /// update which changed nothing and adds no tree produces no [`accesskit::TreeUpdate`].
+    fn mark_changed(update: &mut AccessibilityUpdate, node: &ArcRefCell<AccessibilityNode>) {
+        let mut node = node.borrow_mut();
+        update.add(&mut node);
+    }
+
+    /// A node moved into a rebuilt parent whose old parent the update never visited stays
+    /// `PendingMove`, and is listed by two parents at once. The traversal must finish the move
+    /// instead of crashing on it, and must hand the old parent's shorter child list to the embedder.
+    #[test]
+    fn pending_move_from_an_unvisited_old_parent_is_reconciled() {
+        let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
+        let root = create(&mut tree, 1, Role::GenericContainer);
+        let old_parent = create(&mut tree, 2, Role::ListItem);
+        let moved = create(&mut tree, 3, Role::Paragraph);
+        tree.root_node = Some(root.clone());
+
+        attach(&old_parent, vec![moved.clone()]);
+        attach(&root, vec![old_parent.clone(), moved.clone()]);
+
+        let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+        mark_changed(&mut update, &root);
+        update.set_tree_state_change(id(&moved), TreeChange::PendingMove);
+
+        let (tree_update, _) = update.finalize(&mut tree, None, vec![]);
+        let tree_update = tree_update.expect("finalize should produce a tree update");
+
+        assert_eq!(listing_parents(&tree, id(&moved)), vec![id(&root)]);
+        assert!(old_parent.borrow().child_ids().is_empty());
+        let parent_of_moved = moved.borrow().parent().map(|parent| parent.borrow().id());
+        assert_eq!(parent_of_moved, Some(id(&root)));
+        assert_eq!(tree.nodes.len(), 3, "no node of a move should be dropped");
+        assert!(
+            update_says(&tree_update, id(&old_parent), &[]),
+            "the old parent's repaired child list must reach the embedder"
+        );
+    }
+
+    /// An ancestor moving into another parent and its child moving out of it in the same flush: the
+    /// ancestor's own move is resolved while the update runs, so only the child is left pending.
+    /// Neither may end up with two parents.
+    #[test]
+    fn ancestor_and_descendant_moves_in_one_flush_are_reconciled() {
+        let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
+        let root = create(&mut tree, 10, Role::GenericContainer);
+        let ancestor = create(&mut tree, 11, Role::ListItem);
+        let new_ancestor_parent = create(&mut tree, 12, Role::ListItem);
+        let descendant = create(&mut tree, 13, Role::Paragraph);
+        tree.root_node = Some(root.clone());
+
+        attach(&new_ancestor_parent, vec![ancestor.clone()]);
+        attach(&ancestor, vec![descendant.clone()]);
+        attach(&root, vec![new_ancestor_parent.clone(), descendant.clone()]);
+
+        let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+        mark_changed(&mut update, &root);
+        mark_changed(&mut update, &new_ancestor_parent);
+        update.set_tree_state_change(id(&ancestor), TreeChange::Removed);
+        update.set_tree_state_change(id(&ancestor), TreeChange::PendingMove);
+        update.set_tree_state_change(id(&descendant), TreeChange::PendingMove);
+
+        let (tree_update, _) = update.finalize(&mut tree, None, vec![]);
+        let tree_update = tree_update.expect("finalize should produce a tree update");
+
+        assert_eq!(listing_parents(&tree, id(&descendant)), vec![id(&root)]);
+        let ancestor_parents = listing_parents(&tree, id(&ancestor));
+        assert_eq!(ancestor_parents, vec![id(&new_ancestor_parent)]);
+        assert!(ancestor.borrow().child_ids().is_empty());
+        assert_eq!(tree.nodes.len(), 4);
+        assert!(update_says(&tree_update, id(&ancestor), &[]));
+    }
+
+    /// A node which two removed nodes both list is reached twice by the removal traversal. The
+    /// second visit must be a no-op, not a panic about a node which is already removed.
+    #[test]
+    fn node_reached_twice_by_the_removal_traversal_is_dropped_once() {
+        let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
+        let root = create(&mut tree, 20, Role::GenericContainer);
+        let first_parent = create(&mut tree, 21, Role::ListItem);
+        let second_parent = create(&mut tree, 22, Role::ListItem);
+        let shared = create(&mut tree, 23, Role::Paragraph);
+        tree.root_node = Some(root.clone());
+
+        attach(&root, vec![first_parent.clone(), second_parent.clone()]);
+        attach(&first_parent, vec![shared.clone()]);
+        attach(&second_parent, vec![shared.clone()]);
+
+        let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+        mark_changed(&mut update, &root);
+        update.set_tree_state_change(id(&first_parent), TreeChange::Removed);
+        update.set_tree_state_change(id(&second_parent), TreeChange::Removed);
+
+        let (tree_update, _) = update.finalize(&mut tree, None, vec![]);
+        let tree_update = tree_update.expect("finalize should produce a tree update");
+
+        assert!(tree.node_for_id(id(&shared)).is_none());
+        assert_eq!(tree.nodes.len(), 1);
+        assert_eq!(tree_update.nodes.len(), 1);
+        assert_eq!(
+            tree_update.nodes[0].0,
+            id(&root),
+            "only the node still in the tree is sent"
+        );
+    }
+
+    /// The case the traversal already handled: a moved node found through the removed parent it left
+    /// behind keeps its own subtree, which is now reached through its new parent.
+    #[test]
+    fn pending_move_behind_a_removed_parent_keeps_the_moved_subtree() {
+        let mut tree = AccessibilityTree::new(accesskit::TreeId::ROOT, Epoch::default());
+        let root = create(&mut tree, 30, Role::GenericContainer);
+        let old_parent = create(&mut tree, 31, Role::ListItem);
+        let new_parent = create(&mut tree, 32, Role::ListItem);
+        let moved = create(&mut tree, 33, Role::Paragraph);
+        let grandchild = create(&mut tree, 34, Role::TextRun);
+        tree.root_node = Some(root.clone());
+
+        attach(&moved, vec![grandchild.clone()]);
+        attach(&old_parent, vec![moved.clone()]);
+        attach(&new_parent, vec![moved.clone()]);
+        attach(&root, vec![old_parent.clone(), new_parent.clone()]);
+
+        let mut update = AccessibilityUpdate::new(AccessibilityDamageMap::default(), &tree);
+        mark_changed(&mut update, &root);
+        update.set_tree_state_change(id(&old_parent), TreeChange::Removed);
+        update.set_tree_state_change(id(&moved), TreeChange::PendingMove);
+
+        let (tree_update, _) = update.finalize(&mut tree, None, vec![]);
+        tree_update.expect("finalize should produce a tree update");
+
+        assert!(tree.node_for_id(id(&old_parent)).is_none());
+        assert!(tree.node_for_id(id(&moved)).is_some());
+        assert!(tree.node_for_id(id(&grandchild)).is_some());
+        assert_eq!(listing_parents(&tree, id(&moved)), vec![id(&new_parent)]);
+        assert_eq!(tree.nodes.len(), 4);
+    }
 }

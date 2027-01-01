@@ -102,4 +102,23 @@ impl NetworkManager {
             .send(EmbedderToConstellationMessage::StoreCacheToDisk(sender));
         let _ = receiver.recv();
     }
+
+    /// Moves the cached responses out of memory and onto disk, which is the cheapest way to give
+    /// memory back: a page loaded later reads its responses from disk instead of re-fetching them.
+    ///
+    /// A cache with no disk to drain to drops its entries instead, because keeping them would mean
+    /// keeping the memory the embedder asked for. That is every private cache, and a public one
+    /// whose disk cache could not be opened.
+    ///
+    /// Only the public cache is asked: the private one keeps its entries, as dropping them would
+    /// cost a network round trip for every reload later, which is a trade [`clear_cache`] makes
+    /// deliberately and an idle eviction should not.
+    ///
+    /// Does not wait for the responses to be written or dropped, because nothing needs to know when
+    /// they are.
+    ///
+    /// [`clear_cache`]: NetworkManager::clear_cache
+    pub fn evict_idle_cache(&self) {
+        self.public_resource_threads.evict_idle_cache();
+    }
 }

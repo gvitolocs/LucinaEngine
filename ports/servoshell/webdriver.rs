@@ -150,7 +150,8 @@ impl RunningAppState {
                     sender.send_or_warn(context.is_some());
                 },
                 WebDriverCommandMsg::IsBrowsingContextOpen(..) |
-                WebDriverCommandMsg::IsNavigationInProgress(..) => {
+                WebDriverCommandMsg::IsNavigationInProgress(..) |
+                WebDriverCommandMsg::SetWebDriverActive(..) => {
                     self.servo().execute_webdriver_command(msg);
                 },
                 WebDriverCommandMsg::AddLoadStatusSender(webview_id, ref sender) => {

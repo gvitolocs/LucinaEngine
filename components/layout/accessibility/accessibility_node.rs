@@ -4,25 +4,24 @@
 
 use std::collections::VecDeque;
 use std::fmt::Debug;
-use std::sync::LazyLock;
 
-use accesskit::{Affine, NodeId, Role};
+use accesskit::{Action, Affine, NodeId, Role};
 use app_units::Au;
 use bitflags::bitflags;
 use euclid::Rect;
+use layout_api::html_roles::{self, HtmlRoleContext};
 use layout_api::{
-    ARIA_ROLE_TO_ACCESSKIT_ROLE, AccessibilityDamage, BoxAreaType, LayoutElement, LayoutNode,
-    LayoutNodeType, SUPPORTED_ARIA_ROLES,
+    AccessibilityDamage, AccessibilityFacts, BoxAreaType, LayoutElement, LayoutNode,
+    LayoutNodeType, accessibility_rules,
 };
 use log::trace;
 use num_traits::ToPrimitive;
-use rustc_hash::{FxHashMap, FxHashSet};
 use script::layout_dom::{ServoLayoutElement, ServoLayoutNode};
 use servo_base::print_tree::PrintTree;
 use servo_config::pref;
 use style::dom::{NodeInfo, OpaqueNode};
 use style_traits::CSSPixel;
-use web_atoms::{LocalName, local_name, ns};
+use web_atoms::{LocalName, ns};
 use webrender_api::units::LayoutVector2D;
 
 use super::accessibility_tree::{AccessibilityTree, AccessibilityUpdate, TreeChange};
@@ -76,6 +75,38 @@ bitflags! {
         const TextChanged = 0b0100;
         /// This node's visibility changed.
         const VisibilityChanged = 0b1000;
+        /// The facts script sent for this node changed, which may change its name.
+        const FactsChanged = 0b10000;
+    }
+}
+
+/// What HTML-AAM's scoped role rules and the engine's own painting model need to know about a
+/// node's ancestors. It is passed down the update rather than read from the ancestors, which are
+/// borrowed while their subtree updates.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Ancestry {
+    /// An ancestor is sectioning content (`<article>`, `<aside>`, `<main>`, `<nav>`, `<section>`).
+    in_sectioning_content: bool,
+    /// An ancestor is a grid.
+    in_grid: bool,
+    /// How far up the nearest list-box `<select>` is: 1 for the parent, 2 for the grandparent
+    /// (through an `<optgroup>`).
+    list_box_select_distance: Option<u8>,
+    /// The parent is an `<svg>`, so this node is painted into that element's image and generates
+    /// no box of its own.
+    parent_is_svg: bool,
+}
+
+impl Ancestry {
+    /// The ancestry of a node, from its ancestors. Only for a node whose ancestors are not
+    /// borrowed: the root of an update.
+    pub(super) fn of(node: &AccessibilityNode) -> Self {
+        let ancestors: Vec<_> = node.ancestors().collect();
+        let mut ancestry = Ancestry::default();
+        for ancestor in ancestors.iter().rev() {
+            ancestry = ancestor.borrow().ancestry_for_children(ancestry);
+        }
+        ancestry
     }
 }
 
@@ -100,6 +131,8 @@ pub(super) struct AccessibilityNode {
     scroll_offset: Option<LayoutVector2D>,
     /// Any dirty state for the current update.
     dirty_state: DirtyState,
+    /// The facts script sent for this node's element, as last applied.
+    facts: Option<AccessibilityFacts>,
 }
 
 impl AccessibilityNode {
@@ -116,6 +149,7 @@ impl AccessibilityNode {
             opaque_node: None,
             scroll_offset: None,
             dirty_state: DirtyState::empty(),
+            facts: None,
         }
     }
 
@@ -135,6 +169,7 @@ impl AccessibilityNode {
         ref_self: ArcRefCell<Self>,
         damage_from_parent: AccessibilityDamage,
         hidden: bool,
+        ancestry: Ancestry,
         context: &AccessibilityContext,
         tree: &mut AccessibilityTree,
         update: &mut AccessibilityUpdate<'update>,
@@ -147,10 +182,11 @@ impl AccessibilityNode {
 
         if let Some(dom_node) = dom_node {
             local_damage.insert(self.update_properties_and_children_from_dom_node(
-                &ref_self, &dom_node, damage, tree, update,
+                &ref_self, &dom_node, damage, ancestry, tree, update,
             ));
-            local_damage
-                .insert(self.update_node_from_layout(&dom_node, damage, hidden, context, update));
+            local_damage.insert(self.update_node_from_layout(
+                &dom_node, damage, hidden, ancestry, context, update,
+            ));
 
             if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) {
                 children_changed = true;
@@ -160,6 +196,7 @@ impl AccessibilityNode {
         }
 
         let layout_damage = damage & AccessibilityDamage::Layout;
+        let child_ancestry = self.ancestry_for_children(ancestry);
         if self.dirty_state.descendant_has_damage() || !layout_damage.is_empty() {
             for child_node in self.children() {
                 let child_node_ref = child_node.clone();
@@ -168,6 +205,7 @@ impl AccessibilityNode {
                     child_node_ref,
                     layout_damage,
                     hidden || self.is_hidden(),
+                    child_ancestry,
                     context,
                     tree,
                     update,
@@ -233,6 +271,7 @@ impl AccessibilityNode {
         ref_self: &ArcRefCell<Self>,
         dom_node: &ServoLayoutNode<'update>,
         dom_damage: AccessibilityDamage,
+        ancestry: Ancestry,
         tree: &mut AccessibilityTree,
         update: &mut AccessibilityUpdate<'update>,
     ) -> LocalAccessibilityDamage {
@@ -254,7 +293,10 @@ impl AccessibilityNode {
         update.counters.nodes_updated_from_dom += 1;
 
         if dom_damage.intersects(AccessibilityDamage::Node) {
-            local_damage.insert(self.update_properties_from_dom_node(dom_node));
+            let facts = tree.facts_for(dom_node.opaque()).cloned();
+            let context = self.role_context(dom_node, ancestry);
+            local_damage.insert(self.update_properties_from_dom_node(dom_node, &context));
+            local_damage.insert(self.apply_facts(facts));
         }
 
         if dom_damage.intersects(AccessibilityDamage::Children | AccessibilityDamage::Layout) {
@@ -276,7 +318,14 @@ impl AccessibilityNode {
         tree: &mut AccessibilityTree,
         update: &mut AccessibilityUpdate<'update>,
     ) -> LocalAccessibilityDamage {
-        let mut remaining_dom_children = dom_node.flat_tree_children().peekable();
+        // Text fields are leaves: their user-agent shadow tree holds their value. A `<select>`'s
+        // options are its light-tree children. See `AccessibilityFacts::leaf`.
+        let dom_children: Vec<_> = match &self.facts {
+            Some(facts) if facts.leaf => vec![],
+            Some(facts) if facts.light_tree_children => dom_node.dom_children().collect(),
+            _ => dom_node.flat_tree_children().collect(),
+        };
+        let mut remaining_dom_children = dom_children.into_iter().peekable();
         let mut old_child_ids = self.child_ids().iter().peekable();
 
         // Iterate over existing children and DOM children while they match. No action is necessary
@@ -348,9 +397,10 @@ impl AccessibilityNode {
     fn update_properties_from_dom_node(
         &mut self,
         dom_node: &ServoLayoutNode,
+        context: &HtmlRoleContext,
     ) -> LocalAccessibilityDamage {
         let mut local_damage = LocalAccessibilityDamage::empty();
-        local_damage.insert(self.set_role(role_from_dom_node(dom_node)));
+        local_damage.insert(self.set_role(role_from_dom_node(dom_node, context)));
         if dom_node.type_id() == Some(LayoutNodeType::Text) {
             let text_content = dom_node.text_content();
             trace!("node text content = {text_content:?}");
@@ -367,6 +417,7 @@ impl AccessibilityNode {
         dom_node: &ServoLayoutNode<'_>,
         layout_damage: AccessibilityDamage,
         hidden: bool,
+        ancestry: Ancestry,
         context: &AccessibilityContext,
         update: &mut AccessibilityUpdate,
     ) -> LocalAccessibilityDamage {
@@ -382,7 +433,10 @@ impl AccessibilityNode {
         {
             let data = dom_element.element_data();
             let style = data.styles.primary();
-            if style.get_display().is_none() {
+            let hidden_by_facts = self.facts.as_ref().is_some_and(|facts| facts.target.hidden);
+            // A child of an `<svg>` has no geometry to report: the element paints as one image,
+            // so the child generates no box of its own whatever it computes for `display`.
+            if style.get_display().is_none() || ancestry.parent_is_svg || hidden_by_facts {
                 self.clear_bounds();
                 local_damage.insert(self.set_hidden());
             } else {
@@ -445,11 +499,26 @@ impl AccessibilityNode {
         }
         update.counters.nodes_updated_from_tree += 1;
 
-        if local_damage.contains(LocalAccessibilityDamage::SubtreeChanged) ||
-            local_damage.contains(LocalAccessibilityDamage::RoleChanged)
-        {
-            if let Some(text) = self.label_from_descendants() {
-                new_damage.insert(self.set_label(text.as_str()));
+        if local_damage.intersects(
+            LocalAccessibilityDamage::SubtreeChanged |
+                LocalAccessibilityDamage::RoleChanged |
+                LocalAccessibilityDamage::FactsChanged,
+        ) {
+            // accname's order: the author's or host language's name (from script), then the
+            // content, then `title` or `placeholder`.
+            let facts_name = self.facts.as_ref().and_then(|facts| facts.name.clone());
+            let label = facts_name
+                .or_else(|| {
+                    self.label_from_descendants()
+                        .filter(|text| !text.is_empty())
+                })
+                .or_else(|| {
+                    self.facts
+                        .as_ref()
+                        .and_then(|facts| facts.fallback_name.clone())
+                });
+            if let Some(text) = label {
+                new_damage.insert(self.set_label(accessibility_rules::clip_str(&text)));
             } else {
                 new_damage.insert(self.clear_label());
             }
@@ -459,7 +528,7 @@ impl AccessibilityNode {
     }
 
     fn label_from_descendants(&self) -> Option<String> {
-        if !NAME_FROM_CONTENTS_ROLES.contains(&self.role()) {
+        if !html_roles::name_from_contents(self.role()) {
             return None;
         }
         let mut children = VecDeque::from_iter(self.children().cloned());
@@ -483,6 +552,165 @@ impl AccessibilityNode {
             }
         }
         Some(text.trim().to_owned())
+    }
+
+    /// What HTML-AAM's scoped role rules need to know about this node: from its ancestry and its
+    /// own attributes.
+    fn role_context(&self, dom_node: &ServoLayoutNode<'_>, ancestry: Ancestry) -> HtmlRoleContext {
+        let mut context = HtmlRoleContext {
+            in_sectioning_content: ancestry.in_sectioning_content,
+            in_grid: ancestry.in_grid,
+            in_list_box_select: ancestry.list_box_select_distance.is_some(),
+            ..Default::default()
+        };
+        if let Some(element) = dom_node.as_element() {
+            let has = |name: &str| {
+                element
+                    .attribute_as_str(&ns!(), &LocalName::from(name))
+                    .is_some_and(|value| !value.trim().is_empty())
+            };
+            context.has_accessible_name =
+                has("aria-label") || has("aria-labelledby") || has("title");
+            context.is_row_header = element
+                .attribute_as_str(&ns!(), &LocalName::from("scope"))
+                .is_some_and(|scope| scope.eq_ignore_ascii_case("row"));
+        }
+        context
+    }
+
+    /// The ancestry this node's children have, given its own.
+    pub(super) fn ancestry_for_children(&self, ancestry: Ancestry) -> Ancestry {
+        let tag = self.html_tag().unwrap_or_default();
+        let role = self.role();
+        Ancestry {
+            in_sectioning_content: ancestry.in_sectioning_content ||
+                matches!(tag, "article" | "aside" | "main" | "nav" | "section") ||
+                matches!(
+                    role,
+                    Role::Article |
+                        Role::Complementary |
+                        Role::Main |
+                        Role::Navigation |
+                        Role::Region
+                ),
+            in_grid: ancestry.in_grid || matches!(role, Role::Grid | Role::TreeGrid),
+            list_box_select_distance: if tag == "select" && role == Role::ListBox {
+                Some(1)
+            } else if tag == "optgroup" && ancestry.list_box_select_distance == Some(1) {
+                Some(2)
+            } else {
+                None
+            },
+            parent_is_svg: tag == "svg",
+        }
+    }
+
+    /// Apply the facts script sent for this node's element: states, values, and the actions the
+    /// node advertises. Returns [`LocalAccessibilityDamage::FactsChanged`] if anything changed.
+    fn apply_facts(&mut self, facts: Option<AccessibilityFacts>) -> LocalAccessibilityDamage {
+        if facts == self.facts {
+            return LocalAccessibilityDamage::empty();
+        }
+        let node = &mut self.accesskit_node;
+        let is_text = node.role() == Role::TextRun;
+        node.clear_description();
+        node.clear_placeholder();
+        node.clear_numeric_value();
+        node.clear_min_numeric_value();
+        node.clear_max_numeric_value();
+        node.clear_toggled();
+        node.clear_selected();
+        node.clear_expanded();
+        node.clear_required();
+        node.clear_multiselectable();
+        node.clear_level();
+        node.clear_url();
+        node.clear_disabled();
+        node.clear_read_only();
+        node.clear_class_name();
+        node.clear_actions();
+        if !is_text {
+            node.clear_value();
+        }
+        let target = facts.as_ref().map(|facts| facts.target).unwrap_or_default();
+        if let Some(facts) = &facts {
+            if let Some(description) = &facts.description {
+                node.set_description(description.as_str());
+            }
+            if let Some(placeholder) = &facts.placeholder {
+                node.set_placeholder(placeholder.as_str());
+            }
+            if !is_text && let Some(value) = &facts.value {
+                node.set_value(value.as_str());
+            }
+            if let Some(value) = facts.numeric_value {
+                node.set_numeric_value(value);
+            }
+            if let Some(value) = facts.min_numeric_value {
+                node.set_min_numeric_value(value);
+            }
+            if let Some(value) = facts.max_numeric_value {
+                node.set_max_numeric_value(value);
+            }
+            if let Some(toggled) = facts.toggled {
+                node.set_toggled(toggled);
+            }
+            if let Some(selected) = facts.selected {
+                node.set_selected(selected);
+            }
+            if let Some(expanded) = facts.expanded {
+                node.set_expanded(expanded);
+            }
+            if facts.required {
+                node.set_required();
+            }
+            if facts.multiselectable {
+                node.set_multiselectable();
+            }
+            if let Some(level) = facts.level {
+                node.set_level(level);
+            }
+            if let Some(url) = &facts.url {
+                node.set_url(url.as_str());
+            }
+            if target.disabled {
+                node.set_disabled();
+            }
+            if target.readonly {
+                node.set_read_only();
+            }
+            // AccessKit has no flag for a protected field (IAccessible2's STATE_PROTECTED, ATK's
+            // PASSWORD_TEXT); a secret field that isn't a password (a one-time code, a card) says
+            // so here, so that a reader knows why it has no value.
+            if target.secret {
+                node.set_class_name("secret");
+            }
+        }
+        // Every node but a bare text run or container can be scrolled into view, as in Chromium;
+        // the rest of the actions are what the rules allow for this element.
+        let advertised = accessibility_rules::advertised(target);
+        if advertised.click {
+            node.add_action(Action::Click);
+        }
+        if advertised.focus {
+            node.add_action(Action::Focus);
+            node.add_action(Action::Blur);
+        }
+        if advertised.set_value {
+            node.add_action(Action::SetValue);
+        }
+        if advertised.scroll {
+            node.add_action(Action::ScrollUp);
+            node.add_action(Action::ScrollDown);
+        }
+        if advertised.scroll_into_view &&
+            (facts.is_some() || !matches!(node.role(), Role::TextRun | Role::GenericContainer))
+        {
+            node.add_action(Action::ScrollIntoView);
+        }
+        self.facts = facts;
+        self.dirty_state |= DirtyState::Updated;
+        LocalAccessibilityDamage::FactsChanged
     }
 
     pub(super) fn print(&self, print_tree: &mut PrintTree, tree: &AccessibilityTree) {
@@ -548,6 +776,28 @@ impl AccessibilityNode {
     ) {
         self.accesskit_node.set_children(child_ids);
         self.child_nodes = child_nodes;
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_parent_for_testing(&mut self, parent: &ArcRefCell<AccessibilityNode>) {
+        self.parent_node = Some(parent.downgrade());
+    }
+
+    /// Drop every reference to `child_id` from this node's children, leaving the child itself in
+    /// the tree. Returns whether this node referenced it, so callers know whether they damaged it.
+    ///
+    /// Used to finish a move whose old parent the update never visited: both parents list the child
+    /// until this is done, and an [`accesskit::TreeUpdate`] may not hold a child twice.
+    pub(super) fn detach_child(&mut self, child_id: NodeId) -> bool {
+        if !self.child_ids().contains(&child_id) {
+            return false;
+        }
+        self.child_nodes
+            .retain(|child| child.borrow().id() != child_id);
+        let child_ids: Vec<_> = self.children().map(|child| child.borrow().id()).collect();
+        self.accesskit_node.set_children(child_ids);
+        self.dirty_state |= DirtyState::Updated;
+        true
     }
 
     pub(super) fn ancestors(&self) -> impl Iterator<Item = ArcRefCell<AccessibilityNode>> {
@@ -755,25 +1005,27 @@ impl Debug for AccessibilityNode {
     }
 }
 
-/// <https://w3c.github.io/aria/#host_general_role>
+/// <https://w3c.github.io/aria/#host_general_role>: the first token of the `role` attribute that
+/// names a role, as ARIA's fallback roles say.
 fn role_from_role_attribute(dom_element: &ServoLayoutElement<'_>) -> Option<Role> {
-    let role_attribute = dom_element.attribute(&ns!(), &local_name!("role"))?;
+    let role_attribute = dom_element.attribute(&ns!(), &LocalName::from("role"))?;
     role_attribute
         .as_tokens()
         .iter()
-        .filter_map(|role_name_in_attribute| SUPPORTED_ARIA_ROLES.get(role_name_in_attribute))
-        .next()
-        .and_then(|aria_role| ARIA_ROLE_TO_ACCESSKIT_ROLE.get(aria_role))
-        .cloned()
+        .find_map(|token| html_roles::aria_role(&token.to_ascii_lowercase()))
 }
 
-fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>) -> Role {
+/// The role of a DOM node: its ARIA role if it has one, else its HTML-AAM role.
+fn role_from_dom_node(dom_node: &ServoLayoutNode<'_>, context: &HtmlRoleContext) -> Role {
     if let Some(dom_element) = dom_node.as_element() {
         role_from_role_attribute(&dom_element).unwrap_or_else(|| {
-            let local_name = dom_element.local_name().to_ascii_lowercase();
-            *HTML_ELEMENT_ROLE_MAPPINGS
-                .get(&local_name)
-                .unwrap_or(&Role::GenericContainer)
+            let tag = dom_element.local_name().to_ascii_lowercase();
+            let attr = |name: &str| {
+                dom_element
+                    .attribute_as_str(&ns!(), &LocalName::from(name))
+                    .map(str::to_owned)
+            };
+            html_roles::html_role(&tag, &attr, context)
         })
     } else if dom_node.type_id() == Some(LayoutNodeType::Text) {
         Role::TextRun
@@ -836,31 +1088,3 @@ impl DirtyState {
         self.intersects(DirtyState::HasDamage | DirtyState::DescendantHasDamage)
     }
 }
-
-static HTML_ELEMENT_ROLE_MAPPINGS: LazyLock<FxHashMap<LocalName, Role>> = LazyLock::new(|| {
-    [
-        // FIXME: only a with href!
-        (local_name!("a"), Role::Link),
-        (local_name!("article"), Role::Article),
-        (local_name!("aside"), Role::Complementary),
-        (local_name!("body"), Role::RootWebArea),
-        (local_name!("footer"), Role::ContentInfo),
-        (local_name!("h1"), Role::Heading),
-        (local_name!("h2"), Role::Heading),
-        (local_name!("h3"), Role::Heading),
-        (local_name!("h4"), Role::Heading),
-        (local_name!("h5"), Role::Heading),
-        (local_name!("h6"), Role::Heading),
-        (local_name!("header"), Role::Banner),
-        (local_name!("hr"), Role::Splitter),
-        (local_name!("main"), Role::Main),
-        (local_name!("nav"), Role::Navigation),
-        (local_name!("p"), Role::Paragraph),
-    ]
-    .into_iter()
-    .collect()
-});
-
-/// <https://w3c.github.io/aria/#namefromcontent>
-static NAME_FROM_CONTENTS_ROLES: LazyLock<FxHashSet<Role>> =
-    LazyLock::new(|| [(Role::Heading), (Role::Link)].into_iter().collect());

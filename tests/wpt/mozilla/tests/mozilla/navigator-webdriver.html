@@ -1,0 +1,37 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>navigator.webdriver</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<script>
+// The harness reaches this page through this engine's own WebDriver server, so the browser is
+// under remote control while these tests run and the webdriver-active flag must report that.
+// The flag is false otherwise, which `components/servo/tests/navigator_webdriver.rs` covers.
+test(function() {
+  assert_equals(typeof navigator.webdriver, "boolean");
+  assert_true(navigator.webdriver, "a page served to a WebDriver session must see the session");
+}, "navigator.webdriver is true while the browser is under remote control");
+
+test(function() {
+  var descriptor = Object.getOwnPropertyDescriptor(Navigator.prototype, "webdriver");
+  assert_true(descriptor !== undefined, "Navigator.prototype should have a webdriver property");
+  assert_equals(typeof descriptor.get, "function", "webdriver should have a getter");
+  assert_equals(descriptor.set, undefined, "webdriver should be read only");
+  assert_true(descriptor.enumerable, "webdriver should be enumerable");
+  assert_true(descriptor.configurable, "webdriver should be configurable");
+}, "webdriver is a readonly accessor on Navigator.prototype");
+
+test(function() {
+  assert_equals(Object.getOwnPropertyDescriptor(navigator, "webdriver"), undefined);
+}, "webdriver lives on the prototype, not on the Navigator instance");
+
+async_test(function(t) {
+  var worker = new Worker("navigator-webdriver-worker.js");
+  worker.onmessage = t.step_func(function(event) {
+    assert_false(event.data.inNavigator, "WorkerNavigator should not have webdriver");
+    assert_false(event.data.onPrototype, "WorkerNavigator.prototype should not have webdriver");
+    t.done();
+  });
+  worker.onerror = t.unreached_func("starting the worker should not fail");
+}, "WorkerNavigator has no webdriver attribute");
+</script>

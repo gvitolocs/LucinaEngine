@@ -24,6 +24,7 @@ use js::context::JSContext;
 #[cfg(feature = "devtools")]
 use js::conversions::ToJSValConvertible;
 use js::jsapi::{Heap, JSContext as RawJSContext, Value};
+use js::panic::wrap_panic;
 use js::realm::CurrentRealm;
 use js::rust::{HandleValue, MutableHandleValue, ParentRuntime};
 use mime::Mime;
@@ -226,8 +227,8 @@ impl FetchResponseListener for ScriptFetchContext {
         if response
             .as_ref()
             .inspect_err(|e| error!("error loading script {} ({:?})", self.url, e))
-            .is_err() ||
-            self.response.is_none()
+            .is_err()
+            || self.response.is_none()
         {
             scope.on_complete(cx, None);
             return;
@@ -1172,6 +1173,12 @@ impl WorkerGlobalScope {
         if self.is_closing() {
             return false;
         }
+        // LucinaNet (LN-C051): also a nested pump (synchronous XHR in a worker): it refuses once
+        // the thread is poisoned or a panic waits, and never re-raises; the worker loop's turn
+        // does, after the task's realm is gone.
+        if !crate::engine::edge_wrap::nested_entry_allowed() {
+            return false;
+        }
 
         let mut realm = enter_auto_realm(cx, self);
         let cx = &mut realm;
@@ -1190,7 +1197,7 @@ impl WorkerGlobalScope {
                     .report_csp_violations(cx, violations, None, None);
             },
         }
-        true
+        crate::engine::edge_wrap::nested_entry_allowed()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#close-a-worker>
@@ -1269,19 +1276,28 @@ impl WorkerGlobalScope {
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
+    // LucinaNet (LN-C051): Servo's interrupt hook: it unwraps the context pointer and asserts the
+    // current realm (mozjs `CurrentRealm::assert`, JS-R121). Caught here; the failure answer of an
+    // interrupt hook is `false`, which stops the script - the right thing on a poisoned context.
+    let mut wrap_result = false;
+    wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
+            let mut realm = CurrentRealm::assert(&mut cx);
 
-    let global = GlobalScope::from_current_realm(&mut realm);
+            let global = GlobalScope::from_current_realm(&mut realm);
 
-    // If we are running the debugger script, just exit immediately.
-    let Some(worker) = global.downcast::<WorkerGlobalScope>() else {
-        return false;
-    };
+            // If we are running the debugger script, just exit immediately.
+            let Some(worker) = global.downcast::<WorkerGlobalScope>() else {
+                return false;
+            };
 
-    // A false response causes the script to terminate.
-    !worker.is_closing()
+            // A false response causes the script to terminate.
+            !worker.is_closing()
+        })()
+    });
+    wrap_result
 }
 
 struct WorkerCspProcessor {

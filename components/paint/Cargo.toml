@@ -1,5 +1,5 @@
 [package]
-name = "servo-paint"
+name = "lucina-paint"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

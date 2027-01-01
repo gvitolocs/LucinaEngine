@@ -89,8 +89,8 @@ pub struct WebGLPaint {
 impl WebGLPaint {
     fn shutdown(&self) {
         self.webgl_threads.exit();
-        if let Some(webgl_join_handle) = self.webgl_join_handle.take() &&
-            webgl_join_handle.join().is_err()
+        if let Some(webgl_join_handle) = self.webgl_join_handle.take()
+            && webgl_join_handle.join().is_err()
         {
             warn!("Could not join WebGLThread.");
         }
@@ -476,6 +476,21 @@ impl Paint {
                     );
                 }
             },
+            PaintMessage::UpdateAnimatedProperties(
+                webview_id,
+                pipeline_id,
+                transforms,
+                opacities,
+            ) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.update_animated_properties(
+                        webview_id,
+                        pipeline_id,
+                        transforms,
+                        opacities,
+                    );
+                }
+            },
             PaintMessage::ScrollViewportByDelta(webview_id, delta) => {
                 if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
                     painter.scroll_viewport_by_delta(webview_id, delta);
@@ -505,11 +520,21 @@ impl Paint {
                     );
                 }
             },
+            PaintMessage::RequestRenderingUpdate(webview_id) => {
+                if let Some(mut painter) = self.maybe_painter_mut(webview_id.into()) {
+                    painter.request_rendering_update(webview_id);
+                }
+            },
             PaintMessage::GenerateFrame(painter_ids) => {
                 for painter_id in painter_ids {
                     if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
                         painter.generate_frame_for_script();
                     }
+                }
+            },
+            PaintMessage::GenerateFrameDamaged(painter_id, damaged) => {
+                if let Some(mut painter) = self.maybe_painter_mut(painter_id) {
+                    painter.generate_frame_damaged(damaged);
                 }
             },
             PaintMessage::GenerateImageKey(webview_id, result_sender) => {

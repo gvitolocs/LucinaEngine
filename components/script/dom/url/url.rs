@@ -22,14 +22,16 @@ use url::Url;
 use uuid::Uuid;
 
 use crate::dom::bindings::codegen::Bindings::URLBinding::URLMethods;
+use crate::dom::bindings::codegen::UnionTypes::BlobOrMediaSource;
 use crate::dom::bindings::error::{Error, ErrorResult, Fallible};
+use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::reflector::DomGlobal;
 use crate::dom::bindings::root::{DomRoot, MutNullableDom};
 use crate::dom::bindings::str::{DOMString, USVString};
-use crate::dom::blob::Blob;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::url::urlhelper::UrlHelper;
 use crate::dom::url::urlsearchparams::URLSearchParams;
+use crate::dom::window::Window;
 
 /// <https://url.spec.whatwg.org/#url>
 #[dom_struct]
@@ -193,14 +195,30 @@ impl URLMethods<crate::DomTypeHolder> for URL {
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-createObjectURL>
-    fn CreateObjectURL(global: &GlobalScope, blob: &Blob) -> DOMString {
+    /// <https://www.w3.org/TR/media-source-2/#dom-url-createobjecturl>
+    fn CreateObjectURL(global: &GlobalScope, obj: BlobOrMediaSource) -> DOMString {
         // XXX: Second field is an unicode-serialized Origin, it is a temporary workaround
         //      and should not be trusted. See issue https://github.com/servo/servo/issues/11722
         let origin = global.origin();
 
-        let id = blob.get_blob_url_id();
-
-        DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
+        match obj {
+            BlobOrMediaSource::Blob(blob) => {
+                let id = blob.get_blob_url_id();
+                DOMString::from(URL::unicode_serialization_blob_url(origin.immutable(), &id))
+            },
+            BlobOrMediaSource::MediaSource(media_source) => {
+                // A MediaSource object URL is a blob URL the media element resolves itself; it
+                // never reaches the blob URL store, so a fetch of it fails as the specification
+                // wants.
+                let url = URL::unicode_serialization_blob_url(origin.immutable(), &Uuid::new_v4());
+                if let (Some(window), Ok(parsed)) =
+                    (global.downcast::<Window>(), ServoUrl::parse(&url))
+                {
+                    window.add_media_source_url(parsed, &media_source);
+                }
+                DOMString::from(url)
+            },
+        }
     }
 
     /// <https://w3c.github.io/FileAPI/#dfn-revokeObjectURL>
@@ -210,9 +228,16 @@ impl URLMethods<crate::DomTypeHolder> for URL {
         // this method call does nothing. User agents may display a message on the error console.
         let origin = global.origin().immutable().clone();
 
-        if let Ok(url) = ServoUrl::parse(&url.str()) &&
-            url.fragment().is_none() &&
-            let Ok(id) = parse_blob_url(&url)
+        // A MediaSource object URL is only in this global's map.
+        if let (Some(window), Ok(url)) = (global.downcast::<Window>(), ServoUrl::parse(&url.str()))
+            && window.revoke_media_source_url(&url)
+        {
+            return;
+        }
+
+        if let Ok(url) = ServoUrl::parse(&url.str())
+            && url.fragment().is_none()
+            && let Ok(id) = parse_blob_url(&url)
         {
             let resource_threads = global.resource_threads();
             let (tx, rx) = generic_channel::channel(global.time_profiler_chan().clone()).unwrap();

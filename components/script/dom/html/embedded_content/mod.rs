@@ -18,4 +18,5 @@ pub(crate) mod htmlpictureelement;
 pub(crate) mod htmlsourceelement;
 pub(crate) mod htmltrackelement;
 pub(crate) mod htmlvideoelement;
+pub(crate) mod media_command;
 mod media_elements;

@@ -137,8 +137,8 @@ impl InternalCloseWatcher {
         // otherwise false.
         let can_prevent_close = !require_history_action_activation || {
             let manager = window.close_watcher_manager();
-            manager.groups().len() < manager.allowed_number_of_groups() &&
-                window.has_history_action_activation()
+            manager.groups().len() < manager.allowed_number_of_groups()
+                && window.has_history_action_activation()
         };
 
         // Step 7. Set closeWatcher's is running cancel action to true.

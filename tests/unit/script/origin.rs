@@ -97,3 +97,30 @@ fn opaque_clone() {
     assert!(a.same_origin(&b));
     assert_eq!(a.is_tuple(), false);
 }
+
+#[test]
+fn tuple_origin_has_a_url() {
+    let origin = ServoUrl::parse("https://example.com/a.html")
+        .unwrap()
+        .origin();
+    assert_eq!(origin.ascii_url().unwrap().as_str(), "https://example.com/");
+}
+
+/// The CSP frame-ancestors check used to `expect` this parse, which panicked the script
+/// thread on a page that had an opaque-origin frame in the chain.
+#[test]
+fn opaque_origin_has_no_url() {
+    let origin = ImmutableOrigin::new_opaque();
+    assert_eq!(origin.ascii_serialization(), "null");
+    assert!(origin.ascii_url().is_none());
+}
+
+/// The URL the CSP check is given instead: hostless, and of a scheme of its own, so no
+/// host-source, scheme-source, `*` or `'self'` expression can match it.
+#[test]
+fn opaque_origin_stand_in_url() {
+    let url = ServoUrl::parse("null:").unwrap();
+    assert_eq!(url.scheme(), "null");
+    assert!(url.host_str().is_none());
+    assert!(!url.origin().is_tuple());
+}

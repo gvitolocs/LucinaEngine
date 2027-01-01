@@ -622,6 +622,10 @@ impl Handler {
         // Step 6. Create a session
         let session_id = self.create_session(&mut capabilities, &servo_capabilities)?;
 
+        // The browser is under remote control from now on, which is what the
+        // webdriver-active flag and `navigator.webdriver` report.
+        self.send_message_to_embedder(WebDriverCommandMsg::SetWebDriverActive(true))?;
+
         // Step 7. Let response be a JSON Object initialized with session's session ID and capabilities
         let response = NewSessionResponse::new(session_id.to_string(), Value::Object(capabilities));
 
@@ -1888,8 +1892,8 @@ impl Handler {
         // Step 6. cookie expiry time is not an integer type,
         // or it less than 0 or greater than the maximum safe integer,
         // return error with error code invalid argument.
-        if let Some(ref expiry) = params.expiry &&
-            expiry.0 > MAXIMUM_SAFE_INTEGER
+        if let Some(ref expiry) = params.expiry
+            && expiry.0 > MAXIMUM_SAFE_INTEGER
         {
             return Err(WebDriverError::new(
                 ErrorStatus::InvalidArgument,
@@ -2716,11 +2720,11 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
         // Unless we are trying to create/delete a new session, check status, or shutdown Servo,
         // we need to ensure that a session has previously been created.
         match msg.command {
-            WebDriverCommand::NewSession(_) |
-            WebDriverCommand::Status |
-            WebDriverCommand::DeleteSession |
-            WebDriverCommand::Extension(ServoExtensionCommand::Shutdown) |
-            WebDriverCommand::Extension(ServoExtensionCommand::ResetAllCookies) => {},
+            WebDriverCommand::NewSession(_)
+            | WebDriverCommand::Status
+            | WebDriverCommand::DeleteSession
+            | WebDriverCommand::Extension(ServoExtensionCommand::Shutdown)
+            | WebDriverCommand::Extension(ServoExtensionCommand::ResetAllCookies) => {},
             _ => {
                 self.session()?;
                 // Step 6.4: wait for navigation to complete before running the command.
@@ -2835,6 +2839,11 @@ impl WebDriverHandler<ServoExtensionRoute> for Handler {
 
     fn teardown_session(&mut self, _session: SessionTeardownKind) {
         self.session = None;
+
+        // The WebDriver server calls this for every way a session can end, including
+        // `Delete`, the last window closing and a shutdown mid-session, so it is the one
+        // place where the webdriver-active flag is guaranteed to go back to false.
+        let _ = self.send_message_to_embedder(WebDriverCommandMsg::SetWebDriverActive(false));
     }
 }
 

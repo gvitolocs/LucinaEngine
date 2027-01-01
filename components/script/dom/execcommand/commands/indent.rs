@@ -35,8 +35,8 @@ pub(crate) fn indent(cx: &mut JSContext, context_object: &Document, node_list: V
         .clone();
 
     // Step 3. If first node's parent is an ol or ul:
-    if let Some(parent) = first_node.GetParentElement() &&
-        (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
+    if let Some(parent) = first_node.GetParentElement()
+        && (parent.is::<HTMLOListElement>() || parent.is::<HTMLUListElement>())
     {
         // Step 3.1. Let tag be the local name of the parent of first node.
         let tag = parent.local_name();
@@ -134,8 +134,8 @@ pub(crate) fn execute_indent_command(
             ) || is_allowed_child(
                 NodeOrString::Node(UnrootedDom::from_ref(&*node, cx.no_gc())),
                 NodeOrString::String("ol".to_owned()),
-            )) &&
-            node_list
+            ))
+            && node_list
                 .last()
                 .is_none_or(|last| !last.is_ancestor_of(&node))
         {
@@ -160,8 +160,8 @@ pub(crate) fn execute_indent_command(
         }
 
         // Step 6.3. If sibling is an li, normalize sublists of sibling.
-        if let Some(sibling) = sibling &&
-            sibling.is::<HTMLLIElement>()
+        if let Some(sibling) = sibling
+            && sibling.is::<HTMLLIElement>()
         {
             sibling.normalize_sublists(cx);
         }

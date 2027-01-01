@@ -191,8 +191,8 @@ impl ImmutableOrigin {
             // * origin’s host is "localhost" or "localhost."
             // * origin’s host ends with ".localhost" or ".localhost."
             // then return "Potentially Trustworthy".
-            if let Host::Domain(domain) = host &&
-                (domain == "localhost" || domain.ends_with(".localhost"))
+            if let Host::Domain(domain) = host
+                && (domain == "localhost" || domain.ends_with(".localhost"))
             {
                 return true;
             }
@@ -210,6 +210,17 @@ impl ImmutableOrigin {
                 Cow::Owned(self.clone().into_url_origin().ascii_serialization())
             },
         }
+    }
+
+    /// The origin as an absolute URL, or `None` if the origin is opaque.
+    ///
+    /// Re-parsing [`ImmutableOrigin::ascii_serialization`] is fallible, because the
+    /// serialisation of an opaque origin is the string `"null"`, which is not a URL. Callers
+    /// that were handed an origin by a page must not treat that as impossible: any document
+    /// can give its children an opaque origin with `sandbox` on an iframe, with a `data:`
+    /// frame, or by itself being sandboxed.
+    pub fn ascii_url(&self) -> Option<Url> {
+        Url::parse(&self.ascii_serialization()).ok()
     }
 }
 
@@ -306,8 +317,8 @@ impl MutableOrigin {
     pub fn same_origin_domain(&self, other: &MutableOrigin) -> bool {
         if let Some(ref self_domain) = *(self.0).1.borrow() {
             if let Some(ref other_domain) = *(other.0).1.borrow() {
-                self_domain == other_domain &&
-                    self.immutable().scheme() == other.immutable().scheme()
+                self_domain == other_domain
+                    && self.immutable().scheme() == other.immutable().scheme()
             } else {
                 false
             }

@@ -35,6 +35,11 @@ pub(crate) struct PipelineDetails {
     /// Whether to use less resources by stopping animations.
     pub throttled: bool,
 
+    /// LucinaNet: current values of transforms and opacities animated through property bindings
+    /// (binding id, value), until the next display list of this pipeline.
+    pub animated_transforms: Vec<(u64, webrender_api::units::LayoutTransform)>,
+    pub animated_opacities: Vec<(u64, f32)>,
+
     /// The `Paint`-side [ScrollTree]. This is used to allow finding and scrolling
     /// nodes in `Paint` before forwarding new offsets to WebRender.
     pub scroll_tree: ScrollTree,
@@ -88,6 +93,8 @@ impl PipelineDetails {
             pipeline: None,
             parent_pipeline_id: None,
             children: Default::default(),
+            animated_transforms: Default::default(),
+            animated_opacities: Default::default(),
             viewport_scale: None,
             animations_running: false,
             animation_callbacks_running: false,

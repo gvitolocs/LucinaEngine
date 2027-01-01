@@ -16,7 +16,6 @@ use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use accesskit::Action;
 use app_units::Au;
 use base64::Engine;
 use content_security_policy::Violation;
@@ -160,6 +159,7 @@ use crate::dom::document::focus::FocusableArea;
 use crate::dom::document::{
     AbortReason, AnimationFrameCallback, Document, LocalDescendantNavigablesIterator,
 };
+use crate::dom::document::{accessibility_actions, accessibility_facts};
 use crate::dom::element::Element;
 use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventtarget::EventTarget;
@@ -175,6 +175,7 @@ use crate::dom::location::Location;
 use crate::dom::medialist::MediaList;
 use crate::dom::mediaquerylist::{MediaQueryList, MediaQueryListMatchState};
 use crate::dom::mediaquerylistevent::MediaQueryListEvent;
+use crate::dom::mediasource::MediaSource;
 use crate::dom::messageevent::MessageEvent;
 use crate::dom::navigator::Navigator;
 use crate::dom::node::focus::FocusTrigger;
@@ -426,6 +427,11 @@ pub(crate) struct Window {
     pending_images_for_rasterization: DomRefCell<
         HashMapTracedValues<PendingImageRasterizationKey, Vec<Dom<Node>>, FxBuildHasher>,
     >,
+
+    /// <https://www.w3.org/TR/media-source-2/#dom-url-createobjecturl>
+    ///
+    /// The MediaSource objects `URL.createObjectURL` made a blob URL for, until it is revoked.
+    media_source_urls: DomRefCell<HashMapTracedValues<ServoUrl, Dom<MediaSource>, FxBuildHasher>>,
 
     /// Directory to store unminified css for this window if unminify-css
     /// opt is enabled.
@@ -838,6 +844,26 @@ impl Window {
             node.dirty(no_gc, NodeDamage::Other);
         }
         nodes.remove();
+    }
+
+    /// Keeps `media_source` reachable through the object URL `url`.
+    pub(crate) fn add_media_source_url(&self, url: ServoUrl, media_source: &MediaSource) {
+        self.media_source_urls
+            .borrow_mut()
+            .insert(url, Dom::from_ref(media_source));
+    }
+
+    /// The MediaSource an object URL stands for, if it is one.
+    pub(crate) fn media_source_for_url(&self, url: &ServoUrl) -> Option<DomRoot<MediaSource>> {
+        self.media_source_urls
+            .borrow()
+            .get(url)
+            .map(|media_source| DomRoot::from_ref(&**media_source))
+    }
+
+    /// Revokes a MediaSource object URL; answers false when `url` is not one.
+    pub(crate) fn revoke_media_source_url(&self, url: &ServoUrl) -> bool {
+        self.media_source_urls.borrow_mut().remove(url).is_some()
     }
 
     pub(crate) fn pending_image_notification(
@@ -1594,9 +1620,9 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
             let is_auxiliary = window_proxy.is_auxiliary();
 
             // https://html.spec.whatwg.org/multipage/#script-closable
-            let is_script_closable = (self.is_top_level() && history_length == 1) ||
-                is_auxiliary ||
-                pref!(dom_allow_scripts_to_close_windows);
+            let is_script_closable = (self.is_top_level() && history_length == 1)
+                || is_auxiliary
+                || pref!(dom_allow_scripts_to_close_windows);
 
             // TODO: rest of Step 3:
             // Is the incumbent settings object's responsible browsing context familiar with current?
@@ -2045,8 +2071,8 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                 iframe
                     .browsing_context_id()
                     .as_ref()
-                    .map(BrowsingContextId::to_string) ==
-                    Some(browsing_context_id.to_string())
+                    .map(BrowsingContextId::to_string)
+                    == Some(browsing_context_id.to_string())
             })
             .and_then(|iframe| iframe.GetContentWindow())
     }
@@ -2491,10 +2517,10 @@ impl WindowMethods<crate::DomTypeHolder> for Window {
                     return true;
                 }
                 match type_ {
-                    HTMLElementTypeId::HTMLEmbedElement |
-                    HTMLElementTypeId::HTMLFormElement |
-                    HTMLElementTypeId::HTMLImageElement |
-                    HTMLElementTypeId::HTMLObjectElement => {
+                    HTMLElementTypeId::HTMLEmbedElement
+                    | HTMLElementTypeId::HTMLFormElement
+                    | HTMLElementTypeId::HTMLImageElement
+                    | HTMLElementTypeId::HTMLObjectElement => {
                         elem.get_name().as_ref() == Some(&self.name)
                     },
                     _ => false,
@@ -2793,8 +2819,8 @@ impl Window {
         // layouts (for queries and scrolling) are not blocked, as they do not display
         // anything and script expects the layout to be up-to-date after they run.
         let pipeline_id = self.pipeline_id();
-        if reflow_goal == ReflowGoal::UpdateTheRendering &&
-            self.layout_blocker.get().layout_blocked()
+        if reflow_goal == ReflowGoal::UpdateTheRendering
+            && self.layout_blocker.get().layout_blocked()
         {
             debug!("Suppressing pre-load-event reflow pipeline {pipeline_id}");
             return Default::default();
@@ -2825,8 +2851,8 @@ impl Window {
             // If the viewport changed and viewport units were used, all nodes need
             // to be restyled, because we currently do not track which ones rely on
             // viewport units.
-            if restyle_reason.contains(RestyleReason::ViewportChanged) &&
-                self.layout().device().used_viewport_size()
+            if restyle_reason.contains(RestyleReason::ViewportChanged)
+                && self.layout().device().used_viewport_size()
             {
                 document.dirty_all_nodes(cx.no_gc());
             }
@@ -2867,13 +2893,28 @@ impl Window {
                     .focused_area()
                     .element()
                     .map(|element| element.upcast::<Node>().to_opaque());
+                let facts = accessibility_facts::collect_fact_changes(&document, cx.no_gc());
                 let damage = document
                     .accessibility_data_mut()
                     .drain_pending_accessibility_damage();
-                Some(ReflowRequestAccessibility {
+                let focus_changed = document
+                    .accessibility_data_mut()
+                    .focus_changed(focused_element);
+                // A request with nothing in it would still stop layout from skipping a reflow
+                // that has nothing to do (an animation tick on the compositor's fast path), so
+                // send one only when the tree may change: a restyle (its layout damages bounds),
+                // new facts or damage, a focus move, or layout's own need (an action, a scroll).
+                let wanted = restyle.is_some()
+                    || !facts.is_empty()
+                    || !damage.is_empty()
+                    || focus_changed
+                    || rooted_nodes_for_integrity_check.is_some()
+                    || self.layout().needs_accessibility_update();
+                wanted.then_some(ReflowRequestAccessibility {
                     damage,
                     focused_element,
                     rooted_nodes_for_integrity_check,
+                    facts,
                 })
             } else {
                 None
@@ -2891,10 +2932,10 @@ impl Window {
             animations: document.animation_manager().sets(),
             animating_images: document.animation_manager().animating_images(),
             highlighted_dom_node: document.highlighted_dom_node().map(|node| node.to_opaque()),
-            frame_focused: self.webview_state().has_system_focus.get() &&
-                document.focus_handler().has_focus(),
-            halt_lcp: self.has_dispatched_scroll_event.get() ||
-                self.has_dispatched_input_event.get(),
+            frame_focused: self.webview_state().has_system_focus.get()
+                && document.focus_handler().has_focus(),
+            halt_lcp: self.has_dispatched_scroll_event.get()
+                || self.has_dispatched_input_event.get(),
             paint_timing_eligible: document.paint_timing_eligible(),
             paint_timing_info: document.paint_timing_info(),
             document_context,
@@ -2971,8 +3012,8 @@ impl Window {
         // See http://testthewebforward.org/docs/reftests.html
         // and https://web-platform-tests.org/writing-tests/crashtest.html
         if document.GetDocumentElement().is_some_and(|elem| {
-            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive) ||
-                elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
+            elem.has_class(&atom!("reftest-wait"), CaseSensitivity::CaseSensitive)
+                || elem.has_class(&Atom::from("test-wait"), CaseSensitivity::CaseSensitive)
         }) {
             return;
         }
@@ -2985,8 +3026,8 @@ impl Window {
             return;
         }
 
-        if !self.pending_layout_images.borrow().is_empty() ||
-            !self.pending_images_for_rasterization.borrow().is_empty()
+        if !self.pending_layout_images.borrow().is_empty()
+            || !self.pending_images_for_rasterization.borrow().is_empty()
         {
             return;
         }
@@ -3215,6 +3256,22 @@ impl Window {
             .query_box_areas(node.to_trusted_node_address(), area)
     }
 
+    /// The rectangles of the characters `start..end` of the text node `node`, one per line, in the
+    /// space of the box areas of its parent element. Forces layout as the other queries do;
+    /// creates no DOM object.
+    pub(crate) fn range_rects_query(
+        &self,
+        cx: &mut JSContext,
+        node: &Node,
+        start: Utf32CodeUnits,
+        end: Utf32CodeUnits,
+    ) -> CSSPixelRectVec {
+        self.layout_reflow(cx, QueryMsg::RangeRectQuery);
+        let layout = self.layout.borrow();
+        layout.ensure_stacking_context_tree(self.viewport_details.get());
+        layout.query_range_rects(node.to_trusted_node_address(), start, end)
+    }
+
     pub(crate) fn client_rect_query(&self, cx: &mut JSContext, node: &Node) -> Rect<i32, CSSPixel> {
         self.layout_reflow(cx, QueryMsg::ClientRectQuery);
         self.layout
@@ -3302,6 +3359,24 @@ impl Window {
         // > Perform a scroll of box to position, element as the associated element and behavior as
         // > the scroll behavior.
         self.perform_a_scroll(cx, x, y, scroll_id, behavior, Some(element));
+    }
+
+    /// Like [`Self::resolved_style_query`] but without a reflow. Only valid right after
+    /// a reflow, when the styles of the document are up to date.
+    pub(crate) fn resolved_style_query_no_flush(
+        &self,
+        element: TrustedNodeAddress,
+        property: PropertyId,
+    ) -> DOMString {
+        let document = self.Document();
+        let animations = document.animation_manager().sets();
+        DOMString::from(self.layout.borrow().query_resolved_style(
+            element,
+            None,
+            property,
+            animations,
+            document.current_animation_timeline_value(),
+        ))
     }
 
     pub(crate) fn resolved_style_query(
@@ -3621,8 +3696,8 @@ impl Window {
     ) {
         // We doesn't need to do anything if the following condition is fulfilled. Since there are no JS listener
         // to fire and we could reconstruct visual viewport from layout viewport in case JS access it.
-        if pinch_zoom_infos.rect == Rect::from_size(self.viewport_details().size) &&
-            self.visual_viewport.get().is_none()
+        if pinch_zoom_infos.rect == Rect::from_size(self.viewport_details().size)
+            && self.visual_viewport.get().is_none()
         {
             return;
         }
@@ -3924,8 +3999,8 @@ impl Window {
             fonts.notify_font_face_rules_removed(&changed_web_fonts.removed_font_faces);
         }
 
-        if !changed_web_fonts.removed_font_faces.is_empty() ||
-            changed_web_fonts.cascade_index_of_any_rule_changed
+        if !changed_web_fonts.removed_font_faces.is_empty()
+            || changed_web_fonts.cascade_index_of_any_rule_changed
         {
             // TODO: This should only dirty nodes that are rendered using any of the removed
             // web fonts!
@@ -4067,31 +4142,27 @@ impl Window {
         for node in pending_svg_element_for_serialization.into_iter() {
             let node = unsafe { from_untrusted_node_address(node) };
             let svg = node.downcast::<SVGSVGElement>().unwrap();
-            svg.serialize_and_cache_subtree(cx);
-            node.dirty(cx.no_gc(), NodeDamage::Other);
+            // Only dirty the node when the serialisation changed, otherwise the
+            // per-reflow staleness check would keep requesting reflows.
+            if svg.serialize_and_cache_subtree(cx) {
+                node.dirty(cx.no_gc(), NodeDamage::Other);
+            }
         }
     }
 
-    #[expect(unsafe_code)]
     fn handle_accessibility_actions(
         &self,
         actions: Vec<AccessibilityActionRequest>,
         cx: &mut JSContext,
     ) {
-        for action_request in actions {
-            let target_opaque = action_request.target;
-            let target = unsafe { from_untrusted_node_address(target_opaque.into()) };
-            if action_request.action == Action::Click {
-                target.fire_synthetic_pointer_event_not_trusted(cx, atom!("click"));
-            }
-        }
+        accessibility_actions::perform_actions(self, actions, cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#sticky-activation>
     pub(crate) fn has_sticky_activation(&self) -> bool {
         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, W is said to have sticky activation.
-        UserActivationTimestamp::TimeStamp(CrossProcessInstant::now()) >=
-            self.last_activation_timestamp.get()
+        UserActivationTimestamp::TimeStamp(CrossProcessInstant::now())
+            >= self.last_activation_timestamp.get()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#history-action-activation>
@@ -4107,10 +4178,9 @@ impl Window {
         // > When the current high resolution time given W is greater than or equal to the last activation timestamp in W, and less than the last activation
         // > timestamp in W plus the transient activation duration, then W is said to have transient activation.
         let current_time = CrossProcessInstant::now();
-        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get() &&
-            UserActivationTimestamp::TimeStamp(current_time) <
-                self.last_activation_timestamp.get() +
-                    pref!(dom_transient_activation_duration_ms)
+        UserActivationTimestamp::TimeStamp(current_time) >= self.last_activation_timestamp.get()
+            && UserActivationTimestamp::TimeStamp(current_time)
+                < self.last_activation_timestamp.get() + pref!(dom_transient_activation_duration_ms)
     }
 
     pub(crate) fn consume_last_activation_timestamp(&self) {
@@ -4289,6 +4359,7 @@ impl Window {
             pending_image_callbacks: Default::default(),
             pending_layout_images: Default::default(),
             pending_images_for_rasterization: Default::default(),
+            media_source_urls: Default::default(),
             unminified_css_dir: DomRefCell::new(if unminify_css {
                 Some(unminified_path("unminified-css"))
             } else {
@@ -4557,10 +4628,10 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
     };
     matches!(
         type_,
-        HTMLElementTypeId::HTMLEmbedElement |
-            HTMLElementTypeId::HTMLFormElement |
-            HTMLElementTypeId::HTMLImageElement |
-            HTMLElementTypeId::HTMLObjectElement
+        HTMLElementTypeId::HTMLEmbedElement
+            | HTMLElementTypeId::HTMLFormElement
+            | HTMLElementTypeId::HTMLImageElement
+            | HTMLElementTypeId::HTMLObjectElement
     )
 }
 

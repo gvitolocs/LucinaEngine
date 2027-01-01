@@ -44,6 +44,7 @@ use crate::dom::element::attributes::storage::AttrRef;
 use crate::dom::element::{AttributeMutation, Element};
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::html::htmlmediaelement::{HTMLMediaElement, NetworkState, ReadyState};
+use crate::dom::media::videoplaybackquality::VideoPlaybackQuality;
 use crate::dom::node::virtualmethods::VirtualMethods;
 use crate::dom::node::{Node, NodeDamage, NodeTraits};
 use crate::dom::performance::performanceresourcetiming::InitiatorType;
@@ -126,6 +127,16 @@ impl HTMLVideoElement {
         width: Option<u32>,
         height: Option<u32>,
     ) -> bool {
+        // The only path that damages a video node when the player tells the element about a
+        // picture, so it is where the trace of a run that never gets one has to show.
+        profile_traits::video_trace!(
+            "natural size: {:?}x{:?} -> {:?}x{:?} dirties={}",
+            self.video_width.get(),
+            self.video_height.get(),
+            width,
+            height,
+            !(self.video_width.get() == width && self.video_height.get() == height)
+        );
         if self.video_width.get() == width && self.video_height.get() == height {
             return false;
         }
@@ -195,8 +206,8 @@ impl HTMLVideoElement {
             let mut planar_texture = self.planar_texture.borrow_mut();
             match planar_texture.as_ref() {
                 Some(planar_texture) => {
-                    if planar_texture.is_expired() &&
-                        let Some(snapshot) = self.get_current_frame_data()
+                    if planar_texture.is_expired()
+                        && let Some(snapshot) = self.get_current_frame_data()
                     {
                         planar_texture.update(snapshot);
                     }
@@ -323,12 +334,18 @@ impl HTMLVideoElement {
         // (which triggers no media load algorithm unless a explicit call to .load() is done)
         // will block the document's load event forever.
         let blocker = &self.load_blocker;
-        LoadBlocker::terminate(cx, blocker);
-        let document = self.owner_document();
-        *blocker.safe_borrow_mut(cx.no_gc()) = Some(LoadBlocker::new(
+        // Registering the poster load before finishing the superseded one keeps the document
+        // blocked across the replacement, so that the completion check in `finish_load` cannot
+        // fire the `load` event while the new poster is still fetching.
+        let superseded_load = LoadBlocker::replace(
+            cx,
+            blocker,
             &document,
             LoadType::Image(poster_url.url()),
-        ));
+        );
+        if let Some(load) = superseded_load {
+            document.finish_load(load, cx);
+        }
 
         let context = PosterFrameFetchContext::new(
             self,
@@ -424,6 +441,31 @@ impl HTMLVideoElementMethods<crate::DomTypeHolder> for HTMLVideoElement {
     // For testing purposes only. This is not an event from
     // https://html.spec.whatwg.org/multipage/#dom-video-poster
     event_handler!(postershown, GetOnpostershown, SetOnpostershown);
+
+    /// <https://w3c.github.io/media-playback-quality/#dom-htmlvideoelement-getvideoplaybackquality>
+    fn GetVideoPlaybackQuality(&self, cx: &mut JSContext) -> DomRoot<VideoPlaybackQuality> {
+        use script_bindings::codegen::GenericBindings::PerformanceBinding::PerformanceMethods;
+
+        use crate::dom::bindings::codegen::Bindings::WindowBinding::Window_Binding::WindowMethods;
+
+        let window = self.owner_window();
+        let creation_time = window.Performance(cx).Now();
+        // Steps: totalVideoFrames counts the frames shown and dropped since the load began;
+        // droppedVideoFrames those of them not shown. LucinaNet's backend counts them.
+        let (total, dropped) = self
+            .upcast::<HTMLMediaElement>()
+            .player()
+            .and_then(|player| player.lock().unwrap().playback_quality())
+            .unwrap_or((0, 0));
+        let clamp = |n: u64| n.min(u32::MAX as u64) as u32;
+        VideoPlaybackQuality::new(
+            cx,
+            &window,
+            creation_time,
+            clamp(total),
+            clamp(dropped),
+        )
+    }
 }
 
 impl VirtualMethods for HTMLVideoElement {

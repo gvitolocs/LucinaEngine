@@ -4,7 +4,8 @@
 
 use std::time::{Duration, SystemTime};
 
-use net::cookie::ServoCookie;
+use cookie::SameSite;
+use net::cookie::{SameSiteContext, ServoCookie, is_same_site};
 use net::cookie_storage::CookieStorage;
 use net_traits::CookieSource;
 use servo_url::ServoUrl;
@@ -669,5 +670,384 @@ fn test_expired_cookie_does_not_evict_cookie_when_storage_is_full() {
     assert_eq!(
         storage.cookies_for_url(&url, source).as_deref(),
         Some("extra1=bar; extra2=bar; extra3=bar; extra4=bar; extra5=bar")
+    );
+}
+
+#[test]
+fn test_session_cookies_are_stripped_when_reloading_the_cookie_jar() {
+    fn site_names(storage: &CookieStorage) -> Vec<String> {
+        let mut names: Vec<String> = storage
+            .cookie_site_descriptors()
+            .into_iter()
+            .map(|descriptor| descriptor.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    let mut storage = CookieStorage::new(5);
+    let source = CookieSource::HTTP;
+    let url = ServoUrl::parse("https://example.com/").unwrap();
+    let session_only_site = ServoUrl::parse("https://example.org/").unwrap();
+
+    // `Max-Age` and `Expires` both make a cookie persistent; a cookie without either is
+    // session-only (`persistent == false`).
+    add_cookie_to_storage(&mut storage, &url, "Identify_SessionId=persisted; Max-Age=3600");
+    add_cookie_to_storage(
+        &mut storage,
+        &url,
+        "Flow=persisted; expires=Sun, 18-Apr-2126 21:06:29 GMT",
+    );
+    add_cookie_to_storage(&mut storage, &url, "esctx=session-only");
+    add_cookie_to_storage(
+        &mut storage,
+        &session_only_site,
+        "AuthenticationConnectionId=session-only",
+    );
+
+    // Round-trip through the same JSON serialization used for `cookie_jar.json`, then
+    // apply the filter `create_http_states` applies at startup.
+    let json = serde_json::to_string(&storage).unwrap();
+    let mut reloaded: CookieStorage = serde_json::from_str(&json).unwrap();
+    reloaded.retain_persistent_cookies();
+
+    // The host whose cookies were all session-only has no bucket left, so it is never reported
+    // as a site with cookies (`ListCookies` uses `cookie_site_descriptors`).
+    assert_eq!(site_names(&reloaded), vec!["example.com".to_owned()]);
+    assert_eq!(
+        reloaded.cookies_for_url(&url, source).as_deref(),
+        Some("Identify_SessionId=persisted; Flow=persisted")
+    );
+
+    // Stripping is idempotent: the persistent cookies survive a second pass.
+    reloaded.retain_persistent_cookies();
+    assert_eq!(site_names(&reloaded), vec!["example.com".to_owned()]);
+    assert_eq!(
+        reloaded.cookies_for_url(&url, source).as_deref(),
+        Some("Identify_SessionId=persisted; Flow=persisted")
+    );
+
+    // The session-only host has nothing left to send either.
+    assert_eq!(reloaded.cookies_for_url(&session_only_site, source), None);
+
+    // A jar with no cookies at all is a no-op.
+    let mut empty = CookieStorage::new(5);
+    empty.retain_persistent_cookies();
+    assert!(empty.cookie_site_descriptors().is_empty());
+    assert_eq!(empty.cookies_for_url(&url, source), None);
+}
+
+/// A retrieval made from a subresource of a document on `site`.
+fn subresource_context(site: &str) -> SameSiteContext {
+    SameSiteContext {
+        site_for_cookies: Some(site.to_owned()),
+        is_top_level_navigation: false,
+        is_safe_method: false,
+    }
+}
+
+/// A retrieval made from a cross-site iframe or other nested browsing context on `site`.
+fn nested_context(site: &str) -> SameSiteContext {
+    SameSiteContext {
+        site_for_cookies: Some(site.to_owned()),
+        is_top_level_navigation: false,
+        is_safe_method: true,
+    }
+}
+
+/// A retrieval made from a top-level navigation to `site` with a safe method.
+fn navigation_context(site: &str) -> SameSiteContext {
+    SameSiteContext {
+        site_for_cookies: Some(site.to_owned()),
+        is_top_level_navigation: true,
+        is_safe_method: true,
+    }
+}
+
+#[test]
+fn test_is_same_site() {
+    assert!(is_same_site("example.com", "example.com"));
+    assert!(is_same_site("cdn.example.com", "example.com"));
+    assert!(is_same_site("example.com", "sub.example.com"));
+    assert!(is_same_site("www.example.co.uk", "example.co.uk"));
+    assert!(is_same_site("127.0.0.1", "127.0.0.1"));
+
+    assert!(!is_same_site("example.com", "example.org"));
+    assert!(!is_same_site("example.com", "notexample.com"));
+    assert!(!is_same_site("example.co.uk", "example.com"));
+    assert!(!is_same_site("127.0.0.1", "10.0.0.1"));
+    assert!(!is_same_site("", "example.com"));
+    assert!(!is_same_site("example.com", ""));
+}
+
+#[test]
+fn test_samesite_none_requires_secure() {
+    let url = ServoUrl::parse("https://example.com/").unwrap();
+    let source = CookieSource::HTTP;
+
+    assert!(
+        ServoCookie::from_cookie_string("foo=bar; SameSite=None", &url, source).is_none(),
+        "SameSite=None without Secure should be rejected"
+    );
+
+    let cookie = ServoCookie::from_cookie_string("foo=bar; SameSite=None; Secure", &url, source)
+        .expect("SameSite=None with Secure should be accepted");
+    assert_eq!(cookie.cookie.same_site(), Some(SameSite::None));
+    assert!(cookie.cookie.secure().unwrap_or(false));
+
+    // `Strict` and `Lax` do not require `Secure`.
+    assert!(ServoCookie::from_cookie_string("foo=bar; SameSite=Strict", &url, source).is_some());
+    assert!(ServoCookie::from_cookie_string("foo=bar; SameSite=Lax", &url, source).is_some());
+}
+
+#[test]
+fn test_partitioned_requires_secure() {
+    let url = ServoUrl::parse("https://example.com/").unwrap();
+    let source = CookieSource::HTTP;
+
+    assert!(
+        ServoCookie::from_cookie_string("foo=bar; Partitioned", &url, source).is_none(),
+        "Partitioned without Secure should be rejected"
+    );
+
+    let cookie = ServoCookie::from_cookie_string("foo=bar; Partitioned; Secure", &url, source)
+        .expect("Partitioned with Secure should be accepted");
+    assert!(cookie.partitioned);
+    // The partition is recorded when the cookie is stored, not when it is parsed.
+    assert!(cookie.partition_key.is_none());
+}
+
+#[test]
+fn test_samesite_retrieval_rules() {
+    let mut storage = CookieStorage::new(5);
+    let source = CookieSource::HTTP;
+    let url = ServoUrl::parse("https://example.com/").unwrap();
+    let storing_context = subresource_context("example.com");
+
+    for cookie_str in [
+        "strict=1; SameSite=Strict",
+        "lax=1; SameSite=Lax",
+        "none=1; SameSite=None; Secure",
+        "default=1",
+    ] {
+        let cookie = ServoCookie::from_cookie_string(cookie_str, &url, source).unwrap();
+        storage.push_in_context(cookie, &url, source, &storing_context);
+    }
+
+    // Same-site request: every cookie is sent.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &subresource_context("example.com"))
+            .as_deref(),
+        Some("strict=1; lax=1; none=1; default=1")
+    );
+
+    // Cross-site subresource: only `SameSite=None; Secure` is sent.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &subresource_context("other.com"))
+            .as_deref(),
+        Some("none=1")
+    );
+
+    // Cross-site iframe: an iframe load is not a top-level navigation, so `Lax` is not sent either.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &nested_context("other.com"))
+            .as_deref(),
+        Some("none=1")
+    );
+
+    // Cross-site top-level navigation with a safe method: `Lax` and unattributed cookies are sent,
+    // `Strict` ones are not.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &navigation_context("other.com"))
+            .as_deref(),
+        Some("lax=1; none=1; default=1")
+    );
+
+    // A cross-site navigation with an unsafe method does not get the `Lax` cookies.
+    let mut unsafe_navigation = navigation_context("other.com");
+    unsafe_navigation.is_safe_method = false;
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &unsafe_navigation)
+            .as_deref(),
+        Some("none=1")
+    );
+
+    // A top-level navigation to the cookie's own site is same-site, so `Strict` cookies are sent.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &navigation_context("example.com"))
+            .as_deref(),
+        Some("strict=1; lax=1; none=1; default=1")
+    );
+}
+
+#[test]
+fn test_partitioned_cookies_are_isolated_per_top_level_site() {
+    let mut storage = CookieStorage::new(5);
+    let source = CookieSource::HTTP;
+    let url = ServoUrl::parse("https://widget.example/").unwrap();
+
+    let first = subresource_context("first.example");
+    let second = subresource_context("second.example");
+
+    // A CHIPS cookie is `SameSite=None; Secure; Partitioned`, so that it is sent in the partition
+    // it belongs to rather than being blocked by the `Lax` default.
+    let cookie = ServoCookie::from_cookie_string(
+        "session=abc; SameSite=None; Secure; Partitioned",
+        &url,
+        source,
+    )
+    .unwrap();
+    storage.push_in_context(cookie, &url, source, &first);
+
+    let cookie = ServoCookie::from_cookie_string(
+        "session=xyz; SameSite=None; Secure; Partitioned",
+        &url,
+        source,
+    )
+    .unwrap();
+    storage.push_in_context(cookie, &url, source, &second);
+
+    // Each top-level site keeps its own partitioned cookie.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &first)
+            .as_deref(),
+        Some("session=abc")
+    );
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &second)
+            .as_deref(),
+        Some("session=xyz")
+    );
+
+    // A third top-level site sees neither of them.
+    assert_eq!(
+        storage
+            .cookies_for_url_in_context(&url, source, &subresource_context("third.example"))
+            .as_deref(),
+        None
+    );
+}
+
+#[test]
+fn test_cookie_jar_deserializes_without_partition_fields() {
+    let mut storage = CookieStorage::new(5);
+    let url = ServoUrl::parse("https://example.com/").unwrap();
+    let source = CookieSource::HTTP;
+    add_cookie_to_storage(&mut storage, &url, "foo=bar");
+
+    let json = serde_json::to_string(&storage).unwrap();
+
+    // Strip the partition fields to simulate a jar written before they were introduced.
+    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let cookies_map = value
+        .get_mut("cookies_map")
+        .and_then(|cookies_map| cookies_map.as_object_mut())
+        .unwrap();
+    for cookies in cookies_map.values_mut() {
+        for cookie in cookies.as_array_mut().unwrap() {
+            let cookie = cookie.as_object_mut().unwrap();
+            cookie.remove("partitioned");
+            cookie.remove("partition_key");
+        }
+    }
+
+    let mut reloaded: CookieStorage = serde_json::from_value(value).unwrap();
+    assert_eq!(reloaded.cookies_for_url(&url, source).as_deref(), Some("foo=bar"));
+}
+
+fn store_in_context(
+    storage: &mut CookieStorage,
+    url: &ServoUrl,
+    cookie_str: &str,
+    context: &SameSiteContext,
+) {
+    let source = CookieSource::HTTP;
+    let cookie = ServoCookie::from_cookie_string(cookie_str, url, source).unwrap();
+    storage.push_in_context(cookie, url, source, context);
+}
+
+/// The `name=value` pairs a retrieval returned, sorted so that tests do not depend on the
+/// `creation_time` ordering of cookies which share a path.
+fn sent_cookies(retrieval: Option<String>) -> Vec<String> {
+    let cookie_string = retrieval.unwrap_or_default();
+    let mut cookies: Vec<String> = cookie_string.split("; ").map(str::to_owned).collect();
+    cookies.sort();
+    cookies
+}
+
+#[test]
+fn test_partitioned_and_unpartitioned_cookie_with_same_name_are_distinct() {
+    let source = CookieSource::HTTP;
+    let url = ServoUrl::parse("https://widget.example/").unwrap();
+    let here = subresource_context("first.example");
+    let other = subresource_context("second.example");
+
+    let unpartitioned = "session=unpartitioned; SameSite=None; Secure";
+    let partitioned = "session=partitioned; SameSite=None; Secure; Partitioned";
+    let delete = "session=gone; SameSite=None; Secure; Max-Age=0";
+    let both = vec!["session=partitioned", "session=unpartitioned"];
+
+    // A `Partitioned` cookie and an unpartitioned one sharing a name, domain and path are two
+    // distinct cookies, so neither may replace the other, whichever order they were set in.
+    for order in [[unpartitioned, partitioned], [partitioned, unpartitioned]] {
+        let mut storage = CookieStorage::new(5);
+        for cookie_str in order {
+            store_in_context(&mut storage, &url, cookie_str, &here);
+        }
+        let retrieval = storage.cookies_for_url_in_context(&url, source, &here);
+        assert_eq!(sent_cookies(retrieval), both);
+    }
+
+    let mut storage = CookieStorage::new(5);
+    store_in_context(&mut storage, &url, unpartitioned, &here);
+    store_in_context(&mut storage, &url, partitioned, &here);
+
+    // The unpartitioned cookie is sent from every top-level site, the partitioned one is not.
+    let retrieval = storage.cookies_for_url_in_context(&url, source, &other);
+    assert_eq!(sent_cookies(retrieval), vec!["session=unpartitioned"]);
+
+    // Deleting the unpartitioned cookie leaves the partitioned one of the same name alone.
+    store_in_context(&mut storage, &url, delete, &here);
+    let retrieval = storage.cookies_for_url_in_context(&url, source, &here);
+    assert_eq!(sent_cookies(retrieval), vec!["session=partitioned"]);
+}
+
+#[test]
+fn test_partitioned_cookie_survives_a_cookie_jar_round_trip() {
+    let mut storage = CookieStorage::new(5);
+    let url = ServoUrl::parse("https://widget.example/").unwrap();
+    let source = CookieSource::HTTP;
+    let storing_context = subresource_context("first.example");
+
+    let cookie = ServoCookie::from_cookie_string(
+        "session=abc; SameSite=None; Secure; Partitioned",
+        &url,
+        source,
+    )
+    .unwrap();
+    storage.push_in_context(cookie, &url, source, &storing_context);
+
+    let json = serde_json::to_string(&storage).unwrap();
+    let mut reloaded: CookieStorage = serde_json::from_str(&json).unwrap();
+
+    assert_eq!(
+        reloaded
+            .cookies_for_url_in_context(&url, source, &storing_context)
+            .as_deref(),
+        Some("session=abc")
+    );
+    assert_eq!(
+        reloaded
+            .cookies_for_url_in_context(&url, source, &subresource_context("second.example"))
+            .as_deref(),
+        None
     );
 }

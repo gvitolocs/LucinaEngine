@@ -1,5 +1,5 @@
 [package]
-name = "servo"
+name = "lucina-engine"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -11,7 +11,7 @@ description.workspace = true
 readme = "../../README.md"
 
 [lib]
-name = "servo"
+name = "lucina_engine"
 path = "lib.rs"
 crate-type = ["rlib"]
 
@@ -67,6 +67,8 @@ gamepad = [
 jitspew = ["script/jitspew"]
 js_backtrace = ["script/js_backtrace"]
 js_jit = ["script/js_jit"]
+# Lucinet: the JS engine is Brimstone (see components/script, feature brimstone).
+brimstone = ["script/brimstone"]
 # The `dep:` prefixes here mean that these do nothing on Android and OHOS, where these
 # dependencies aren't declared.
 media-gstreamer = ["dep:servo-media-gstreamer", "dep:gstreamer"]
@@ -220,9 +222,11 @@ hyper = { workspace = true }
 itertools = { workspace = true }
 net = { workspace = true, features = ["test-util"] }
 rustls = { workspace = true, default-features = false }
+# The fork builds rustls without aws-lc; tests install the provider Lucinet uses.
+rustls-graviola = "0.4"
 # This must always be a path dependency, we don't want to add a dependency on a
 # crates.io version of ourselves - we want to enable a feature of ourselves.
-servo = { path = ".", features = ["testbinding", "tracing"] }
+servo = { package = "lucina-engine", path = ".", features = ["testbinding", "tracing"] }
 tracing = { workspace = true }
 winit = { workspace = true }
 

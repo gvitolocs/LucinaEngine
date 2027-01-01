@@ -84,72 +84,79 @@ unsafe extern "C" fn get_own_property_descriptor(
     desc: MutableHandle<PropertyDescriptor>,
     is_none: *mut bool,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from an engine callback.
-    let mut cx = unsafe { js::context::JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from an engine callback.
+            let mut cx =
+                unsafe { js::context::JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
 
-    if id.is_symbol() {
-        if id.get().asBits_ ==
-            SymbolId(unsafe { GetWellKnownSymbol(&cx, SymbolCode::toStringTag) }).asBits_
-        {
-            rooted!(&in(cx) let mut rval = UndefinedValue());
-            "WindowProperties".to_jsval(&mut cx, rval.handle_mut());
-            set_property_descriptor(
-                unsafe { RustMutableHandle::from_raw(desc) },
-                rval.handle(),
-                JSPROP_READONLY.into(),
-                unsafe { &mut *is_none },
+            if id.is_symbol() {
+                if id.get().asBits_
+                    == SymbolId(unsafe { GetWellKnownSymbol(&cx, SymbolCode::toStringTag) }).asBits_
+                {
+                    rooted!(&in(cx) let mut rval = UndefinedValue());
+                    "WindowProperties".to_jsval(&mut cx, rval.handle_mut());
+                    set_property_descriptor(
+                        unsafe { RustMutableHandle::from_raw(desc) },
+                        rval.handle(),
+                        JSPROP_READONLY.into(),
+                        unsafe { &mut *is_none },
+                    );
+                }
+                return true;
+            }
+
+            let mut found = false;
+            let lookup_succeeded = has_property_on_prototype(
+                &mut cx,
+                unsafe { RustHandle::from_raw(proxy) },
+                unsafe { RustHandle::from_raw(id) },
+                &mut found,
             );
-        }
-        return true;
-    }
+            if !lookup_succeeded {
+                return false;
+            }
+            if found {
+                return true;
+            }
 
-    let mut found = false;
-    let lookup_succeeded = has_property_on_prototype(
-        &mut cx,
-        unsafe { RustHandle::from_raw(proxy) },
-        unsafe { RustHandle::from_raw(id) },
-        &mut found,
-    );
-    if !lookup_succeeded {
-        return false;
-    }
-    if found {
-        return true;
-    }
+            let s = if id.is_string() {
+                unsafe {
+                    DOMString::from_raw_js_string(&cx, id.to_string())
+                        .expect("Should always be able to convert because id is string")
+                }
+            } else if id.is_int() {
+                // If the property key is an integer index, convert it to a String too.
+                // For indexed access on the window object, which may shadow this, see
+                // the getOwnPropertyDescriptor trap in dom/windowproxy.rs.
+                DOMString::from(id.to_int().to_string())
+            } else if id.is_symbol() {
+                // Symbol properties were already handled above.
+                unreachable!()
+            } else {
+                unimplemented!()
+            };
+            if s.is_empty() {
+                return true;
+            }
 
-    let s = if id.is_string() {
-        unsafe {
-            DOMString::from_raw_js_string(&cx, id.to_string())
-                .expect("Should always be able to convert because id is string")
-        }
-    } else if id.is_int() {
-        // If the property key is an integer index, convert it to a String too.
-        // For indexed access on the window object, which may shadow this, see
-        // the getOwnPropertyDescriptor trap in dom/windowproxy.rs.
-        DOMString::from(id.to_int().to_string())
-    } else if id.is_symbol() {
-        // Symbol properties were already handled above.
-        unreachable!()
-    } else {
-        unimplemented!()
-    };
-    if s.is_empty() {
-        return true;
-    }
-
-    let window = Root::downcast::<Window>(unsafe { GlobalScope::from_object(proxy.get()) })
-        .expect("global is not a window");
-    if let Some(obj) = window.NamedGetter(&mut cx, s) {
-        rooted!(&in(cx) let mut rval = UndefinedValue());
-        obj.to_jsval(&mut cx, rval.handle_mut());
-        set_property_descriptor(
-            unsafe { RustMutableHandle::from_raw(desc) },
-            rval.handle(),
-            0,
-            unsafe { &mut *is_none },
-        );
-    }
-    true
+            let window = Root::downcast::<Window>(unsafe { GlobalScope::from_object(proxy.get()) })
+                .expect("global is not a window");
+            if let Some(obj) = window.NamedGetter(&mut cx, s) {
+                rooted!(&in(cx) let mut rval = UndefinedValue());
+                obj.to_jsval(&mut cx, rval.handle_mut());
+                set_property_descriptor(
+                    unsafe { RustMutableHandle::from_raw(desc) },
+                    rval.handle(),
+                    0,
+                    unsafe { &mut *is_none },
+                );
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -158,14 +165,20 @@ unsafe extern "C" fn own_property_keys(
     _proxy: HandleObject,
     props: MutableHandleIdVector,
 ) -> bool {
-    // TODO is this all we need to return? compare with gecko:
-    // https://searchfox.org/mozilla-central/rev/af78418c4b5f2c8721d1a06486cf4cf0b33e1e8d/dom/base/WindowNamedPropertiesHandler.cpp#175-232
-    // see also https://github.com/whatwg/html/issues/9068
-    unsafe {
-        rooted!(in(cx) let mut rooted = SymbolId(js::jsapi::GetWellKnownSymbol(cx, SymbolCode::toStringTag)));
-        AppendToIdVector(props, rooted.handle().into());
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // TODO is this all we need to return? compare with gecko:
+            // https://searchfox.org/mozilla-central/rev/af78418c4b5f2c8721d1a06486cf4cf0b33e1e8d/dom/base/WindowNamedPropertiesHandler.cpp#175-232
+            // see also https://github.com/whatwg/html/issues/9068
+            unsafe {
+                rooted!(in(cx) let mut rooted = SymbolId(js::jsapi::GetWellKnownSymbol(cx, SymbolCode::toStringTag)));
+                AppendToIdVector(props, rooted.handle().into());
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -176,10 +189,16 @@ unsafe extern "C" fn define_property(
     _desc: Handle<PropertyDescriptor>,
     result: *mut ObjectOpResult,
 ) -> bool {
-    unsafe {
-        (*result).code_ = JSErrNum::JSMSG_CANT_DEFINE_WINDOW_NAMED_PROPERTY as usize;
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                (*result).code_ = JSErrNum::JSMSG_CANT_DEFINE_WINDOW_NAMED_PROPERTY as usize;
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -189,10 +208,16 @@ unsafe extern "C" fn delete(
     _id: HandleId,
     result: *mut ObjectOpResult,
 ) -> bool {
-    unsafe {
-        (*result).code_ = JSErrNum::JSMSG_CANT_DELETE_WINDOW_NAMED_PROPERTY as usize;
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                (*result).code_ = JSErrNum::JSMSG_CANT_DELETE_WINDOW_NAMED_PROPERTY as usize;
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -202,11 +227,17 @@ unsafe extern "C" fn get_prototype_if_ordinary(
     is_ordinary: *mut bool,
     proto: MutableHandleObject,
 ) -> bool {
-    unsafe {
-        *is_ordinary = true;
-        proto.set(js::jsapi::GetStaticPrototype(proxy.get()));
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                *is_ordinary = true;
+                proto.set(js::jsapi::GetStaticPrototype(proxy.get()));
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -215,10 +246,16 @@ unsafe extern "C" fn prevent_extensions(
     _proxy: HandleObject,
     result: *mut ObjectOpResult,
 ) -> bool {
-    unsafe {
-        (*result).code_ = JSErrNum::JSMSG_CANT_PREVENT_EXTENSIONS as usize;
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                (*result).code_ = JSErrNum::JSMSG_CANT_PREVENT_EXTENSIONS as usize;
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -227,10 +264,16 @@ unsafe extern "C" fn is_extensible(
     _proxy: HandleObject,
     extensible: *mut bool,
 ) -> bool {
-    unsafe {
-        *extensible = true;
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                *extensible = true;
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -242,10 +285,10 @@ unsafe extern "C" fn class_name(_cx: *mut JSContext, _proxy: HandleObject) -> *c
 #[expect(unsafe_code)]
 static CLASS: JSClass = JSClass {
     name: c"WindowProperties".as_ptr(),
-    flags: JSClass_NON_NATIVE |
-        JSCLASS_IS_PROXY |
-        JSCLASS_DELAY_METADATA_BUILDER |
-        ((1 & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT), /* JSCLASS_HAS_RESERVED_SLOTS(1) */
+    flags: JSClass_NON_NATIVE
+        | JSCLASS_IS_PROXY
+        | JSCLASS_DELAY_METADATA_BUILDER
+        | ((1 & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT), /* JSCLASS_HAS_RESERVED_SLOTS(1) */
     cOps: unsafe { &ProxyClassOps },
     spec: ptr::null(),
     ext: unsafe { &ProxyClassExtension },

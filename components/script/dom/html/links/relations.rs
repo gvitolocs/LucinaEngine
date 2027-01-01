@@ -12,6 +12,7 @@ use servo_constellation_traits::{LoadData, LoadOrigin, NavigationHistoryBehavior
 use style::str::HTML_SPACE_CHARACTERS;
 
 use crate::dom::bindings::inheritance::Castable;
+use crate::dom::bindings::refcounted::Trusted;
 use crate::dom::bindings::str::DOMString;
 use crate::dom::element::referrer_policy_for_element;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
@@ -235,9 +236,9 @@ impl LinkRelations {
             Self::EXTERNAL
         } else if keyword.eq_ignore_ascii_case("help") {
             Self::HELP
-        } else if keyword.eq_ignore_ascii_case("icon") ||
-            keyword.eq_ignore_ascii_case("shortcut icon") ||
-            keyword.eq_ignore_ascii_case("apple-touch-icon")
+        } else if keyword.eq_ignore_ascii_case("icon")
+            || keyword.eq_ignore_ascii_case("shortcut icon")
+            || keyword.eq_ignore_ascii_case("apple-touch-icon")
         {
             // TODO: "apple-touch-icon" is not in the spec. Where did it come from? Do we need it?
             //       There is also "apple-touch-icon-precomposed" listed in
@@ -247,8 +248,8 @@ impl LinkRelations {
             Self::MANIFEST
         } else if keyword.eq_ignore_ascii_case("modulepreload") {
             Self::MODULE_PRELOAD
-        } else if keyword.eq_ignore_ascii_case("license") ||
-            keyword.eq_ignore_ascii_case("copyright")
+        } else if keyword.eq_ignore_ascii_case("license")
+            || keyword.eq_ignore_ascii_case("copyright")
         {
             Self::LICENSE
         } else if keyword.eq_ignore_ascii_case("next") {
@@ -332,10 +333,10 @@ pub(crate) fn valid_navigable_target_name_or_keyword(target: &DOMString) -> bool
     if valid_navigable_target_name(target) {
         return true;
     }
-    target.eq_ignore_ascii_case("_blank") ||
-        target.eq_ignore_ascii_case("_self") ||
-        target.eq_ignore_ascii_case("_parent") ||
-        target.eq_ignore_ascii_case("_top")
+    target.eq_ignore_ascii_case("_blank")
+        || target.eq_ignore_ascii_case("_self")
+        || target.eq_ignore_ascii_case("_parent")
+        || target.eq_ignore_ascii_case("_top")
 }
 
 /// <https://html.spec.whatwg.org/multipage/#get-an-element%27s-target>
@@ -344,9 +345,9 @@ pub(crate) fn get_element_target(
     target: Option<DOMString>,
 ) -> Option<DOMString> {
     assert!(
-        subject.is::<HTMLAreaElement>() ||
-            subject.is::<HTMLAnchorElement>() ||
-            subject.is::<HTMLFormElement>()
+        subject.is::<HTMLAreaElement>()
+            || subject.is::<HTMLAnchorElement>()
+            || subject.is::<HTMLFormElement>()
     );
 
     // Step 1. If target is null, then:
@@ -375,9 +376,9 @@ pub(crate) fn get_element_target(
         }
     });
     // Step 2. If target is not null, and contains an ASCII tab or newline and a U+003C (<), then set target to "_blank".
-    if let Some(ref target) = target &&
-        target.contains_tab_or_newline() &&
-        target.contains("\u{003C}")
+    if let Some(ref target) = target
+        && target.contains_tab_or_newline()
+        && target.contains("\u{003C}")
     {
         return Some(DOMString::from_static("_blank"));
     }
@@ -487,12 +488,27 @@ pub(crate) fn follow_hyperlink(
         // Step 13: Navigate targetNavigable to urlString using subject's node document,
         //          with referrerPolicy set to referrerPolicy, userInvolvement set to
         //          userInvolvement, and sourceElement set to subject.
+        // <https://html.spec.whatwg.org/multipage/#downloading-hyperlinks>: like Chromium, honour
+        // `download` only where the page could read the response anyway (same origin, `blob:` or
+        // `data:`); a cross-origin link navigates and its `Content-Disposition` decides.
+        let download_attribute =
+            if subject.is::<HTMLAreaElement>() || subject.is::<HTMLAnchorElement>() {
+                subject
+                    .get_attribute_string_value(&local_name!("download"))
+                    .filter(|_| {
+                        matches!(url.scheme(), "blob" | "data")
+                            || url.origin() == *document.origin().immutable()
+                    })
+            } else {
+                None
+            };
+
         let secure = target_window.as_global_scope().is_secure_context();
         let upgrade_insecure_navigations_set = window
             .as_global_scope()
             .upgrade_insecure_navigations_set()
             .clone();
-        let load_data = LoadData::new(
+        let mut load_data = LoadData::new(
             LoadOrigin::Script(document.origin().snapshot()),
             url,
             document.about_base_url(),
@@ -505,7 +521,16 @@ pub(crate) fn follow_hyperlink(
             document.has_trustworthy_ancestor_origin(),
             document.creation_sandboxing_flag_set_considering_parent_iframe(),
         );
-        debug!("following hyperlink to {}", load_data.url);
-        navigate(cx, target_window, history_handling, false, load_data);
+        load_data.download_attribute = download_attribute;
+        let target = Trusted::new(target_window);
+        let task = task!(navigate_follow_hyperlink: move |cx| {
+            debug!("following hyperlink to {}", load_data.url);
+            navigate(cx, &target.root(), history_handling, false, load_data);
+        });
+        target_document
+            .owner_global()
+            .task_manager()
+            .dom_manipulation_task_source()
+            .queue(task);
     };
 }

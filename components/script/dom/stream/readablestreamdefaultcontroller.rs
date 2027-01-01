@@ -651,7 +651,9 @@ impl ReadableStreamDefaultController {
                     Err(error) => {
                         // If result is an abrupt completion,
                         rooted!(&in(cx) let mut rval = UndefinedValue());
-                        unsafe { assert!(JS_GetPendingException(cx, rval.handle_mut())) };
+                        // LucinaNet (LN-C051): a refused call leaves nothing pending; see the same
+                        // tolerance below, where the stream is errored with an undefined value.
+                        let _ = unsafe { JS_GetPendingException(cx, rval.handle_mut()) };
 
                         // Perform ! ReadableStreamDefaultControllerError(controller, result.[[Value]]).
                         self.error(cx, rval.handle());
@@ -684,7 +686,9 @@ impl ReadableStreamDefaultController {
                     // Then, get a handle to the JS val for the exception,
                     // and use that to error the stream.
                     rooted!(&in(cx) let mut rval = UndefinedValue());
-                    unsafe { assert!(JS_GetPendingException(cx, rval.handle_mut())) };
+                    // LucinaNet (LN-C051): on a poisoned engine `throw_dom_exception` above set
+                    // nothing pending, so `rval` stays undefined and the stream is errored with it.
+                    let _ = unsafe { JS_GetPendingException(cx, rval.handle_mut()) };
 
                     // Perform ! ReadableStreamDefaultControllerError(controller, enqueueResult.[[Value]]).
                     self.error(cx, rval.handle());

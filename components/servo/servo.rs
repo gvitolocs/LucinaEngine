@@ -83,7 +83,7 @@ use servo_constellation::{
 };
 #[cfg(feature = "multiprocess")]
 use servo_constellation::{FromScriptLogger, NewScriptEventLoopProcessInfo};
-use servo_constellation_traits::EmbedderToConstellationMessage;
+use servo_constellation_traits::{EmbedderToConstellationMessage, MemoryPressureLevel};
 #[cfg(feature = "multiprocess")]
 use servo_constellation_traits::ScriptToConstellationSender;
 use servo_geometry::{
@@ -100,11 +100,13 @@ use style::global_style_data::StyleThreadPool;
 use webxr::WebXrRegistry;
 
 use crate::clipboard_delegate::StringRequest;
+use crate::find_scroll::FindScrollRequests;
 #[cfg(feature = "gamepad")]
 use crate::gamepad_delegate::{GamepadHapticEffectRequest, GamepadHapticEffectRequestType};
 use crate::geolocation_delegate::{PositionRequest, PositionWatch};
 use crate::javascript_evaluator::JavaScriptEvaluator;
 use crate::network_manager::NetworkManager;
+use crate::page_text::PageTextRequests;
 use crate::proxies::ConstellationProxy;
 use crate::responders::ServoErrorChannel;
 use crate::servo_delegate::{DefaultServoDelegate, ServoDelegate, ServoError};
@@ -175,6 +177,23 @@ mod media_platform {
     use super::ServoMedia;
     pub fn init() {
         ServoMedia::init::<servo_media_dummy::DummyBackend>();
+    }
+}
+
+static EMBEDDER_MEDIA_BACKEND: std::sync::OnceLock<fn() -> Box<dyn servo_media::Backend>> =
+    std::sync::OnceLock::new();
+
+/// LucinaNet: a media backend of the embedder's own, used in place of GStreamer or the dummy
+/// backend. Call it before the first [`Servo`] is built; it returns `false` if a backend was
+/// set already.
+pub fn set_media_backend(factory: fn() -> Box<dyn servo_media::Backend>) -> bool {
+    EMBEDDER_MEDIA_BACKEND.set(factory).is_ok()
+}
+
+fn init_media() {
+    match EMBEDDER_MEDIA_BACKEND.get() {
+        Some(factory) => ServoMedia::init_with_backend(*factory),
+        None => media_platform::init(),
     }
 }
 
@@ -265,6 +284,10 @@ struct ServoInner {
     /// A struct that tracks ongoing JavaScript evaluations and is responsible for
     /// calling the callback when the evaluation is complete.
     javascript_evaluator: Rc<RefCell<JavaScriptEvaluator>>,
+    /// Tracks the page text requests (find bar) that are out in the engine.
+    page_text_requests: Rc<RefCell<PageTextRequests>>,
+    /// Tracks the scroll-to-find-match requests that are out in the engine.
+    find_scroll_requests: Rc<RefCell<FindScrollRequests>>,
     /// Tracks whether we are in the process of shutting down, or have shut down.
     /// This is shared with `WebView`s and the `ServoRenderer`.
     shutdown_state: Rc<Cell<ShutdownState>>,
@@ -812,9 +835,7 @@ impl ServoInner {
                         return DeviceIndependentIntRect::default();
                     };
                     let hidpi_scale_factor = webview.hidpi_scale_factor();
-                    let Some(screen_geometry) = webview.delegate().screen_geometry(webview) else {
-                        return DeviceIndependentIntRect::default();
-                    };
+                    let screen_geometry = webview.screen_geometry_or_viewport();
 
                     convert_rect_to_css_pixel(screen_geometry.window_rect, hidpi_scale_factor)
                 };
@@ -829,9 +850,7 @@ impl ServoInner {
                         return ScreenMetrics::default();
                     };
                     let hidpi_scale_factor = webview.hidpi_scale_factor();
-                    let Some(screen_geometry) = webview.delegate().screen_geometry(webview) else {
-                        return ScreenMetrics::default();
-                    };
+                    let screen_geometry = webview.screen_geometry_or_viewport();
 
                     ScreenMetrics {
                         screen_size: convert_size_to_css_pixel(
@@ -851,6 +870,27 @@ impl ServoInner {
             EmbedderMsg::AccessibilityTreeUpdate(webview_id, tree_update, epoch) => {
                 if let Some(webview) = self.get_webview_handle(webview_id) {
                     webview.process_accessibility_tree_update(tree_update, epoch);
+                }
+            },
+            EmbedderMsg::NotifyDownloadStarted(webview_id, id, file_name, total, cancel) => {
+                match self.get_webview_handle(webview_id) {
+                    Some(webview) => webview.download_started(id, file_name, total, cancel),
+                    // Nobody is left to show or cancel it, so do not let it write a file nobody asked for.
+                    None => {
+                        let _ = cancel.send(());
+                    },
+                }
+            },
+            EmbedderMsg::NotifyDownloadProgress(webview_id, id, received, total) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview
+                        .delegate()
+                        .notify_download_progress(webview, id, received, total);
+                }
+            },
+            EmbedderMsg::NotifyDownloadFinished(webview_id, id, result) => {
+                if let Some(webview) = self.get_webview_handle(webview_id) {
+                    webview.download_finished(id, result);
                 }
             },
         }
@@ -888,6 +928,26 @@ impl ServoInner {
                 self.javascript_evaluator
                     .borrow_mut()
                     .finish_evaluation(evaluation_id, result);
+            },
+            ConstellationToEmbedderMsg::FinishPageText(page_text_id, page_text) => {
+                // Take the callback out first: it runs with no borrow held.
+                let callback = self
+                    .page_text_requests
+                    .borrow_mut()
+                    .take_callback(page_text_id);
+                if let Some(callback) = callback {
+                    callback(page_text);
+                }
+            },
+            ConstellationToEmbedderMsg::FinishFindScroll(find_scroll_id, ack) => {
+                // Take the callback out first: it runs with no borrow held.
+                let callback = self
+                    .find_scroll_requests
+                    .borrow_mut()
+                    .take_callback(find_scroll_id);
+                if let Some(callback) = callback {
+                    callback(ack);
+                }
             },
             ConstellationToEmbedderMsg::InputEventsHandled(webview_id, event_outcomes) => {
                 let webview = self.get_webview_handle(webview_id);
@@ -1009,7 +1069,7 @@ impl Servo {
         );
 
         if !opts.multiprocess {
-            media_platform::init();
+            init_media();
         }
 
         // Reserving a namespace to create WebViewId.
@@ -1129,6 +1189,12 @@ impl Servo {
             javascript_evaluator: Rc::new(RefCell::new(JavaScriptEvaluator::new(
                 constellation_proxy.clone(),
             ))),
+            page_text_requests: Rc::new(RefCell::new(PageTextRequests::new(
+                constellation_proxy.clone(),
+            ))),
+            find_scroll_requests: Rc::new(RefCell::new(FindScrollRequests::new(
+                constellation_proxy.clone(),
+            ))),
             constellation_proxy,
             embedder_receiver,
             net_embedder_receiver,
@@ -1185,10 +1251,45 @@ impl Servo {
             .send(EmbedderToConstellationMessage::CreateMemoryReport(snd));
     }
 
+    /// Tells Servo that the embedder is short on memory and wants some back now, instead of at the
+    /// next navigation or by the operating system killing the process. This is LucinaNet's
+    /// counterpart of Chromium's `MemoryPressureListener`.
+    ///
+    /// The HTTP cache this `Servo` owns shrinks before the message is even sent, but not the same
+    /// way at each level. [`MemoryPressureLevel::Critical`] goes through
+    /// [`NetworkManager::clear_cache`], which empties the cache synchronously: it blocks until the
+    /// networking thread has answered. [`MemoryPressureLevel::Moderate`] only asks
+    /// [`NetworkManager::evict_idle_cache`] to give the public cache's memory back, and the
+    /// networking thread does that when it gets to it.
+    ///
+    /// Everything the engine owns but does not hold a thread for — the session histories of every
+    /// [`WebView`], and so the documents in them — is reclaimed by the Constellation, and every
+    /// `ScriptThread` collects on the way.
+    ///
+    /// The reclaiming happens on the Constellation's turn through the event loop, so spin it
+    /// after calling this to actually get the memory back.
+    pub fn notify_memory_pressure(&self, level: MemoryPressureLevel) {
+        match level {
+            MemoryPressureLevel::Moderate => self.network_manager().evict_idle_cache(),
+            MemoryPressureLevel::Critical => self.network_manager().clear_cache(),
+        }
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::NotifyMemoryPressure(level));
+    }
+
     pub fn execute_webdriver_command(&self, command: WebDriverCommandMsg) {
         self.0
             .constellation_proxy
             .send(EmbedderToConstellationMessage::WebDriverCommand(command));
+    }
+
+    /// Sets the state that `navigator.webdriver` reports for an embedder remote-controlled by
+    /// something other than this engine's own WebDriver server. A live session keeps it true.
+    pub fn set_webdriver_active(&self, active: bool) {
+        self.0
+            .constellation_proxy
+            .send(EmbedderToConstellationMessage::SetWebDriverActive(active));
     }
 
     pub fn set_preference(&self, name: &str, value: PrefValue) {
@@ -1242,6 +1343,14 @@ impl Servo {
 
     pub(crate) fn javascript_evaluator_mut<'a>(&'a self) -> RefMut<'a, JavaScriptEvaluator> {
         self.0.javascript_evaluator.borrow_mut()
+    }
+
+    pub(crate) fn page_text_requests_mut<'a>(&'a self) -> RefMut<'a, PageTextRequests> {
+        self.0.page_text_requests.borrow_mut()
+    }
+
+    pub(crate) fn find_scroll_requests_mut<'a>(&'a self) -> RefMut<'a, FindScrollRequests> {
+        self.0.find_scroll_requests.borrow_mut()
     }
 
     pub(crate) fn add_pending_handled_input_event(&self, residue_event: PendingHandledInputEvent) {
@@ -1448,7 +1557,7 @@ pub fn run_content_process(token: String) {
 
     match unprivileged_content {
         UnprivilegedContent::ScriptEventLoop(new_event_loop_info) => {
-            media_platform::init();
+            init_media();
 
             set_logger(
                 new_event_loop_info

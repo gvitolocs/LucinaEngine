@@ -6,7 +6,7 @@
 
 use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display};
-use std::sync::{LazyLock, OnceLock};
+use std::sync::OnceLock;
 use std::thread::{self, JoinHandle};
 
 use bytes::Bytes;
@@ -24,11 +24,9 @@ use parking_lot::RwLock;
 use pixels::CorsStatus;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use profile_traits::mem::ReportsChan;
-use rand::{Rng, rng};
 use request::RequestId;
 use rustc_hash::FxHashMap;
 use rustls::{CipherSuite, NamedGroup, ProtocolVersion};
-use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use serde_with::{FromInto, serde_as};
 use servo_base::generic_channel::{
@@ -53,6 +51,7 @@ use crate::request::{Request, RequestBuilder};
 use crate::response::{Response, ResponseInit};
 
 pub mod blob_url_store;
+pub mod download;
 pub mod fetch;
 pub mod filemanager_thread;
 pub mod http_status;
@@ -64,6 +63,7 @@ pub mod quality;
 pub mod request;
 pub(crate) mod resource_fetch_timing;
 pub mod response;
+pub mod ua_client_hints;
 pub use resource_fetch_timing::{
     RedirectEndValue, RedirectStartValue, ResourceAttribute, ResourceFetchTiming,
     ResourceFetchTimingContainer, ResourceTimeValue, ResourceTimingType,
@@ -278,12 +278,12 @@ pub enum FetchResponseMsg {
 impl FetchResponseMsg {
     pub fn request_id(&self) -> RequestId {
         match self {
-            FetchResponseMsg::ProcessRequestBody(id) |
-            FetchResponseMsg::ProcessResponse(id, ..) |
-            FetchResponseMsg::ProcessResponseChunk(id, ..) |
-            FetchResponseMsg::ProcessResponseEOF(id, ..) |
-            FetchResponseMsg::ProcessCspViolations(id, ..) |
-            FetchResponseMsg::ProcessContentLength(id, _) => *id,
+            FetchResponseMsg::ProcessRequestBody(id)
+            | FetchResponseMsg::ProcessResponse(id, ..)
+            | FetchResponseMsg::ProcessResponseChunk(id, ..)
+            | FetchResponseMsg::ProcessResponseEOF(id, ..)
+            | FetchResponseMsg::ProcessCspViolations(id, ..)
+            | FetchResponseMsg::ProcessContentLength(id, _) => *id,
         }
     }
 }
@@ -435,6 +435,12 @@ pub enum TlsSecurityState {
     Broken,
     /// The connection used to fetch this resource was secure.
     Secure,
+    /// The certificate of this connection did not verify on its own: a certificate exception for this
+    /// host, port and certificate is what let the handshake through (RFC 9110 section 4.3.4 asks the
+    /// client to verify the server's identity, and here that check was overridden for this one server).
+    /// A state of its own, so an embedder never reads an exception as a verified certificate.
+    #[serde(rename = "secure-with-exception")]
+    SecureWithCertificateException,
 }
 
 impl Display for TlsSecurityState {
@@ -444,9 +450,21 @@ impl Display for TlsSecurityState {
             TlsSecurityState::Weak => "weak",
             TlsSecurityState::Broken => "broken",
             TlsSecurityState::Secure => "secure",
+            TlsSecurityState::SecureWithCertificateException => "secure-with-exception",
         };
         f.write_str(text)
     }
+}
+
+/// Prepare text for an HTML document the engine wrote. An error page substitutes in text that came from
+/// outside it: a TLS error string, a URL, a panic message. None of it may open a tag of its own or close
+/// one the page opened. `&` is replaced first, so the escapes added here are not escaped again.
+pub fn escape_for_html(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
 }
 
 #[serde_as]
@@ -511,7 +529,7 @@ impl std::fmt::Debug for ServoNamedGroup {
 
 #[derive(Clone, Debug, Default, Deserialize, MallocSizeOf, PartialEq, Serialize)]
 pub struct TlsSecurityInfo {
-    // "insecure", "weak", "broken", "secure".
+    // "insecure", "weak", "broken", "secure", "secure-with-exception".
     #[serde(default)]
     pub state: TlsSecurityState,
     // Reasons explaining why the negotiated parameters are considered weak.
@@ -733,6 +751,12 @@ impl ResourceThreads {
             .core_thread
             .send(CoreResourceMsg::StoreCacheToDisk(sender));
     }
+
+    /// Ask the networking thread to give the memory its cache holds back. Does not wait, because
+    /// nothing needs to know when the responses have been written or dropped.
+    pub fn evict_idle_cache(&self) {
+        let _ = self.core_thread.send(CoreResourceMsg::EvictIdleCache);
+    }
 }
 
 impl GenericSend<CoreResourceMsg> for ResourceThreads {
@@ -792,6 +816,10 @@ pub enum FetchChannels {
 
 #[derive(Debug, Deserialize, Serialize)]
 pub enum CoreResourceMsg {
+    /// LucinaNet: `<link rel=preconnect>`: open a connection to the URL's origin now.
+    Preconnect(ServoUrl),
+    /// LucinaNet: `<link rel=dns-prefetch>`: resolve the URL's host now.
+    DnsPrefetch(ServoUrl),
     Fetch(RequestBuilder, FetchChannels),
     Cancel(Vec<RequestId>),
     /// Initiate a fetch in response to processing a redirection
@@ -878,6 +906,9 @@ pub enum CoreResourceMsg {
     RevokeTokenForFile(BlobTokenRevocationRequest),
     RefreshTokenForFile(BlobTokenRefreshRequest),
     StoreCacheToDisk(GenericSender<()>),
+    /// Give the memory the network cache holds back: its responses move onto disk when there is a
+    /// disk to move them to, and are dropped when there is not.
+    EvictIdleCache,
 }
 
 #[derive(Debug, Deserialize, MallocSizeOf, Serialize)]
@@ -1289,7 +1320,9 @@ pub struct CookieAsyncResponse {
 #[derive(Clone, Deserialize, Eq, MallocSizeOf, PartialEq, Serialize)]
 pub enum NetworkError {
     LoadCancelled,
-    /// SSL validation error, to be converted to Resource::BadCertHTML in the HTML parser.
+    /// SSL validation error, to be converted to Resource::BadCertHTML in the HTML parser. The bytes
+    /// name the failure the network layer recorded for this host and port; they are not a certificate,
+    /// and the error document cannot turn them into anything by itself.
     SslValidation(String, Vec<u8>),
     /// Crash error, to be converted to Resource::Crash in the HTML parser.
     Crash(String),
@@ -1378,27 +1411,27 @@ impl NetworkError {
     pub fn is_permanent_failure(&self) -> bool {
         matches!(
             self,
-            NetworkError::ContentSecurityPolicy |
-                NetworkError::MixedContent |
-                NetworkError::SubresourceIntegrity |
-                NetworkError::Nosniff |
-                NetworkError::InvalidPort |
-                NetworkError::CorsGeneral |
-                NetworkError::CrossOriginResponse |
-                NetworkError::CorsCredentials |
-                NetworkError::CorsAllowMethods |
-                NetworkError::CorsAllowHeaders |
-                NetworkError::CorsMethod |
-                NetworkError::CorsAuthorization |
-                NetworkError::CorsHeaders |
-                NetworkError::UnsupportedScheme
+            NetworkError::ContentSecurityPolicy
+                | NetworkError::MixedContent
+                | NetworkError::SubresourceIntegrity
+                | NetworkError::Nosniff
+                | NetworkError::InvalidPort
+                | NetworkError::CorsGeneral
+                | NetworkError::CrossOriginResponse
+                | NetworkError::CorsCredentials
+                | NetworkError::CorsAllowMethods
+                | NetworkError::CorsAllowHeaders
+                | NetworkError::CorsMethod
+                | NetworkError::CorsAuthorization
+                | NetworkError::CorsHeaders
+                | NetworkError::UnsupportedScheme
         )
     }
 
-    pub fn from_hyper_error(error: &HyperError, certificate: Option<CertificateDer>) -> Self {
+    pub fn from_hyper_error(error: &HyperError, failure_token: Option<Vec<u8>>) -> Self {
         let error_string = error.to_string();
-        match certificate {
-            Some(certificate) => NetworkError::SslValidation(error_string, certificate.to_vec()),
+        match failure_token {
+            Some(token) => NetworkError::SslValidation(error_string, token),
             _ => NetworkError::HttpError(error_string),
         }
     }
@@ -1428,8 +1461,8 @@ pub fn trim_http_whitespace(mut slice: &[u8]) -> &[u8] {
 
 /// Returns true if a given string has a given suffix with case-insensitive match.
 pub fn ends_with_ignore_ascii_case(string: &str, suffix: &str) -> bool {
-    string.len() >= suffix.len() &&
-        string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+    string.len() >= suffix.len()
+        && string.as_bytes()[string.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
 }
 
 /// Returns the cached current system locale, or en-US by default.
@@ -1462,4 +1495,40 @@ pub fn set_default_accept_language(headers: &mut HeaderMap) {
     headers.insert(header::ACCEPT_LANGUAGE, get_current_locale().1.clone());
 }
 
-pub static PRIVILEGED_SECRET: LazyLock<u32> = LazyLock::new(|| rng().next_u32());
+#[cfg(test)]
+mod escape_tests {
+    use super::escape_for_html;
+
+    #[test]
+    fn text_substituted_into_an_error_page_cannot_open_a_tag() {
+        // A TLS error string names a server and carries angle brackets, and the debug form of a
+        // NetworkError carries a URL, which a server can influence.
+        assert_eq!(
+            escape_for_html("</div><script>alert(1)</script>"),
+            "&lt;/div&gt;&lt;script&gt;alert(1)&lt;/script&gt;"
+        );
+        assert_eq!(
+            escape_for_html("<b id=\"x\">"),
+            "&lt;b id=&quot;x&quot;&gt;"
+        );
+        assert_eq!(escape_for_html("it's"), "it&#39;s");
+    }
+
+    #[test]
+    fn an_escape_that_arrives_stays_an_escape() {
+        // `&` is replaced first, so text that already looks like an entity is still shown as that text
+        // and a real `<` still shows as `<`: neither one becomes markup in the page.
+        assert_eq!(escape_for_html("&lt;"), "&amp;lt;");
+        assert_eq!(escape_for_html("<"), "&lt;");
+        assert_eq!(escape_for_html("&amp;"), "&amp;amp;");
+    }
+
+    #[test]
+    fn a_failure_token_is_not_changed_by_escaping() {
+        // The page hands the token back, so escaping has to leave it as it was. 16 bytes written as two
+        // hex characters each, which is the shape `connector::mint_failure_token` makes.
+        let token = "0123456789abcdef0123456789abcdef";
+        assert_eq!(escape_for_html(token), token);
+        assert_eq!(escape_for_html(""), "");
+    }
+}

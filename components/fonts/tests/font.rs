@@ -132,3 +132,68 @@ fn test_font_can_do_fast_shaping() {
     assert!(!dejavu_sans.can_do_fast_shaping("WAVE", &shaping_options));
     assert!(!dejavu_sans_fast_shapeable.can_do_fast_shaping("WAVE", &shaping_options));
 }
+
+fn dejavu_sans_path() -> PathBuf {
+    [
+        env!("CARGO_MANIFEST_DIR"),
+        "tests",
+        "support",
+        "dejavu-fonts-ttf-2.37",
+        "ttf",
+        "DejaVuSans.ttf",
+    ]
+    .iter()
+    .collect()
+}
+
+fn latin_shaping_options() -> ShapingOptions {
+    ShapingOptions {
+        letter_spacing: Au::zero(),
+        word_spacing: Au::zero(),
+        script: Script::Latin,
+        language: Language::UNKNOWN,
+        flags: ShapingFlags::empty(),
+        ligatures: FontVariantLigatures::NORMAL,
+        numeric: FontVariantNumeric::NORMAL,
+        east_asian: FontVariantEastAsian::NORMAL,
+        feature_settings: FontFeatureSettings::normal(),
+        position: FontVariantPosition::Normal,
+        alternates: Default::default(),
+    }
+}
+
+fn advances(font: &Font, text: &str) -> Vec<Au> {
+    let shaped = font.shape_text(text, &latin_shaping_options());
+    shaped.glyphs().map(|glyph| glyph.advance()).collect()
+}
+
+/// Makes a font, makes it build its shaper, and moves it out of this frame.
+fn font_with_shaper() -> Font {
+    let font = make_font(dejavu_sans_path());
+    let _ = font.baseline();
+    assert!(!font.can_do_fast_shaping("WAVE", &latin_shaping_options()));
+    let _ = advances(&font, "WAVE");
+    font
+}
+
+/// The shaper must not keep the address of the `Font` it was built for: a `Font` is a value
+/// that can move after its shaper exists.
+#[test]
+fn test_font_shapes_after_it_moved() {
+    let moved = Box::new(font_with_shaper());
+    let fresh = make_font(dejavu_sans_path());
+
+    let baselines = |font: &Font| {
+        font.baseline().map(|baseline| {
+            (
+                baseline.ideographic_baseline,
+                baseline.alphabetic_baseline,
+                baseline.hanging_baseline,
+            )
+        })
+    };
+    assert_eq!(baselines(&moved), baselines(&fresh));
+    // Not shaped before the move, so this is not served from the shaped text cache.
+    assert_eq!(advances(&moved, "AVATAR"), advances(&fresh, "AVATAR"));
+    assert!(!advances(&moved, "AVATAR").is_empty());
+}

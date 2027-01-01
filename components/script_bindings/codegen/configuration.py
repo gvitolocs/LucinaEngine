@@ -334,6 +334,8 @@ class Descriptor(DescriptorProvider):
             'NamedSetter': None,
             'NamedDeleter': None,
             'Stringifier': None,
+            # The `legacycaller` member, which gives the interface object a [[Call]].
+            'LegacyCaller': None,
         }
 
         self.hasDefaultToJSON = False
@@ -373,6 +375,8 @@ class Descriptor(DescriptorProvider):
                         addIndexedOrNamedOperation('Setter', m)
                     if m.isDeleter():
                         addIndexedOrNamedOperation('Deleter', m)
+                    if m.isLegacycaller():
+                        addOperation('LegacyCaller', m)
 
                 iface = iface.parent
                 if iface:

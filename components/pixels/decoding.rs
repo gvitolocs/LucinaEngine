@@ -15,8 +15,9 @@ use image::{
 };
 use log::debug;
 
+use crate::avif::AvifDecoder;
 use crate::{
-    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat,
+    CorsStatus, ImageFrame, ImageMetadata, PixelFormat, RasterImage, Repeat, rgba8_is_opaque,
     rgba8_premultiply_inplace,
 };
 
@@ -28,6 +29,7 @@ enum GenericImageDecoder<'a> {
     Jpeg(Box<jpeg::JpegDecoder<Cursor<&'a [u8]>>>),
     Bmp(Box<bmp::BmpDecoder<Cursor<&'a [u8]>>>),
     Ico(Box<ico::IcoDecoder<Cursor<&'a [u8]>>>),
+    Avif(Box<AvifDecoder>),
 }
 
 impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
@@ -40,6 +42,7 @@ impl<'a> std::fmt::Debug for GenericImageDecoder<'a> {
             Self::Jpeg(_) => f.debug_tuple("Jpeg").finish(),
             Self::Bmp(_) => f.debug_tuple("Bmp").finish(),
             Self::Ico(_) => f.debug_tuple("Ico").finish(),
+            Self::Avif(_) => f.debug_tuple("Avif").finish(),
         }
     }
 }
@@ -58,6 +61,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.dimensions(),
             GenericImageDecoder::Bmp(d) => d.dimensions(),
             GenericImageDecoder::Ico(d) => d.dimensions(),
+            GenericImageDecoder::Avif(d) => d.dimensions(),
         }
     }
 
@@ -72,6 +76,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.color_type(),
             GenericImageDecoder::Bmp(d) => d.color_type(),
             GenericImageDecoder::Ico(d) => d.color_type(),
+            GenericImageDecoder::Avif(d) => d.color_type(),
         }
     }
 
@@ -89,6 +94,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.read_image(buf),
             GenericImageDecoder::Bmp(d) => d.read_image(buf),
             GenericImageDecoder::Ico(d) => d.read_image(buf),
+            GenericImageDecoder::Avif(d) => d.read_image(buf),
         }
     }
 
@@ -103,6 +109,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Bmp(d) => d.read_image_boxed(buf),
             GenericImageDecoder::Ico(d) => d.read_image_boxed(buf),
+            GenericImageDecoder::Avif(d) => d.read_image_boxed(buf),
         }
     }
 
@@ -117,6 +124,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.icc_profile(),
             GenericImageDecoder::Bmp(d) => d.icc_profile(),
             GenericImageDecoder::Ico(d) => d.icc_profile(),
+            GenericImageDecoder::Avif(d) => d.icc_profile(),
         }
     }
 
@@ -131,6 +139,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.exif_metadata(),
             GenericImageDecoder::Bmp(d) => d.exif_metadata(),
             GenericImageDecoder::Ico(d) => d.exif_metadata(),
+            GenericImageDecoder::Avif(d) => d.exif_metadata(),
         }
     }
 
@@ -145,6 +154,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.xmp_metadata(),
             GenericImageDecoder::Bmp(d) => d.xmp_metadata(),
             GenericImageDecoder::Ico(d) => d.xmp_metadata(),
+            GenericImageDecoder::Avif(d) => d.xmp_metadata(),
         }
     }
 
@@ -159,6 +169,7 @@ impl<'a> image::ImageDecoder for GenericImageDecoder<'a> {
             GenericImageDecoder::Jpeg(d) => d.iptc_metadata(),
             GenericImageDecoder::Bmp(d) => d.iptc_metadata(),
             GenericImageDecoder::Ico(d) => d.iptc_metadata(),
+            GenericImageDecoder::Avif(d) => d.iptc_metadata(),
         }
     }
 }
@@ -170,6 +181,7 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
             GenericImageDecoder::Apng(decoder) => decoder.into_frames(),
             GenericImageDecoder::Gif(decoder) => decoder.into_frames(),
             GenericImageDecoder::Webp(decoder) => decoder.into_frames(),
+            GenericImageDecoder::Avif(decoder) => decoder.into_frames(),
             _ => unreachable!("Should never decode these images with animated decoder"),
         }
     }
@@ -179,6 +191,7 @@ impl<'a> AnimationDecoder<'a> for GenericImageDecoder<'a> {
             GenericImageDecoder::Apng(decoder) => decoder.loop_count(),
             GenericImageDecoder::Gif(decoder) => decoder.loop_count(),
             GenericImageDecoder::Webp(decoder) => decoder.loop_count(),
+            GenericImageDecoder::Avif(_) => LoopCount::Infinite,
             _ => unreachable!("Should never decode these images with animated decoder"),
         }
     }
@@ -195,6 +208,12 @@ pub(crate) trait ServoImageDecoder<'a>: Sized + std::fmt::Debug {
     /// Create a decoder for a `format` from a `buffer`.
     fn make_decoder(format: ImageFormat, buffer: &'a [u8]) -> ImageResult<Self>;
     fn is_animated(&self) -> bool;
+    /// Whether the decoder's alpha channel is already premultiplied into its
+    /// color, which is the form `RasterImage` stores. Every codec here except
+    /// AVIF decodes to straight alpha, so the default is to premultiply.
+    fn alpha_is_associated(&self) -> bool {
+        false
+    }
     /// Return the created decoder in `impl ImageDecoder`
     fn decoder(self) -> impl ImageDecoder;
     /// Return the created decoder in `impl AnimationDecoder` if animated.
@@ -224,6 +243,7 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
             },
             ImageFormat::Bmp => GenericImageDecoder::Bmp(Box::new(bmp::BmpDecoder::new(reader)?)),
             ImageFormat::Ico => GenericImageDecoder::Ico(Box::new(ico::IcoDecoder::new(reader)?)),
+            ImageFormat::Avif => GenericImageDecoder::Avif(Box::new(AvifDecoder::new(buffer)?)),
             _ => {
                 return Err(ImageError::Unsupported(
                     ImageFormatHint::Exact(format).into(),
@@ -237,10 +257,18 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
         match &self.decoder {
             GenericImageDecoder::Apng(_) | GenericImageDecoder::Gif(_) => true,
             GenericImageDecoder::Webp(decoder) => decoder.has_animation(),
-            GenericImageDecoder::Png(_) |
-            GenericImageDecoder::Jpeg(_) |
-            GenericImageDecoder::Bmp(_) |
-            GenericImageDecoder::Ico(_) => false,
+            GenericImageDecoder::Avif(decoder) => decoder.is_animated(),
+            GenericImageDecoder::Png(_)
+            | GenericImageDecoder::Jpeg(_)
+            | GenericImageDecoder::Bmp(_)
+            | GenericImageDecoder::Ico(_) => false,
+        }
+    }
+
+    fn alpha_is_associated(&self) -> bool {
+        match &self.decoder {
+            GenericImageDecoder::Avif(decoder) => decoder.alpha_is_associated(),
+            _ => false,
         }
     }
 
@@ -256,6 +284,7 @@ impl<'a> ServoImageDecoder<'a> for DefaultImageDecoder<'a> {
 pub(crate) fn decode_static_image(
     cors_status: CorsStatus,
     mut image_decoder: impl ImageDecoder,
+    alpha_is_associated: bool,
 ) -> Option<RasterImage> {
     let orientation = image_decoder.orientation();
 
@@ -275,7 +304,14 @@ pub(crate) fn decode_static_image(
     // Store pre-multiplied data as that prevents having to do conversions of the data at later
     // times. This does cause an issue with some canvas APIs. See:
     // https://github.com/servo/servo/issues/40257
-    let is_opaque = !has_alpha || rgba8_premultiply_inplace(&mut rgba);
+    let is_opaque = if !has_alpha {
+        true
+    } else if alpha_is_associated {
+        // The codec already premultiplied, so multiplying again would darken the image.
+        rgba8_is_opaque(&rgba)
+    } else {
+        rgba8_premultiply_inplace(&mut rgba)
+    };
 
     let frame = ImageFrame {
         delay: None,
@@ -302,6 +338,7 @@ pub(crate) fn decode_static_image(
 pub(crate) fn decode_animated_image<'a, T>(
     cors_status: CorsStatus,
     animated_image_decoder: T,
+    alpha_is_associated: bool,
 ) -> Option<RasterImage>
 where
     T: AnimationDecoder<'a>,
@@ -333,7 +370,13 @@ where
             // Store pre-multiplied data as that prevents having to do conversions of the data at later
             // times. This does cause an issue with some canvas APIs. See:
             // https://github.com/servo/servo/issues/40257
-            is_opaque = rgba8_premultiply_inplace(animated_frame.buffer_mut()) && is_opaque;
+            let premultiplied = if alpha_is_associated {
+                // The codec already premultiplied, so multiplying again would darken the image.
+                rgba8_is_opaque(animated_frame.buffer())
+            } else {
+                rgba8_premultiply_inplace(animated_frame.buffer_mut())
+            };
+            is_opaque = premultiplied && is_opaque;
 
             let frame_start = total_number_of_bytes;
             total_number_of_bytes += animated_frame.buffer().len();

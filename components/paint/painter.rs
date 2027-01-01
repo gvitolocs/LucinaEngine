@@ -2,7 +2,7 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use std::cell::{Cell, LazyCell};
+use std::cell::{Cell, LazyCell, RefCell};
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -45,7 +45,8 @@ use webrender::{
     ShaderPrecacheFlags, Transaction, UploadMethod,
 };
 use webrender_api::units::{
-    DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize, LayoutVector2D, WorldPoint,
+    DeviceIntRect, DeviceIntSize, DevicePixel, DevicePoint, LayoutPoint, LayoutRect, LayoutSize,
+    LayoutVector2D, WorldPoint,
 };
 use webrender_api::{
     self, BuiltDisplayList, BuiltDisplayListDescriptor, ColorF, DirtyRect, DisplayListPayload,
@@ -59,7 +60,9 @@ use wr_malloc_size_of::MallocSizeOfOps;
 
 use crate::Paint;
 use crate::paint::{RepaintReason, WebRenderDebugOption};
-use crate::refresh_driver::{AnimationRefreshDriverObserver, BaseRefreshDriver};
+use crate::refresh_driver::{
+    AnimationRefreshDriverObserver, BaseRefreshDriver, RenderingUpdateRequestObserver,
+};
 use crate::render_notifier::RenderNotifier;
 use crate::screenshot::ScreenshotTaker;
 use crate::web_content_animation::WebContentAnimator;
@@ -98,6 +101,9 @@ pub(crate) struct Painter {
     /// A [`RefreshDriverObserver`] for WebView content animations.
     animation_refresh_driver_observer: Rc<AnimationRefreshDriverObserver>,
 
+    /// A [`RefreshDriverObserver`] for script's one-frame rendering-update requests.
+    rendering_update_request_observer: Rc<RenderingUpdateRequestObserver>,
+
     /// The WebRender [`RenderApi`] interface used to communicate with WebRender.
     pub(crate) webrender_api: RenderApi,
 
@@ -135,6 +141,21 @@ pub(crate) struct Painter {
 
     /// A counter used to generate new property binding keys for [`WebView`]s.
     property_binding_key_counter: Cell<u64>,
+
+    /// LucinaNet: the rectangles of the surface that changed since it was last presented, or
+    /// `None` when the whole of it has to be cleared.
+    ///
+    /// `None` is what a [`Painter`] starts with and what it returns to after every presentation:
+    /// a repaint that did not say what it damaged can touch any pixel, and clearing a pixel that
+    /// WebRender does not repaint leaves a hole in the page -- most visibly on a page with no
+    /// background colour of its own, which would come out black.
+    damaged_rects: RefCell<Option<Vec<DeviceIntRect>>>,
+
+    /// LucinaNet: the size each video plane image was last updated at, so that an update which
+    /// keeps that size can name the pixels it dirtied instead of claiming the whole registration
+    /// changed. Only the epoch-less image updates are tracked, which are the ones the media thread
+    /// makes: a canvas or WebGPU update carries an epoch and can genuinely change size.
+    media_image_sizes: FxHashMap<ImageKey, DeviceIntSize>,
 }
 
 impl Drop for Painter {
@@ -195,6 +216,9 @@ impl Painter {
         let animation_refresh_driver_observer = Rc::new(AnimationRefreshDriverObserver::new(
             embedder_to_constellation_sender.clone(),
         ));
+        let rendering_update_request_observer = Rc::new(RenderingUpdateRequestObserver::new(
+            embedder_to_constellation_sender.clone(),
+        ));
 
         rendering_context.prepare_for_rendering();
         let clear_color = servo_config::pref!(shell_background_color_rgba);
@@ -230,6 +254,11 @@ impl Painter {
                 .expect("Unable to initialize WebRender worker pool."),
         ));
 
+        // swgl, WebRender's software GL: what Gecko sets for it (bindings.rs).
+        let software = webrender_gl
+            .get_string(RENDERER)
+            .starts_with("Software WebRender");
+
         let painter_id = PainterId::next();
         let (mut webrender_renderer, webrender_api_sender) = webrender::create_webrender_instance(
             webrender_gl.clone(),
@@ -241,7 +270,13 @@ impl Painter {
                 // See: https://github.com/servo/servo/issues/31726
                 use_optimized_shaders: true,
                 resource_override_path: opts::get().shaders_path.clone(),
-                debug_flags: webrender::DebugFlags::empty(),
+                // LucinaNet: `LUCINANET_WR_INVALIDATION` prints each picture cache's tiles and why
+                // they were invalidated, every frame.
+                debug_flags: if std::env::var_os("LUCINANET_WR_INVALIDATION").is_some() {
+                    webrender::DebugFlags::INVALIDATION_DBG
+                } else {
+                    webrender::DebugFlags::empty()
+                },
                 precache_flags: if pref!(gfx_precache_shaders) {
                     ShaderPrecacheFlags::FULL_COMPILE
                 } else {
@@ -250,7 +285,7 @@ impl Painter {
                 enable_aa: pref!(gfx_text_antialiasing_enabled),
                 enable_subpixel_aa: pref!(gfx_subpixel_text_antialiasing_enabled),
                 allow_texture_swizzling: pref!(gfx_texture_swizzling_enabled),
-                enable_dithering: true,
+                enable_dithering: !software,
                 clear_color,
                 upload_method,
                 workers,
@@ -261,6 +296,16 @@ impl Painter {
                 render_backend_hooks: Some(Box::new(BoostWebRenderThread)),
                 scene_builder_hooks: Some(Box::new(BoostWebRenderThread)),
                 shared_font_namespace: Some(painter_id.into()),
+                clear_caches_with_quads: !software,
+                compositor_config: rendering_context.compositor_config().unwrap_or_default(),
+                // LucinaNet: `LUCINANET_WR_TILE=WxH` sets the picture cache's tile size.
+                picture_tile_size: std::env::var("LUCINANET_WR_TILE").ok().and_then(|s| {
+                    let (w, h) = s.split_once('x')?;
+                    Some(webrender::api::units::DeviceIntSize::new(
+                        w.parse().ok()?,
+                        h.parse().ok()?,
+                    ))
+                }),
                 ..Default::default()
             },
             None,
@@ -268,6 +313,9 @@ impl Painter {
         .expect("Unable to initialize WebRender.");
 
         webrender_renderer.set_external_image_handler(external_image_handlers);
+        if std::env::var_os("LUCINANET_WR_INVALIDATION").is_some() {
+            webrender_renderer.set_debug_flags(webrender::DebugFlags::INVALIDATION_DBG);
+        }
 
         let webrender_api = webrender_api_sender.create_api_by_client(painter_id.into());
         let webrender_document = webrender_api.add_document(rendering_context.size2d().to_i32());
@@ -286,6 +334,7 @@ impl Painter {
             screenshot_taker: Default::default(),
             refresh_driver,
             animation_refresh_driver_observer,
+            rendering_update_request_observer,
             webrender_renderer: Some(webrender_renderer),
             webrender_api,
             webrender_document,
@@ -298,6 +347,8 @@ impl Painter {
                 (*timer_refresh_driver).clone(),
             ),
             property_binding_key_counter: Default::default(),
+            damaged_rects: Default::default(),
+            media_image_sizes: FxHashMap::default(),
         };
         painter.assert_gl_framebuffer_complete();
         painter.clear_background();
@@ -312,6 +363,10 @@ impl Painter {
     }
 
     pub(crate) fn perform_updates(&mut self) {
+        // A frame start the refresh driver signalled ticks its observers first, painted or not.
+        let refresh_driver = self.refresh_driver.clone();
+        refresh_driver.begin_frame(self);
+
         let mut need_zoom = false;
         let scroll_offset_updates: Vec<_> = self
             .webview_renderers
@@ -368,9 +423,55 @@ impl Painter {
     }
 
     pub(crate) fn set_needs_repaint(&self, reason: RepaintReason) {
+        // LucinaNet: only a frame WebRender produced from damage this painter was told about may
+        // be cleared partially. A resize, an animation, or input can change any pixel.
+        if reason != RepaintReason::NewWebRenderFrame {
+            self.damage_whole_frame();
+        }
+
         let mut needs_repaint = self.needs_repaint.get();
         needs_repaint.insert(reason);
         self.needs_repaint.set(needs_repaint);
+    }
+
+    /// LucinaNet: forget any partial damage, so that the whole surface is cleared before it is
+    /// next presented.
+    fn damage_whole_frame(&self) {
+        *self.damaged_rects.borrow_mut() = None;
+    }
+
+    /// LucinaNet: record that only `damaged` of the surface changed since it was last presented.
+    /// Rectangles add up, because more than one of them can be sent before the painter renders.
+    fn damage_frame(&self, damaged: DeviceIntRect) {
+        self.damaged_rects
+            .borrow_mut()
+            .get_or_insert_with(Vec::new)
+            .push(damaged);
+    }
+
+    /// The rectangles to clear before the next frame is drawn, or `None` for the whole surface.
+    /// Each is clipped to the surface, and a damage that lies wholly outside it clears nothing:
+    /// WebRender repaints what it can see, so clearing only what changed on screen cannot leave
+    /// a hole, while clearing a pixel it does not reach can.
+    fn damaged_rectangles(&self, surface: DeviceIntSize) -> Option<Vec<DeviceIntRect>> {
+        let surface = DeviceIntRect::from_size(surface);
+        let recorded = self.damaged_rects.borrow();
+        let rectangles = recorded.as_ref()?;
+
+        let mut to_clear = Vec::with_capacity(rectangles.len());
+        for rectangle in rectangles {
+            let Some(inside) = rectangle.intersection(&surface) else {
+                // Nothing of this damage is on screen, so there is nothing to clear for it.
+                continue;
+            };
+            // Several separate rectangles mean the frame is moving about as a whole, and one
+            // plain clear costs fewer calls than a scissor for each.
+            if to_clear.len() == 4 {
+                return None;
+            }
+            to_clear.push(inside);
+        }
+        Some(to_clear)
     }
 
     pub(crate) fn needs_repaint(&self) -> bool {
@@ -387,6 +488,10 @@ impl Painter {
         self.webview_renderers
             .values()
             .any(WebViewRenderer::animation_callbacks_running)
+    }
+
+    pub(crate) fn should_tick_animations(&self) -> bool {
+        self.refresh_driver.should_tick_animations()
     }
 
     pub(crate) fn animating_webviews(&self) -> Vec<WebViewId> {
@@ -410,8 +515,6 @@ impl Painter {
 
     #[servo_tracing::instrument(skip_all)]
     pub(crate) fn render(&mut self, time_profiler_channel: &ProfilerChan) {
-        let refresh_driver = self.refresh_driver.clone();
-        let notified_refresh_driver_observers = refresh_driver.notify_will_paint(self);
 
         if let Err(error) = self.rendering_context.make_current() {
             error!("Failed to make the rendering context current: {error:?}");
@@ -425,16 +528,35 @@ impl Painter {
             None,
             time_profiler_channel.clone(),
             || {
+                let t0 = std::time::Instant::now();
                 if let Some(renderer) = self.webrender_renderer.as_mut() {
                     renderer.update();
                 }
+                let update_ms = t0.elapsed().as_millis();
 
                 // Paint the scene.
                 // TODO(gw): Take notice of any errors the renderer returns!
                 self.clear_background();
                 if let Some(renderer) = self.webrender_renderer.as_mut() {
                     let size = self.rendering_context.size2d().to_i32();
-                    renderer.render(size, 0 /* buffer_age */).ok();
+                    let t1 = std::time::Instant::now();
+                    let results = renderer.render(size, 0 /* buffer_age */).ok();
+                    let render_ms = t1.elapsed().as_millis();
+                    if let (Some(results), true) = (
+                        results,
+                        std::env::var_os("LUCINANET_RENDER_STATS").is_some(),
+                    ) {
+                        eprintln!(
+                            "wr: update {update_ms} render {render_ms} ms, draws {} color {} alpha {} frame_build {:.1} upload {:.3} MB {:.1} ms full_paint {}",
+                            results.stats.total_draw_calls,
+                            results.stats.color_target_count,
+                            results.stats.alpha_target_count,
+                            results.stats.frame_build_time,
+                            results.stats.texture_upload_mb,
+                            results.stats.resource_upload_time,
+                            results.stats.full_paint
+                        );
+                    }
                 }
             }
         );
@@ -443,9 +565,12 @@ impl Painter {
         // the scene no longer needs to be repainted.
         self.needs_repaint.set(RepaintReason::empty());
 
-        if !notified_refresh_driver_observers {
-            self.set_needs_repaint(RepaintReason::FrameStart);
-        }
+        // LucinaNet: whatever was damaged is presented now, so the next frame starts from the
+        // safe assumption that everything may have to be cleared again.
+        self.damage_whole_frame();
+
+        // One paint per frame while frames are running; the next waits for the next frame start.
+        self.refresh_driver.did_paint();
 
         self.screenshot_taker.maybe_take_screenshots(self);
         self.send_pending_paint_metrics_messages_after_composite();
@@ -454,9 +579,6 @@ impl Painter {
     fn clear_background(&self) {
         self.assert_gl_framebuffer_complete();
 
-        // Always clear the entire RenderingContext, regardless of how many WebViews there are
-        // or where they are positioned. This is so WebView actually clears even before the
-        // first WebView is ready.
         let color = servo_config::pref!(shell_background_color_rgba);
         self.webrender_gl.clear_color(
             color[0] as f32,
@@ -464,7 +586,32 @@ impl Painter {
             color[2] as f32,
             color[3] as f32,
         );
-        self.webrender_gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+
+        let surface = self.rendering_context.size2d().to_i32();
+        let Some(rectangles) = self.damaged_rectangles(surface) else {
+            // Always clear the entire RenderingContext, regardless of how many WebViews there are
+            // or where they are positioned. This is so WebView actually clears even before the
+            // first WebView is ready.
+            self.webrender_gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+            return;
+        };
+
+        // LucinaNet: a frame that only took a new video frame has the rest of the previous one to
+        // keep, so each damaged rectangle is cleared on its own.
+        self.webrender_gl.enable(gleam::gl::SCISSOR_TEST);
+        for rectangle in rectangles {
+            // GL window coordinates count from the lower left corner of the framebuffer, layout
+            // and WebRender both count from the upper left one.
+            self.webrender_gl.scissor(
+                rectangle.min.x,
+                surface.height - rectangle.max.y,
+                rectangle.width(),
+                rectangle.height(),
+            );
+            self.webrender_gl.clear(gleam::gl::COLOR_BUFFER_BIT);
+        }
+        // WebRender keeps its own scissor state and must not inherit this one.
+        self.webrender_gl.disable(gleam::gl::SCISSOR_TEST);
     }
 
     /// Send all pending paint metrics messages after a composite operation, which may advance
@@ -661,9 +808,28 @@ impl Painter {
                 })
             })
             .collect();
+        // LucinaNet: transforms and opacities of CSS animations run without a new display list.
+        let mut transforms = transforms;
+        let mut floats = Vec::new();
+        for webview_renderer in self.webview_renderers.values() {
+            webview_renderer.for_each_connected_pipeline(&mut |details| {
+                transforms.extend(details.animated_transforms.iter().map(|(key, value)| {
+                    PropertyValue {
+                        key: webrender_api::PropertyBindingKey::new(*key),
+                        value: *value,
+                    }
+                }));
+                floats.extend(details.animated_opacities.iter().map(|(key, value)| {
+                    PropertyValue {
+                        key: webrender_api::PropertyBindingKey::new(*key),
+                        value: *value,
+                    }
+                }));
+            });
+        }
         transaction.append_dynamic_properties(DynamicProperties {
             transforms,
-            floats: Vec::new(),
+            floats,
             colors,
         });
     }
@@ -717,8 +883,8 @@ impl Painter {
                 },
             );
 
-            let scaled_webview_rect = webview_renderer.rect /
-                webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
+            let scaled_webview_rect = webview_renderer.rect
+                / webview_renderer.device_pixels_per_page_pixel_not_including_pinch_zoom();
             builder.push_iframe(
                 LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
                 LayoutRect::from_untyped(&scaled_webview_rect.to_untyped()),
@@ -821,9 +987,9 @@ impl Painter {
         let mut flags = renderer.get_debug_flags();
         let flag = match option {
             WebRenderDebugOption::Profiler => {
-                webrender::DebugFlags::PROFILER_DBG |
-                    webrender::DebugFlags::GPU_TIME_QUERIES |
-                    webrender::DebugFlags::GPU_SAMPLE_QUERIES
+                webrender::DebugFlags::PROFILER_DBG
+                    | webrender::DebugFlags::GPU_TIME_QUERIES
+                    | webrender::DebugFlags::GPU_SAMPLE_QUERIES
             },
             WebRenderDebugOption::TextureCacheDebug => webrender::DebugFlags::TEXTURE_CACHE_DBG,
             WebRenderDebugOption::RenderTargetDebug => webrender::DebugFlags::RENDER_TARGET_DBG,
@@ -867,6 +1033,14 @@ impl Painter {
 
         self.refresh_driver
             .add_observer(self.animation_refresh_driver_observer.clone());
+    }
+
+    /// Script asks for one rendering update of `webview_id` at the next frame start.
+    pub(crate) fn request_rendering_update(&mut self, webview_id: WebViewId) {
+        if self.rendering_update_request_observer.request(webview_id) {
+            self.refresh_driver
+                .add_observer(self.rendering_update_request_observer.clone());
+        }
     }
 
     pub(crate) fn set_frame_tree_for_webview(&mut self, frame_tree: &SendableFrameTree) {
@@ -949,6 +1123,28 @@ impl Painter {
 
         self.generate_frame(&mut txn, RenderReasons::SCENE);
         self.send_transaction(txn);
+    }
+
+    /// LucinaNet: keep the values of transforms and opacities animated through property bindings
+    /// and give them to WebRender. Script asks for the frame that shows them.
+    pub(crate) fn update_animated_properties(
+        &mut self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        transforms: Vec<(u64, webrender_api::units::LayoutTransform)>,
+        opacities: Vec<(u64, f32)>,
+    ) {
+        let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) else {
+            return;
+        };
+        let Some(details) = webview_renderer.pipelines.get_mut(&pipeline_id.into()) else {
+            return;
+        };
+        details.animated_transforms = transforms;
+        details.animated_opacities = opacities;
+        let mut transaction = Transaction::new();
+        self.add_dynamic_properties_to_transaction(&mut transaction);
+        self.send_transaction(transaction);
     }
 
     pub(crate) fn scroll_node_by_delta(
@@ -1038,6 +1234,9 @@ impl Painter {
         let Ok(display_list_data) = display_list_data_receiver.recv() else {
             return log::error!("Could not receive display list data");
         };
+        // LucinaNet: a new display list can change any pixel of the surface, so whatever a video
+        // frame said it damaged no longer describes what has to be cleared.
+        self.damage_whole_frame();
 
         let items_data = display_list_data.items_data;
         let spatial_tree = display_list_data.spatial_tree;
@@ -1056,6 +1255,13 @@ impl Painter {
 
         let old_scale = webview_renderer.device_pixels_per_page_pixel();
         let pipeline_id = display_list_info.pipeline_id;
+        // The paint thread handles image updates and display lists from one queue: the order of
+        // these two trace lines is the order WebRender applies them.
+        profile_traits::video_trace!(
+            "paint: display list epoch={} pipeline={:?}",
+            display_list_info.epoch.0,
+            pipeline_id
+        );
         let details = webview_renderer.ensure_pipeline_details(pipeline_id.into());
 
         details.install_new_scroll_tree(display_list_info.scroll_tree);
@@ -1063,8 +1269,8 @@ impl Painter {
 
         let epoch = display_list_info.epoch.into();
         let first_reflow = display_list_info.first_reflow;
-        if details.first_paint_metric == PaintMetricState::Waiting &&
-            display_list_info
+        if details.first_paint_metric == PaintMetricState::Waiting
+            && display_list_info
                 .paint_timing_report
                 .contains(PaintTimingReport::FirstPaint)
         {
@@ -1072,8 +1278,8 @@ impl Painter {
                 PaintMetricState::Seen(epoch, first_reflow, display_list_info.paint_timing_info);
         }
 
-        if details.first_contentful_paint_metric == PaintMetricState::Waiting &&
-            display_list_info
+        if details.first_contentful_paint_metric == PaintMetricState::Waiting
+            && display_list_info
                 .paint_timing_report
                 .contains(PaintTimingReport::FirstContentfulPaint)
         {
@@ -1100,6 +1306,11 @@ impl Painter {
             display_list_info.caret_property_binding,
             &self.web_content_animator,
         );
+        // The new display list carries the current animated values itself.
+        let had_animated_values =
+            !details.animated_transforms.is_empty() || !details.animated_opacities.is_empty();
+        details.animated_transforms.clear();
+        details.animated_opacities.clear();
 
         let mut transaction = Transaction::new();
         let is_root_pipeline = Some(pipeline_id.into()) == webview_renderer.root_pipeline_id;
@@ -1107,6 +1318,9 @@ impl Painter {
             self.send_root_pipeline_display_list_in_transaction(&mut transaction);
         }
 
+        if had_animated_values {
+            self.add_dynamic_properties_to_transaction(&mut transaction);
+        }
         transaction.set_display_list(epoch, (pipeline_id, built_display_list));
 
         self.update_transaction_with_all_scroll_offsets(&mut transaction);
@@ -1114,10 +1328,27 @@ impl Painter {
     }
 
     pub(crate) fn generate_frame_for_script(&mut self) {
+        self.request_frame(None);
+    }
+
+    /// LucinaNet: ask for a frame that repaints only `damaged`, the rectangle of this painter's
+    /// surface that a new video frame landed in. See `PaintMessage::GenerateFrameDamaged`.
+    pub(crate) fn generate_frame_damaged(&mut self, damaged: DeviceIntRect) {
+        self.request_frame(Some(damaged));
+    }
+
+    /// Generate a frame because script asked for one. Without a damaged rectangle anything can
+    /// have changed, so the whole surface gets cleared before it is drawn again.
+    fn request_frame(&mut self, damaged: Option<DeviceIntRect>) {
         self.frame_delayer.set_pending_frame(true);
 
         if !self.frame_delayer.needs_new_frame() {
             return;
+        }
+
+        match damaged {
+            Some(damaged) => self.damage_frame(damaged),
+            None => self.damage_whole_frame(),
         }
 
         let mut transaction = Transaction::new();
@@ -1160,6 +1391,7 @@ impl Painter {
         for update in updates {
             match update {
                 ImageUpdate::AddImage(key, description, data, is_animated_image) => {
+                    profile_traits::video_trace!("paint: AddImage {key:?}");
                     txn.add_image(
                         key,
                         description,
@@ -1172,15 +1404,29 @@ impl Painter {
                     );
                 },
                 ImageUpdate::DeleteImage(key) => {
+                    profile_traits::video_trace!("paint: DeleteImage {key:?}");
                     txn.delete_image(key);
                     self.frame_delayer.delete_image(key);
                     self.animation_image_cache.remove(&key);
+                    self.media_image_sizes.remove(&key);
                 },
                 ImageUpdate::UpdateImage(key, desc, data, epoch) => {
                     if let Some(epoch) = epoch {
                         self.frame_delayer.update_image(key, epoch);
                     }
-                    txn.update_image(key, desc, data.into(), &DirtyRect::All)
+                    // LucinaNet: a video plane rewritten at the size it already has dirties its own
+                    // pixels and nothing else. `DirtyRect::All` says the whole registration changed,
+                    // which is what every frame of a stream used to cost.
+                    let tracked = epoch.is_none();
+                    let dirty = if tracked && self.media_image_sizes.get(&key) == Some(&desc.size) {
+                        DirtyRect::Partial(DeviceIntRect::from_size(desc.size))
+                    } else {
+                        DirtyRect::All
+                    };
+                    if tracked {
+                        self.media_image_sizes.insert(key, desc.size);
+                    }
+                    txn.update_image(key, desc, data.into(), &dirty)
                 },
                 ImageUpdate::UpdateImageForAnimation(image_key, desc) => {
                     let Some(image) = self.animation_image_cache.get(&image_key) else {
@@ -1199,6 +1445,9 @@ impl Painter {
 
         if self.frame_delayer.needs_new_frame() {
             self.frame_delayer.set_pending_frame(false);
+            // LucinaNet: these image updates are not the video damage this painter was told
+            // about, so the frame it now generates can change anything.
+            self.damage_whole_frame();
             self.generate_frame(&mut txn, RenderReasons::SCENE);
             let waiting_pipelines = self.frame_delayer.take_waiting_pipelines();
 
@@ -1414,8 +1663,8 @@ impl Painter {
     }
 
     pub(crate) fn set_page_zoom(&mut self, webview_id: WebViewId, new_zoom: f32) {
-        if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id) &&
-            webview_renderer.set_page_zoom(Scale::new(new_zoom))
+        if let Some(webview_renderer) = self.webview_renderers.get_mut(&webview_id)
+            && webview_renderer.set_page_zoom(Scale::new(new_zoom))
         {
             webview_renderer.webview.notify_viewport_updated();
         }

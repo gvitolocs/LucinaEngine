@@ -572,8 +572,8 @@ unsafe fn generic_call<D: DomTypes, const EXCEPTION_TO_REJECTION: bool>(
     if needs_security_check_on_interface_match {
         let mut realm = js::realm::CurrentRealm::assert(cx);
         // [cross_origin_operation == false]
-        if is_cross_origin_object::<D>(&mut realm, obj.handle()) &&
-            !is_platform_object_same_origin(&realm, obj.handle())
+        if is_cross_origin_object::<D>(&mut realm, obj.handle())
+            && !is_platform_object_same_origin(&realm, obj.handle())
         {
             // [this_class_cross_origin == true && this_same_origin == false]
             // Throw a `SecurityError` `DOMException`.
@@ -609,13 +609,25 @@ pub(crate) unsafe extern "C" fn generic_method<
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    unsafe {
-        // SAFETY: it is safe to construct a JSContext from engine hook.
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                // SAFETY: it is safe to construct a JSContext from engine hook.
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                let cx = &mut cx;
 
-        generic_call::<D, EXCEPTION_TO_REJECTION>(cx, argc, vp, Policy::INFO, CallJitMethodOp)
-    }
+                generic_call::<D, EXCEPTION_TO_REJECTION>(
+                    cx,
+                    argc,
+                    vp,
+                    Policy::INFO,
+                    CallJitMethodOp,
+                )
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// Generic getter of IDL interface.
@@ -632,13 +644,25 @@ pub(crate) unsafe extern "C" fn generic_getter<
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    unsafe {
-        // SAFETY: it is safe to construct a JSContext from engine hook.
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                // SAFETY: it is safe to construct a JSContext from engine hook.
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                let cx = &mut cx;
 
-        generic_call::<D, EXCEPTION_TO_REJECTION>(cx, argc, vp, Policy::INFO, CallJitGetterOp)
-    }
+                generic_call::<D, EXCEPTION_TO_REJECTION>(
+                    cx,
+                    argc,
+                    vp,
+                    Policy::INFO,
+                    CallJitGetterOp,
+                )
+            }
+        })()
+    });
+    wrap_result
 }
 
 unsafe fn call_setter(
@@ -668,13 +692,19 @@ pub(crate) unsafe extern "C" fn generic_setter<D: DomTypes, Policy: CallPolicy>(
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    unsafe {
-        // SAFETY: it is safe to construct a JSContext from engine hook.
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                // SAFETY: it is safe to construct a JSContext from engine hook.
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                let cx = &mut cx;
 
-        generic_call::<D, false>(cx, argc, vp, Policy::INFO, call_setter)
-    }
+                generic_call::<D, false>(cx, argc, vp, Policy::INFO, call_setter)
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// <https://searchfox.org/mozilla-central/rev/7279a1df13a819be254fd4649e07c4ff93e4bd45/dom/bindings/BindingUtils.cpp#3300>
@@ -687,23 +717,29 @@ pub(crate) unsafe extern "C" fn generic_static_promise_method(
     argc: libc::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    unsafe {
-        // SAFETY: it is safe to construct a JSContext from engine hook.
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                // SAFETY: it is safe to construct a JSContext from engine hook.
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                let cx = &mut cx;
 
-        let args = CallArgs::from_vp(vp, argc);
+                let args = CallArgs::from_vp(vp, argc);
 
-        let info = RUST_FUNCTION_VALUE_TO_JITINFO(JS_CALLEE(cx.raw_cx(), vp));
-        assert!(!info.is_null());
-        // TODO: we need safe wrappers for this in mozjs!
-        // assert_eq!((*info)._bitfield_1, JSJitInfo_OpType::StaticMethod as u8)
-        let static_fn = (*info).__bindgen_anon_1.staticMethod.unwrap();
-        if static_fn(cx.raw_cx(), argc, vp) {
-            return true;
-        }
-        exception_to_promise(cx, args.rval())
-    }
+                let info = RUST_FUNCTION_VALUE_TO_JITINFO(JS_CALLEE(cx.raw_cx(), vp));
+                assert!(!info.is_null());
+                // TODO: we need safe wrappers for this in mozjs!
+                // assert_eq!((*info)._bitfield_1, JSJitInfo_OpType::StaticMethod as u8)
+                let static_fn = (*info).__bindgen_anon_1.staticMethod.unwrap();
+                if static_fn(cx.raw_cx(), argc, vp) {
+                    return true;
+                }
+                exception_to_promise(cx, args.rval())
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// Coverts exception to promise rejection
@@ -755,10 +791,16 @@ pub(crate) unsafe extern "C" fn enumerate_global(
     props: RawMutableHandleIdVector,
     enumerable_only: bool,
 ) -> bool {
-    unsafe {
-        assert!(JS_IsGlobalObject(obj.get()));
-        JS_NewEnumerateStandardClasses(cx, obj, props, enumerable_only)
-    }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                assert!(JS_IsGlobalObject(obj.get()));
+                JS_NewEnumerateStandardClasses(cx, obj, props, enumerable_only)
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// Enumerate lazy properties of a global object that is a Window.
@@ -769,31 +811,37 @@ pub(crate) unsafe extern "C" fn enumerate_window<D: DomTypes>(
     props: RawMutableHandleIdVector,
     enumerable_only: bool,
 ) -> bool {
-    unsafe {
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        if !enumerate_global(cx.raw_cx(), obj, props, enumerable_only) {
-            return false;
-        }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                if !enumerate_global(cx.raw_cx(), obj, props, enumerable_only) {
+                    return false;
+                }
 
-        if enumerable_only {
-            // All WebIDL interface names are defined as non-enumerable, so there's
-            // no point in checking them if we're only returning enumerable names.
-            return true;
-        }
+                if enumerable_only {
+                    // All WebIDL interface names are defined as non-enumerable, so there's
+                    // no point in checking them if we're only returning enumerable names.
+                    return true;
+                }
 
-        let obj = Handle::from_raw(obj);
-        for (name, interface) in <D as DomHelpers<D>>::interface_map() {
-            if !(interface.enabled)(&mut cx, obj) {
-                continue;
+                let obj = Handle::from_raw(obj);
+                for (name, interface) in <D as DomHelpers<D>>::interface_map() {
+                    if !(interface.enabled)(&mut cx, obj) {
+                        continue;
+                    }
+                    let s = JS_AtomizeStringN(&cx, name.as_ptr() as *const c_char, name.len());
+                    rooted!(&in(cx) let id = StringId(s));
+                    if s.is_null() || !AppendToIdVector(props, id.handle()) {
+                        return false;
+                    }
+                }
             }
-            let s = JS_AtomizeStringN(&cx, name.as_ptr() as *const c_char, name.len());
-            rooted!(&in(cx) let id = StringId(s));
-            if s.is_null() || !AppendToIdVector(props, id.handle()) {
-                return false;
-            }
-        }
-    }
-    true
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// Returns true if the resolve hook for this global may resolve the provided id.
@@ -815,18 +863,24 @@ pub(crate) unsafe extern "C" fn may_resolve_window<D: DomTypes>(
     id: PropertyKey,
     maybe_obj: *mut JSObject,
 ) -> bool {
-    if unsafe { may_resolve_global(names, id, maybe_obj) } {
-        return true;
-    }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            if unsafe { may_resolve_global(names, id, maybe_obj) } {
+                return true;
+            }
 
-    let cx = Runtime::get()
-        .expect("There must be a JSContext active")
-        .as_ptr();
-    let Ok(bytes) = (unsafe { latin1_bytes_from_id(cx, id) }) else {
-        return false;
-    };
+            let cx = Runtime::get()
+                .expect("There must be a JSContext active")
+                .as_ptr();
+            let Ok(bytes) = (unsafe { latin1_bytes_from_id(cx, id) }) else {
+                return false;
+            };
 
-    <D as DomHelpers<D>>::interface_map().contains_key(bytes)
+            <D as DomHelpers<D>>::interface_map().contains_key(bytes)
+        })()
+    });
+    wrap_result
 }
 
 /// Resolve a lazy global property, for interface objects and named constructors.
@@ -836,10 +890,16 @@ pub(crate) unsafe extern "C" fn resolve_global(
     id: RawHandleId,
     rval: *mut bool,
 ) -> bool {
-    unsafe {
-        assert!(JS_IsGlobalObject(obj.get()));
-        JS_ResolveStandardClass(cx, obj, id, rval)
-    }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                assert!(JS_IsGlobalObject(obj.get()));
+                JS_ResolveStandardClass(cx, obj, id, rval)
+            }
+        })()
+    });
+    wrap_result
 }
 
 /// Resolve a lazy global property for a Window global.
@@ -849,28 +909,34 @@ pub(crate) unsafe extern "C" fn resolve_window<D: DomTypes>(
     id: RawHandleId,
     rval: *mut bool,
 ) -> bool {
-    unsafe {
-        let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
-        if !resolve_global(cx.raw_cx(), obj, id, rval) {
-            return false;
-        }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            unsafe {
+                let mut cx = JSContext::from_ptr(NonNull::new(cx).unwrap());
+                if !resolve_global(cx.raw_cx(), obj, id, rval) {
+                    return false;
+                }
 
-        if *rval {
-            return true;
-        }
-        let Ok(bytes) = latin1_bytes_from_id(cx.raw_cx(), *id) else {
-            *rval = false;
-            return true;
-        };
+                if *rval {
+                    return true;
+                }
+                let Ok(bytes) = latin1_bytes_from_id(cx.raw_cx(), *id) else {
+                    *rval = false;
+                    return true;
+                };
 
-        if let Some(interface) = <D as DomHelpers<D>>::interface_map().get(bytes) {
-            (interface.define)(&mut cx, Handle::from_raw(obj));
-            *rval = true;
-        } else {
-            *rval = false;
-        }
-    }
-    true
+                if let Some(interface) = <D as DomHelpers<D>>::interface_map().get(bytes) {
+                    (interface.define)(&mut cx, Handle::from_raw(obj));
+                    *rval = true;
+                } else {
+                    *rval = false;
+                }
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// Returns a slice of bytes corresponding to the bytes in the provided string id.

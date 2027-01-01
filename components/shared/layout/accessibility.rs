@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use accesskit::Role;
+use accesskit::{Role, Toggled};
 use bitflags::bitflags;
 use rustc_hash::{FxHashMap, FxHashSet};
 use style::Atom;
@@ -24,6 +24,49 @@ bitflags! {
     }
 }
 malloc_size_of::malloc_size_of_is_0!(AccessibilityDamage);
+
+/// What script knows about an element that layout can't see on its own: its accessible name from
+/// labels and ARIA references, a form control's value and states, and which actions it takes.
+///
+/// Script computes these for the elements a person can act on or that are named (see
+/// `components/script/dom/document/accessibility_facts.rs`), following Chromium's
+/// `AXNodeObject` and the accname and HTML-AAM specifications, and sends the ones which changed
+/// with each reflow. A secret field's value is withheld by script, through
+/// [`crate::accessibility_rules::exposed_value`], so it never reaches layout or the embedder.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct AccessibilityFacts {
+    /// The name from `aria-labelledby`, `aria-label` or the host language (`<label>`, `alt`,
+    /// `<legend>`, `<caption>`, a button's value). It wins over a name from content.
+    pub name: Option<String>,
+    /// The name to use when there is no other: `title`, then `placeholder`.
+    pub fallback_name: Option<String>,
+    /// From `aria-describedby`, or `title` when the title isn't the name.
+    pub description: Option<String>,
+    /// The value of a text field, a `<select>` (its selected option's label) or a range. `None` for
+    /// a secret field.
+    pub value: Option<String>,
+    pub placeholder: Option<String>,
+    pub numeric_value: Option<f64>,
+    pub min_numeric_value: Option<f64>,
+    pub max_numeric_value: Option<f64>,
+    pub toggled: Option<Toggled>,
+    pub selected: Option<bool>,
+    pub expanded: Option<bool>,
+    pub required: bool,
+    pub multiselectable: bool,
+    /// The heading level, 1 to 6, for `<h1>`-`<h6>` and `aria-level` on a heading.
+    pub level: Option<usize>,
+    /// A link's resolved URL.
+    pub url: Option<String>,
+    /// What the action rules need to know about this element.
+    pub target: crate::accessibility_rules::Target,
+    /// Don't expose this element's children: text fields, whose user-agent shadow tree holds
+    /// their value (and, for a password, its length).
+    pub leaf: bool,
+    /// Expose this element's light-tree children instead of its flat-tree ones: `<select>`,
+    /// whose options are hidden behind its user-agent shadow tree.
+    pub light_tree_children: bool,
+}
 
 /// A safe-list of ARIA role attribute values which we map to AccessKit roles.
 ///

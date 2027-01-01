@@ -115,6 +115,10 @@ struct ImageRequest {
     current_pixel_density: Option<f64>,
 }
 
+/// A blocking load that an image request stopped delaying, held aside so that the element's
+/// `load`/`error` events run before the document's completion is checked.
+type DetachedLoads = Vec<(DomRoot<Document>, LoadType)>;
+
 #[dom_struct]
 pub(crate) struct HTMLImageElement {
     htmlelement: HTMLElement,
@@ -202,8 +206,8 @@ impl FetchResponseListener for ImageContext {
         debug!("got {:?} for {:?}", metadata.as_ref().map(|_| ()), self.url);
 
         // Step 14.5 of https://html.spec.whatwg.org/multipage/#img-environment-changes
-        if let Ok(fetch_metadata) = metadata.as_ref() &&
-            let Some(ref content_type) = fetch_metadata.metadata().content_type
+        if let Ok(fetch_metadata) = metadata.as_ref()
+            && let Some(ref content_type) = fetch_metadata.metadata().content_type
         {
             let mime: Mime = content_type.clone().into_inner().into();
             if mime.type_() == mime::MULTIPART && mime.subtype().as_str() == "x-mixed-replace" {
@@ -399,7 +403,13 @@ impl HTMLImageElement {
     }
 
     // Steps common to when an image has been loaded.
-    fn handle_loaded_image(&self, cx: &mut JSContext, image: Image, url: ServoUrl) {
+    fn handle_loaded_image(
+        &self,
+        cx: &mut JSContext,
+        image: Image,
+        url: ServoUrl,
+        detached: &mut DetachedLoads,
+    ) {
         {
             let mut current_request = self.current_request.safe_borrow_mut(cx.no_gc());
             current_request.metadata = Some(image.metadata());
@@ -411,10 +421,42 @@ impl HTMLImageElement {
 
         self.pending_request.safe_borrow_mut(cx.no_gc()).take();
 
-        LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
+        self.detach_blocker(cx, ImageRequestPhase::Current, detached);
         // Mark the node dirty
         self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
         self.resolve_image_decode_promises(cx);
+    }
+
+    /// Take the load delayed by `request`'s blocker without finishing it, handing it to `detached`.
+    ///
+    /// `Document::finish_load` checks for completion as soon as nothing delays the load event
+    /// anymore, so an element that is about to fire its `load`/`error` events must not unblock the
+    /// document first: a handler that starts a new load has to find the document still blocked.
+    fn detach_blocker(
+        &self,
+        cx: &mut JSContext,
+        request: ImageRequestPhase,
+        detached: &mut DetachedLoads,
+    ) {
+        let load = match request {
+            ImageRequestPhase::Current => {
+                LoadBlocker::detach(cx, &self.current_request.borrow().blocker)
+            },
+            ImageRequestPhase::Pending => match &*self.pending_request.borrow() {
+                Some(pending_request) => LoadBlocker::detach(cx, &pending_request.blocker),
+                None => None,
+            },
+        };
+        if let Some(load) = load {
+            detached.push(load);
+        }
+    }
+
+    /// Stop delaying the document's load event for the loads taken by [`Self::detach_blocker`].
+    fn finish_detached_loads(cx: &mut JSContext, detached: DetachedLoads) {
+        for (document, load) in detached {
+            document.finish_load(load, cx);
+        }
     }
 
     fn fire_event_including_host(&self, cx: &mut JSContext, event: Atom) {
@@ -422,8 +464,8 @@ impl HTMLImageElement {
         // This is the case for an `<input type="image">` where in the shadow
         // tree of that `<input>` element we use an `<img>`
         let node = self.upcast::<Node>();
-        if node.is_in_ua_widget() &&
-            let Some(containing_shadow_root) = node.containing_shadow_root()
+        if node.is_in_ua_widget()
+            && let Some(containing_shadow_root) = node.containing_shadow_root()
         {
             containing_shadow_root
                 .Host()
@@ -436,6 +478,10 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
     fn process_image_response(&self, cx: &mut JSContext, image: ImageResponse) {
+        // The loads this response stops delaying, finished once the events below have run: a
+        // handler for `load` or `error` that starts a new load must find the document blocked.
+        let mut detached = DetachedLoads::new();
+
         // Step 27. As soon as possible, jump to the first applicable entry from the following list:
 
         // TODO => "If the resource type is multipart/x-mixed-replace"
@@ -443,13 +489,18 @@ impl HTMLImageElement {
         // => "If the resource type and data corresponds to a supported image format ...""
         let (trigger_image_load, trigger_image_error) = match (image, self.image_request.get()) {
             (ImageResponse::Loaded(image, url), ImageRequestPhase::Current) => {
-                self.handle_loaded_image(cx, image, url);
+                self.handle_loaded_image(cx, image, url, &mut detached);
                 (true, false)
             },
             (ImageResponse::Loaded(image, url), ImageRequestPhase::Pending) => {
-                self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+                self.abort_request_into(
+                    cx,
+                    State::Unavailable,
+                    ImageRequestPhase::Pending,
+                    &mut detached,
+                );
                 self.image_request.set(ImageRequestPhase::Current);
-                self.handle_loaded_image(cx, image, url);
+                self.handle_loaded_image(cx, image, url, &mut detached);
                 (true, false)
             },
             (ImageResponse::MetadataLoaded(meta), ImageRequestPhase::Current) => {
@@ -477,7 +528,12 @@ impl HTMLImageElement {
                 // and image request is the current request:
 
                 // Step 1. Abort the image request for image request.
-                self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
+                self.abort_request_into(
+                    cx,
+                    State::Broken,
+                    ImageRequestPhase::Current,
+                    &mut detached,
+                );
 
                 self.load_broken_image_icon(cx.no_gc());
 
@@ -492,8 +548,18 @@ impl HTMLImageElement {
                 // and image request is the pending request:
 
                 // Step 1. Abort the image request for the current request and the pending request.
-                self.abort_request(cx, State::Broken, ImageRequestPhase::Current);
-                self.abort_request(cx, State::Unavailable, ImageRequestPhase::Pending);
+                self.abort_request_into(
+                    cx,
+                    State::Broken,
+                    ImageRequestPhase::Current,
+                    &mut detached,
+                );
+                self.abort_request_into(
+                    cx,
+                    State::Unavailable,
+                    ImageRequestPhase::Pending,
+                    &mut detached,
+                );
 
                 // Step 2. Upgrade the pending request to the current request.
                 // This is written this way as otherwise crown complains
@@ -530,6 +596,8 @@ impl HTMLImageElement {
             self.upcast::<EventTarget>()
                 .fire_event(cx, atom!("loadend"));
         }
+
+        Self::finish_detached_loads(cx, detached);
     }
 
     /// The response part of
@@ -579,10 +647,24 @@ impl HTMLImageElement {
 
     /// <https://html.spec.whatwg.org/multipage/#abort-the-image-request>
     fn abort_request(&self, cx: &mut JSContext, state: State, request: ImageRequestPhase) {
+        let mut detached = DetachedLoads::new();
+        self.abort_request_into(cx, state, request, &mut detached);
+        Self::finish_detached_loads(cx, detached);
+    }
+
+    /// [`Self::abort_request`], handing the load that the aborted request was delaying to
+    /// `detached` instead of finishing it, for callers that fire the element's events afterwards.
+    fn abort_request_into(
+        &self,
+        cx: &mut JSContext,
+        state: State,
+        request: ImageRequestPhase,
+        detached: &mut DetachedLoads,
+    ) {
+        self.detach_blocker(cx, request, detached);
+
         match request {
             ImageRequestPhase::Current => {
-                LoadBlocker::terminate(cx, &self.current_request.borrow().blocker);
-
                 let mut request = self.current_request.safe_borrow_mut(cx);
                 request.state = state;
                 request.image = None;
@@ -590,9 +672,6 @@ impl HTMLImageElement {
                 request.current_pixel_density = None;
             },
             ImageRequestPhase::Pending => {
-                if let Some(pending_request) = &*self.pending_request.borrow() {
-                    LoadBlocker::terminate(cx, &pending_request.blocker);
-                }
                 self.pending_request.safe_borrow_mut(cx.no_gc()).take();
             },
         };
@@ -619,12 +698,16 @@ impl HTMLImageElement {
             request.metadata = None;
         }
         let document = self.owner_document();
-        LoadBlocker::terminate(cx, &request.borrow().blocker);
-        *request
-            .safe_borrow_mut(cx.no_gc())
-            .blocker
-            .safe_borrow_mut(cx.no_gc()) =
-            Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
+        // Register the new blocking load before finishing the one this request replaces, so that
+        // the document is never seen as unblocked between the two. The old load is finished with
+        // no borrow of `request` held, because finishing it can run script.
+        let superseded_load = {
+            let request = request.borrow();
+            LoadBlocker::replace(cx, &request.blocker, &document, LoadType::Image(url.clone()))
+        };
+        if let Some(load) = superseded_load {
+            document.finish_load(load, cx);
+        }
     }
 
     fn init_pending_image_request(
@@ -643,21 +726,20 @@ impl HTMLImageElement {
             request.metadata = None;
         }
         let document = self.owner_document();
-        LoadBlocker::terminate(
-            cx,
-            &request
-                .borrow()
-                .as_ref()
-                .expect("Just created a request")
-                .blocker,
-        );
-        *request
-            .safe_borrow_mut(cx)
-            .as_mut()
-            .expect("Just created a request")
-            .blocker
-            .safe_borrow_mut(cx.no_gc()) =
-            Some(LoadBlocker::new(&document, LoadType::Image(url.clone())));
+        // See `init_image_request`: the replacement is registered before the superseded load is
+        // finished, and finished with no borrow of `request` held.
+        let superseded_load = {
+            let request = request.borrow();
+            LoadBlocker::replace(
+                cx,
+                &request.as_ref().expect("Just created a request").blocker,
+                &document,
+                LoadType::Image(url.clone()),
+            )
+        };
+        if let Some(load) = superseded_load {
+            document.finish_load(load, cx);
+        }
     }
 
     /// <https://html.spec.whatwg.org/multipage/#update-the-image-data>
@@ -1037,8 +1119,9 @@ impl HTMLImageElement {
         // There are missing steps for the element's last selected source in specification so let's
         // check the current request's current URL as well.
         // <https://github.com/whatwg/html/issues/5060>
-        same_selected_source = same_selected_source ||
-            self.current_request
+        same_selected_source = same_selected_source
+            || self
+                .current_request
                 .borrow()
                 .source_url
                 .as_ref()
@@ -1121,8 +1204,8 @@ impl HTMLImageElement {
         // Step 2.2. If any of the following are true: this's node document is not fully active; or
         // this's current request's state is broken, then reject promise with an "EncodingError"
         // DOMException.
-        if !self.owner_document().is_fully_active() ||
-            matches!(self.current_request.borrow().state, State::Broken)
+        if !self.owner_document().is_fully_active()
+            || matches!(self.current_request.borrow().state, State::Broken)
         {
             promise.reject_error(cx, Error::Encoding(Some("Image element's owner document is not fully active or image element's request is broken".into())));
         } else if matches!(
@@ -1131,8 +1214,8 @@ impl HTMLImageElement {
         ) {
             // this doesn't follow the spec, but it's been discussed in <https://github.com/whatwg/html/issues/4217>
             promise.resolve_native(cx, &());
-        } else if matches!(self.current_request.borrow().state, State::Unavailable) &&
-            self.current_request.borrow().source_url.is_none()
+        } else if matches!(self.current_request.borrow().state, State::Unavailable)
+            && self.current_request.borrow().source_url.is_none()
         {
             // Note: Despite being not explicitly stated in the specification but if current
             // request's state is unavailable and current URL is empty string (<img> without "src"
@@ -1526,9 +1609,9 @@ pub(crate) enum ImageElementMicrotask {
 impl MicrotaskRunnable for ImageElementMicrotask {
     fn handler(&self, cx: &mut JSContext) {
         let mut realm = match self {
-            &ImageElementMicrotask::UpdateImageData { ref elem, .. } |
-            &ImageElementMicrotask::EnvironmentChanges { ref elem, .. } |
-            &ImageElementMicrotask::Decode { ref elem, .. } => enter_auto_realm(cx, &**elem),
+            &ImageElementMicrotask::UpdateImageData { ref elem, .. }
+            | &ImageElementMicrotask::EnvironmentChanges { ref elem, .. }
+            | &ImageElementMicrotask::Decode { ref elem, .. } => enter_auto_realm(cx, &**elem),
         };
         let cx = &mut realm;
         match *self {
@@ -1764,8 +1847,8 @@ impl HTMLImageElementMethods<crate::DomTypeHolder> for HTMLImageElement {
         // the img element's current request's state is completely available and its pending request
         // is null; or the img element's current request's state is broken and its pending request
         // is null, then return true.
-        if matches!(self.image_request.get(), ImageRequestPhase::Current) &&
-            matches!(
+        if matches!(self.image_request.get(), ImageRequestPhase::Current)
+            && matches!(
                 self.current_request.borrow().state,
                 State::CompletelyAvailable | State::Broken
             )
@@ -1931,10 +2014,10 @@ impl VirtualMethods for HTMLImageElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => true,
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => true,
             _ => self
                 .super_type()
                 .unwrap()
@@ -1944,10 +2027,10 @@ impl VirtualMethods for HTMLImageElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match name {
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => AttrValue::from_dimension(value.into()),
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()
                 .unwrap()

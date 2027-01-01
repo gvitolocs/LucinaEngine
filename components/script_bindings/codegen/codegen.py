@@ -3404,7 +3404,12 @@ class CGWrapMethod(CGAbstractMethod):
             proxy_handler = "None"
         proto_object_fn = "GetProtoObject::<D>"
         if self.descriptor.proxy:
-            c = "None"
+            # A legacy caller needs a class of its own, because that is how the
+            # object gets its [[IsHTMLDDA]] internal slot.
+            if self.descriptor.operations['LegacyCaller']:
+                c = "Some(&ProxyObjectClass)"
+            else:
+                c = "None"
         else:
             c = "Some(&Class.get().base)"
 
@@ -4161,6 +4166,10 @@ class CGDefineProxyHandler(CGAbstractMethod):
            self.descriptor.isMaybeCrossOriginObject():
             getOwnEnumerablePropertyKeys = "getOwnEnumerablePropertyKeys::<D>"
 
+        # A `legacycaller` member is the interface's [[Call]], which the proxy is
+        # callable over when the traps handed to the engine come with a `call` one.
+        customCall = 'Some(call::<D>)' if self.descriptor.operations['LegacyCaller'] else 'None'
+
         return CGGeneric(f"""
 init_proxy_handler_dom_class::<D>();
 
@@ -4180,7 +4189,7 @@ let traps = ProxyTraps {{
     has: None,
     get: Some(get::<D>),
     set: {customSet},
-    call: None,
+    call: {customCall},
     construct: None,
     hasOwn: Some(hasOwn::<D>),
     getOwnEnumerablePropertyKeys: Some({getOwnEnumerablePropertyKeys}),
@@ -7135,6 +7144,77 @@ true"""
         return CGGeneric(self.getBody())
 
 
+class CGDOMJSProxyHandler_call(CGAbstractExternMethod):
+    """
+    The `call` trap that gives a legacy platform object with a `legacycaller`
+    member its [[Call]]. WebIDL leaves that internal method to whatever defines
+    the `legacycaller`, and for the one interface that has one -- HTMLAllCollection,
+    the object behind `document.all` -- the HTML spec's [[Call]] is the same lookup
+    as its `item()` operation performs, argument conversion included
+    (https://html.spec.whatwg.org/multipage/obsolete.html#dom-document-all). So the trap
+    converts the call's arguments exactly like a call through the prototype would,
+    and hands them to the native method of the `legacycaller` member itself; the
+    `this` argument of the call is ignored, as the spec says it should be.
+    """
+    def __init__(self, descriptor: Descriptor) -> None:
+        args = [Argument('*mut RawJSContext', 'cx'), Argument('RawHandleObject', 'proxy'),
+                Argument('*const CallArgs', 'args')]
+        CGAbstractExternMethod.__init__(self, descriptor, "call", "bool", args,
+                                        templateArgs=['D: DomTypes'])
+        self.descriptor = descriptor
+
+    def definition_body(self) -> CGThing:
+        # The interface trait names its method after this key in `Descriptor.operations`,
+        # which is also how `configuration.py` files the `legacycaller` member away.
+        operation = self.descriptor.operations['LegacyCaller']
+        assert operation is not None, \
+            f"{self.descriptor.interface.identifier.name} has no legacycaller, " \
+            f"so it needs no `call` trap"
+        assert len(operation.signatures()) == 1, \
+            f"{self.descriptor.interface.identifier.name} has a legacycaller with overloads, " \
+            f"which the `call` trap does not support"
+        return CGGeneric(f"""
+// Safe to enter the Realm of proxy now.
+let mut cx = JSContext::from_ptr(ptr::NonNull::new(cx).unwrap());
+let mut cx = CurrentRealm::assert(&mut cx);
+let cx = &mut cx;
+
+let proxy = Handle::from_raw(proxy);
+let args = unsafe {{ &*args }};
+let argc = args.argc_;
+let this = &*UnwrapProxy::<D>(proxy.into());
+
+{CGIndenter(CGMethodCall([], "LegacyCaller", False, self.descriptor, operation)).define()}""")
+
+
+class CGDOMJSProxyHandlerObjectClass(CGThing):
+    """
+    The JSClass of the proxy object itself. The engine takes the [[IsHTMLDDA]]
+    internal slot of a proxy from this class, so an interface with a legacy caller
+    needs one: the engine's proxy class, with the flag that makes `typeof` answer
+    "undefined" and a falsy object added to it.
+    """
+    def __init__(self, descriptor: Descriptor) -> None:
+        CGThing.__init__(self)
+        self.descriptor = descriptor
+
+    def define(self) -> str:
+        return f"""
+pub(crate) static ProxyObjectClass: JSClass = JSClass {{
+    name: {str_to_cstr_ptr(self.descriptor.interface.identifier.name)},
+    flags:
+        // JSCLASS_HAS_RESERVED_SLOTS(2), the two slots the engine keeps for a proxy,
+        // plus JSCLASS_EMULATES_UNDEFINED: this object's [[IsHTMLDDA]] internal slot.
+        JSCLASS_IS_PROXY | JSCLASS_EMULATES_UNDEFINED |
+        ((2 & JSCLASS_RESERVED_SLOTS_MASK) << JSCLASS_RESERVED_SLOTS_SHIFT),
+    cOps: ptr::null(),
+    spec: ptr::null(),
+    ext: ptr::null(),
+    oOps: ptr::null(),
+}};
+"""
+
+
 class CGDOMJSProxyHandler_getPrototype(CGAbstractExternMethod):
     def __init__(self, descriptor: Descriptor) -> None:
         args = [Argument('*mut RawJSContext', 'cx'), Argument('RawHandleObject', 'proxy'),
@@ -7747,6 +7827,10 @@ class CGDescriptor(CGThing):
                 cgThings.append(CGDOMJSProxyHandler_className(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_get(descriptor))
                 cgThings.append(CGDOMJSProxyHandler_hasOwn(descriptor))
+
+                if descriptor.operations['LegacyCaller']:
+                    cgThings.append(CGDOMJSProxyHandler_call(descriptor))
+                    cgThings.append(CGDOMJSProxyHandlerObjectClass(descriptor))
 
                 if descriptor.isMaybeCrossOriginObject() or descriptor.operations['IndexedSetter'] or \
                    descriptor.operations['NamedSetter']:

@@ -73,7 +73,9 @@ use crate::dom::workerglobalscope::{
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
 use crate::runtime::script_runtime::ScriptThreadEventCategory::WorkerEvent;
-use crate::runtime::script_runtime::{IntroductionType, Runtime, ThreadSafeJSContext};
+use crate::runtime::script_runtime::{
+    IntroductionType, Runtime, SCRIPT_THREAD_STACK_SIZE, ThreadSafeJSContext,
+};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 use crate::tasks::task_source::TaskSourceName;
@@ -104,6 +106,30 @@ impl Drop for AutoWorkerReset<'_> {
     fn drop(&mut self) {
         self.workerscope
             .replace_worker(std::mem::take(&mut self.old_worker));
+    }
+}
+
+/// LN-C180: A worker that unwinds before its `clear_js_runtime` still holds the
+/// `AutoCloseWorker`s of the workers it spawned. Dropping them joins their threads and frees
+/// their child runtimes, which is what stops this worker's own `Runtime` from being dropped
+/// while it still has live children, which panics with
+/// "This runtime still has live children."
+struct DrainDedicatedWorkers<'a> {
+    worker_scope: &'a WorkerGlobalScope,
+}
+
+impl<'a> DrainDedicatedWorkers<'a> {
+    fn new(worker_scope: &'a WorkerGlobalScope) -> DrainDedicatedWorkers<'a> {
+        DrainDedicatedWorkers { worker_scope }
+    }
+}
+
+impl Drop for DrainDedicatedWorkers<'_> {
+    fn drop(&mut self) {
+        // A no-op on the clean path, where `clear_js_runtime` has already drained nested workers
+        // and dropped the child `Runtime`; on unwind, deterministically drops both even if a
+        // strong `DomRoot` reference survives.
+        self.worker_scope.clear_js_runtime();
     }
 }
 
@@ -456,6 +482,7 @@ impl DedicatedWorkerGlobalScope {
 
         thread::Builder::new()
             .name(format!("WW:{}", worker_url.debug_compact()))
+            .stack_size(SCRIPT_THREAD_STACK_SIZE)
             .spawn(move || {
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
                 ScriptEventLoopId::install(event_loop_id);
@@ -585,6 +612,11 @@ impl DedicatedWorkerGlobalScope {
                 let worker_global_scope =
                     dedicated_worker_global_scope.upcast::<WorkerGlobalScope>();
                 let global_scope = dedicated_worker_global_scope.upcast::<GlobalScope>();
+
+                // LN-C180: declared after the scope it borrows from, so it runs first on the way
+                // out of this thread: an unwind anywhere below still drops the workers this one
+                // spawned before the scope's own `Runtime` is dropped.
+                let _drain_workers = DrainDedicatedWorkers::new(worker_global_scope);
 
                 // Step 12. Obtain script by switching on options["type"]:
                 {
@@ -745,8 +777,8 @@ impl DedicatedWorkerGlobalScope {
     }
 
     fn has_animation_frame_callbacks(&self) -> bool {
-        !self.animation_frame_list.borrow().is_empty() ||
-            !self.current_animation_frame_list.borrow().is_empty()
+        !self.animation_frame_list.borrow().is_empty()
+            || !self.current_animation_frame_list.borrow().is_empty()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-animationframeprovider-requestanimationframe>
@@ -806,8 +838,8 @@ impl DedicatedWorkerGlobalScope {
 
     /// <https://html.spec.whatwg.org/multipage/#run-the-animation-frame-callbacks>
     pub(crate) fn run_the_animation_frame_callbacks(&self, cx: &mut JSContext) {
-        if !self.animation_frame_provider_supported() ||
-            self.upcast::<WorkerGlobalScope>().is_closing()
+        if !self.animation_frame_provider_supported()
+            || self.upcast::<WorkerGlobalScope>().is_closing()
         {
             return;
         }

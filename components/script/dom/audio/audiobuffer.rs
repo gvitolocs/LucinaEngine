@@ -223,11 +223,11 @@ impl AudioBufferMethods<crate::DomTypeHolder> for AudioBuffer {
         proto: Option<HandleObject>,
         options: &AudioBufferOptions,
     ) -> Fallible<DomRoot<AudioBuffer>> {
-        if options.length == 0 ||
-            options.numberOfChannels == 0 ||
-            options.numberOfChannels > MAX_CHANNEL_COUNT ||
-            *options.sampleRate < MIN_SAMPLE_RATE ||
-            *options.sampleRate > MAX_SAMPLE_RATE
+        if options.length == 0
+            || options.numberOfChannels == 0
+            || options.numberOfChannels > MAX_CHANNEL_COUNT
+            || *options.sampleRate < MIN_SAMPLE_RATE
+            || *options.sampleRate > MAX_SAMPLE_RATE
         {
             return Err(Error::NotSupported(Some(
                 "Invalid number of channels, length or sample rate".into(),
@@ -329,8 +329,8 @@ impl AudioBufferMethods<crate::DomTypeHolder> for AudioBuffer {
             {
                 return Err(Error::IndexSize(Some("Failed to copy channel data".into())));
             }
-        } else if let Some(ref shared_channels) = *self.shared_channels.borrow() &&
-            let Some(shared_channel) = shared_channels.buffers.get(channel_number)
+        } else if let Some(ref shared_channels) = *self.shared_channels.borrow()
+            && let Some(shared_channel) = shared_channels.buffers.get(channel_number)
         {
             dest.copy_from_slice(&shared_channel.as_slice()[offset..offset + count]);
         }

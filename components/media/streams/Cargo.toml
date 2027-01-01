@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-streams"
+name = "lucina-media-streams"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

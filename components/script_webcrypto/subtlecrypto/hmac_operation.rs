@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-use aws_lc_rs::constant_time::verify_slices_are_equal;
-use aws_lc_rs::hmac;
+use hmac::digest::KeyInit;
+use hmac::{Hmac, Mac};
 use js::context::JSContext;
 use rand::TryRng;
 use rand::rngs::SysRng;
@@ -14,6 +14,8 @@ use script_bindings::codegen::GenericBindings::SubtleCryptoBinding::{JsonWebKey,
 use script_bindings::domstring::DOMString;
 use script_bindings::error::Error;
 use script_bindings::root::DomRoot;
+use sha1::Sha1;
+use sha2::{Sha256, Sha384, Sha512};
 use zeroize::Zeroizing;
 
 use crate::cryptokey::{CryptoKey, Handle, KeyUsageSliceHelper};
@@ -23,35 +25,46 @@ use crate::subtlecrypto::{
 };
 use crate::traits::Equivalence;
 
+/// The hash of an HMAC key, as the type that computes it.
+macro_rules! with_hmac_of {
+    ($key:expr, $run:ident, $($argument:expr),*) => {
+        match $key.algorithm() {
+            KeyAlgorithmAndDerivatives::HmacKeyAlgorithm(algo) => match algo.hash.name() {
+                CryptoAlgorithm::Sha1 => Ok($run::<Hmac<Sha1>>($key.handle().as_bytes(), $($argument),*)),
+                CryptoAlgorithm::Sha256 => Ok($run::<Hmac<Sha256>>($key.handle().as_bytes(), $($argument),*)),
+                CryptoAlgorithm::Sha384 => Ok($run::<Hmac<Sha384>>($key.handle().as_bytes(), $($argument),*)),
+                CryptoAlgorithm::Sha512 => Ok($run::<Hmac<Sha512>>($key.handle().as_bytes(), $($argument),*)),
+                _ => Err(Error::NotSupported(Some(
+                    "Unsupported hash algorithm for HMAC".into(),
+                ))),
+            },
+            _ => Err(Error::NotSupported(Some(
+                "The key algorithm is not HMAC".into(),
+            ))),
+        }
+    };
+}
+
+fn mac_of<M: Mac + KeyInit>(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(message);
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn mac_matches<M: Mac + KeyInit>(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    let mut mac = <M as KeyInit>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(message);
+    mac.verify_slice(signature).is_ok()
+}
+
 /// <https://w3c.github.io/webcrypto/#hmac-operations-sign>
 pub(crate) fn sign<D: Equivalence>(key: &CryptoKey<D>, message: &[u8]) -> Result<Vec<u8>, Error> {
     // Step 1. Let mac be the result of performing the MAC Generation operation described in
     // Section 4 of [FIPS-198-1] using the key represented by the [[handle]] internal slot of key,
     // the hash function identified by the hash attribute of the [[algorithm]] internal slot of key
     // and message as the input data text.
-    let hash_function = match key.algorithm() {
-        KeyAlgorithmAndDerivatives::HmacKeyAlgorithm(algo) => match algo.hash.name() {
-            CryptoAlgorithm::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-            CryptoAlgorithm::Sha256 => hmac::HMAC_SHA256,
-            CryptoAlgorithm::Sha384 => hmac::HMAC_SHA384,
-            CryptoAlgorithm::Sha512 => hmac::HMAC_SHA512,
-            _ => {
-                return Err(Error::NotSupported(Some(
-                    "Unsupported hash algorithm for HMAC".into(),
-                )));
-            },
-        },
-        _ => {
-            return Err(Error::NotSupported(Some(
-                "The key algorithm is not HMAC".into(),
-            )));
-        },
-    };
-    let sign_key = hmac::Key::new(hash_function, key.handle().as_bytes());
-    let mac = hmac::sign(&sign_key, message);
-
     // Step 2. Return mac.
-    Ok(mac.as_ref().to_vec())
+    with_hmac_of!(key, mac_of, message)
 }
 
 /// <https://w3c.github.io/webcrypto/#hmac-operations-verify>
@@ -64,30 +77,9 @@ pub(crate) fn verify<D: Equivalence>(
     // Section 4 of [FIPS-198-1] using the key represented by the [[handle]] internal slot of key,
     // the hash function identified by the hash attribute of the [[algorithm]] internal slot of key
     // and message as the input data text.
-    let hash_function = match key.algorithm() {
-        KeyAlgorithmAndDerivatives::HmacKeyAlgorithm(algo) => match algo.hash.name() {
-            CryptoAlgorithm::Sha1 => hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY,
-            CryptoAlgorithm::Sha256 => hmac::HMAC_SHA256,
-            CryptoAlgorithm::Sha384 => hmac::HMAC_SHA384,
-            CryptoAlgorithm::Sha512 => hmac::HMAC_SHA512,
-            _ => {
-                return Err(Error::NotSupported(Some(
-                    "Unsupported hash algorithm for HMAC".into(),
-                )));
-            },
-        },
-        _ => {
-            return Err(Error::NotSupported(Some(
-                "The key algorithm is not HMAC".into(),
-            )));
-        },
-    };
-    let sign_key = hmac::Key::new(hash_function, key.handle().as_bytes());
-    let mac = hmac::sign(&sign_key, message);
-
     // Step 2. Return true if mac is equal to signature and false otherwise. This comparison must
     // be performed in constant-time.
-    Ok(verify_slices_are_equal(mac.as_ref(), signature).is_ok())
+    with_hmac_of!(key, mac_matches, message, signature)
 }
 
 /// <https://w3c.github.io/webcrypto/#hmac-operations-generate-key>

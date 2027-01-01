@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<!--
+  CO-C086: MessagePort transfer through structured clone.
+
+  Prints one "LN-C086 ..." line per case to the console and the verdict into the document.
+  Every case is expected to report OK. "ports=0" on the two transfer cases is the log class
+  "TypeError: Cannot read properties of undefined (reading 'postMessage')" from d.ports[0]:
+  the transferred port never reaches the clone buffer, so MessageEvent.ports is empty.
+-->
+<html>
+<head>
+<meta charset="utf-8">
+<title>MessagePort transfer</title>
+</head>
+<body>
+<pre id="out">running</pre>
+<script>
+var lines = [];
+function report(line) {
+  lines.push(line);
+  console.log("LN-C086 " + line);
+  document.getElementById("out").textContent = lines.join("\n");
+}
+function verdict(pass) {
+  return pass ? "OK" : "FAIL";
+}
+
+// Case 1: window.postMessage(msg, origin, [port]) - the ad idiom that fails in the log. The port
+// is in the transfer list only, and never reachable from the payload.
+var channel = new MessageChannel();
+channel.port1.onmessage = function (ev) {
+  report("window-post-message round-trip=" + ev.data + " OK");
+};
+window.addEventListener("message", function (ev) {
+  if (!ev.data || ev.data.tag !== "win") {
+    return;
+  }
+  report("window-post-message ports=" + ev.ports.length + " expected=1 " + verdict(ev.ports.length === 1));
+  if (ev.ports.length === 1) {
+    ev.ports[0].postMessage("back");
+  }
+});
+window.postMessage({ tag: "win" }, "*", [channel.port2]);
+
+// Case 2: port.postMessage(msg, [port]).
+var channel2 = new MessageChannel();
+channel2.port2.onmessage = function (ev) {
+  report("port-post-message ports=" + ev.ports.length + " expected=1 " + verdict(ev.ports.length === 1));
+};
+channel2.port1.postMessage({ tag: "port" }, [channel2.port2]);
+
+// Case 3: control - a transferable the engine does record (an ArrayBuffer the payload also
+// reaches) must still arrive transferred, so the empty ports above cannot be blamed on the
+// transfer list as a whole.
+var buf = new ArrayBuffer(8);
+window.addEventListener("message", function (ev) {
+  if (!ev.data || ev.data.tag !== "buf") {
+    return;
+  }
+  var n = ev.data.b.byteLength;
+  report("array-buffer-transfer byteLength=" + n + " expected=8 " + verdict(n === 8));
+});
+window.postMessage({ tag: "buf", b: buf }, "*", [buf]);
+</script>
+</body>
+</html>

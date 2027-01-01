@@ -370,7 +370,14 @@ impl GlobalScope {
             // Step 7.2. Set evaluationPromise to record.Evaluate().
             rooted!(&in(cx) let mut rval = UndefinedValue());
             let ok = unsafe { ModuleEvaluate(cx, record.handle(), rval.handle_mut()) };
-            assert!(ok, "module evaluation failed");
+            if !ok {
+                // LucinaNet (LN-C051): a refused or terminated evaluation answers false. Reporting
+                // what is pending - nothing, on a poisoned thread - and stopping is this step's
+                // failure; the `assert!` that used to sit here was a second panic on top of the one
+                // the wrap is already reporting, on a path that runs inside `run_a_script`.
+                report_pending_exception(cx);
+                return;
+            }
 
             rooted!(&in(cx) let mut evaluation_promise = std::ptr::null_mut::<JSObject>());
             if rval.is_object() {
@@ -408,8 +415,8 @@ impl GlobalScope {
         // does not have its sandboxed scripts browsing context flag set.
         if let Some(window) = self.downcast::<Window>() {
             let doc = window.Document();
-            doc.is_fully_active() &&
-                !doc.has_active_sandboxing_flag(
+            doc.is_fully_active()
+                && !doc.has_active_sandboxing_flag(
                     SandboxingFlagSet::SANDBOXED_SCRIPTS_BROWSING_CONTEXT_FLAG,
                 )
         } else {

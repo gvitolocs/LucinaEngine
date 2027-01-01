@@ -1,5 +1,5 @@
 [package]
-name = "servo-url"
+name = "lucina-url"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

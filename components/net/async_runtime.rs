@@ -69,6 +69,16 @@ pub fn async_runtime_initialized() -> bool {
     ASYNC_RUNTIME_HANDLE.get().is_some()
 }
 
+/// LucinaNet: the runtime of the calling task, or the net runtime from any other thread (the resource thread).
+pub fn runtime_handle() -> Handle {
+    Handle::try_current().unwrap_or_else(|_| {
+        ASYNC_RUNTIME_HANDLE
+            .get()
+            .expect("Runtime handle should be initialized on start-up")
+            .clone()
+    })
+}
+
 /// Spawn a task using the handle to the runtime.
 pub fn spawn_task<F>(task: F)
 where

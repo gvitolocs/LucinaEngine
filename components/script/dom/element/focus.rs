@@ -101,11 +101,11 @@ impl Element {
             //
             // Note: the `hidden` attribute is checked above for all elements.
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLInputElement |
-                HTMLElementTypeId::HTMLButtonElement |
-                HTMLElementTypeId::HTMLSelectElement |
-                HTMLElementTypeId::HTMLTextAreaElement |
-                HTMLElementTypeId::HTMLIFrameElement,
+                HTMLElementTypeId::HTMLInputElement
+                | HTMLElementTypeId::HTMLButtonElement
+                | HTMLElementTypeId::HTMLSelectElement
+                | HTMLElementTypeId::HTMLTextAreaElement
+                | HTMLElementTypeId::HTMLIFrameElement,
             )) => true,
             _ => {
                 // >  - summary elements that are the first summary element child of a details element
@@ -113,8 +113,8 @@ impl Element {
                 // > -  Elements with a draggable attribute set, if that would enable the user agent to allow
                 // >    the user to begin drag operations for those elements without the use of a pointing device
                 self.downcast::<HTMLElement>().is_some_and(|html_element| {
-                    html_element.is_a_summary_for_its_parent_details() ||
-                        html_element.is_editing_host()
+                    html_element.is_a_summary_for_its_parent_details()
+                        || html_element.is_editing_host()
                 }) || self.get_string_attribute(&local_name!("draggable")) == "true"
             },
         };

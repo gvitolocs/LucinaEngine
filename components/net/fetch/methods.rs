@@ -4,10 +4,8 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{io, mem, str};
+use std::{io, mem};
 
-use base64::Engine as _;
-use base64::engine::general_purpose;
 use bytes::Bytes;
 use content_security_policy as csp;
 use embedder_traits::resources::{self, Resource};
@@ -37,7 +35,6 @@ use net_traits::{
 use parking_lot::Mutex;
 use profile_traits::generic_callback::GenericCallback as ProfileGenericCallback;
 use rustc_hash::FxHashMap;
-use rustls_pki_types::CertificateDer;
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::CallbackSetter;
 use servo_base::id::PipelineId;
@@ -163,11 +160,11 @@ pub(crate) fn transfers_request_body_stream_to_later_manual_redirect(
     request: &Request,
     response: &Response,
 ) -> bool {
-    request.mode == RequestMode::Navigate &&
-        request.redirect_mode == RedirectMode::Manual &&
-        request.body.is_some() &&
-        !response.is_network_error() &&
-        response
+    request.mode == RequestMode::Navigate
+        && request.redirect_mode == RedirectMode::Manual
+        && request.body.is_some()
+        && !response.is_network_error()
+        && response
             .actual_response()
             .status
             .try_code()
@@ -184,6 +181,11 @@ pub async fn fetch(request: Request, target: Target<'_>, context: &FetchContext)
     // and render-blocking is set to request’s render-blocking.
     let timing_info: ResourceFetchTimingContainer =
         ResourceFetchTiming::new(request.timing_type()).into();
+    // LucinaNet: when the network thread starts the fetch (`LUCINANET_TIMING`).
+    crate::connector::net_phase(
+        &format!("fetch {}", request.current_url().as_str().chars().take(80).collect::<String>()),
+        std::time::Instant::now(),
+    );
 
     timing_info.set_attributes(&[
         ResourceAttribute::FetchStart,
@@ -400,6 +402,14 @@ fn should_response_be_blocked_by_csp(
         .unwrap_or((csp::CheckResult::Allowed, Vec::new()))
 }
 
+/// The engine's own internal address: the one URL whose requests are the engine talking to itself.
+/// `scheme_fetch` routes it, and main fetch sends an internal request to it there whatever its request
+/// mode is and exempts it from the content-protecting checks. It is written once, here, so the two
+/// cannot disagree about which address that is.
+fn is_internal_address(url: &ServoUrl) -> bool {
+    url.scheme() == "chrome" && url.path() == "allowcert"
+}
+
 /// [Main fetch](https://fetch.spec.whatwg.org/#concept-main-fetch)
 pub async fn main_fetch(
     fetch_params: &mut FetchParams,
@@ -423,8 +433,8 @@ pub async fn main_fetch(
 
     // Step 3: If request’s local-URLs-only flag is set and request’s
     // current URL is not local, then set response to a network error.
-    if request.local_urls_only &&
-        !matches!(
+    if request.local_urls_only
+        && !matches!(
             request.current_url().scheme(),
             "about" | "blob" | "data" | "filesystem"
         )
@@ -452,8 +462,8 @@ pub async fn main_fetch(
 
     // Step 5. Upgrade request to a potentially trustworthy URL, if appropriate.
     // Step 6. Upgrade a mixed content request to a potentially trustworthy URL, if appropriate.
-    if should_upgrade_request_to_potentially_trustworthy(request, context) ||
-        should_upgrade_mixed_content_request(request, &context.protocols)
+    if should_upgrade_request_to_potentially_trustworthy(request, context)
+        || should_upgrade_mixed_content_request(request, &context.protocols)
     {
         trace!(
             "upgrading {} targeting {:?}",
@@ -508,7 +518,20 @@ pub async fn main_fetch(
     if should_request_be_blocked_due_to_a_bad_port(&request.current_url()) {
         response = Some(Response::network_error(NetworkError::InvalidPort));
     }
-    if should_request_be_blocked_as_mixed_content(request, &context.protocols) {
+    // LucinaNet: an internal request to the engine's own address is the engine talking to itself, not a
+    // page asking for content, so the checks that exist to protect a page from other content do not
+    // reach it. This is one of them, and it is in the way: the certificate error document's URL is the
+    // `https` address that failed, so wherever the settings origin is potentially trustworthy - a file
+    // page, a localhost page, an `https` page - a request to `chrome:` reads as a secure page asking for
+    // insecure content and is refused in every request mode. The internal flag is the engine's own to
+    // set (`with_global_scope` in the script crate raises it only for a document the engine wrote
+    // itself), so web content cannot ask for this exemption. A page's own Content Security Policy is
+    // already out of reach of an internal request: see `convert_request_to_csp_request`.
+    let internal_self_request = request.is_internal_request == InternalRequest::Yes
+        && is_internal_address(&request.current_url());
+    if !internal_self_request
+        && should_request_be_blocked_as_mixed_content(request, &context.protocols)
+    {
         response = Some(Response::network_error(NetworkError::MixedContent));
     }
 
@@ -586,6 +609,12 @@ pub async fn main_fetch(
             else if (same_origin && request.response_tainting == ResponseTainting::Basic) ||
                 // request's current URL's scheme is "data"
                 current_scheme == "data" ||
+                // LucinaNet: the engine's own request to its own address. The branches below answer a
+                // request that is not http(s) according to what a page may fetch content with, and the
+                // error document's request is not one of those: the mode it happens to be sent in is
+                // the mode of the script that sent it. Refusing it there is what kept a person from ever
+                // being granted an exception.
+                internal_self_request ||
                 // Note: Although it is not part of the specification, we make an exception here
                 // for custom protocols that are explicitly marked as active for fetch.
                 context.protocols.is_fetchable(current_scheme) ||
@@ -615,10 +644,10 @@ pub async fn main_fetch(
                 }
             } else if !matches!(current_scheme, "http" | "https") {
                 Response::network_error(NetworkError::UnsupportedScheme)
-            } else if request.use_cors_preflight ||
-                (request.unsafe_request &&
-                    (!is_cors_safelisted_method(&request.method) ||
-                        request.headers.iter().any(|(name, value)| {
+            } else if request.use_cors_preflight
+                || (request.unsafe_request
+                    && (!is_cors_safelisted_method(&request.method)
+                        || request.headers.iter().any(|(name, value)| {
                             !is_cors_safelisted_request_header(&name, &value)
                         })))
             {
@@ -675,8 +704,8 @@ pub async fn main_fetch(
                 // Step 14.1.2. If request’s credentials mode is not "include" and headerNames
                 // contains `*`, then set response’s CORS-exposed header-name list to all unique
                 // header names in response’s header list.
-                if request.credentials_mode != CredentialsMode::Include &&
-                    list.iter().any(|header| header == "*")
+                if request.credentials_mode != CredentialsMode::Include
+                    && list.iter().any(|header| header == "*")
                 {
                     response.cors_exposed_header_name_list = response
                         .headers
@@ -705,12 +734,12 @@ pub async fn main_fetch(
     let internal_error = {
         // Tests for steps 17 and 18, before step 15 for borrowing concerns.
         let response_is_network_error = response.is_network_error();
-        let should_replace_with_nosniff_error = !response_is_network_error &&
-            should_be_blocked_due_to_nosniff(request.destination, &response.headers);
-        let should_replace_with_mime_type_error = !response_is_network_error &&
-            should_be_blocked_due_to_mime_type(request.destination, &response.headers);
-        let should_replace_with_mixed_content = !response_is_network_error &&
-            should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
+        let should_replace_with_nosniff_error = !response_is_network_error
+            && should_be_blocked_due_to_nosniff(request.destination, &response.headers);
+        let should_replace_with_mime_type_error = !response_is_network_error
+            && should_be_blocked_due_to_mime_type(request.destination, &response.headers);
+        let should_replace_with_mixed_content = !response_is_network_error
+            && should_response_be_blocked_as_mixed_content(request, &response, &context.protocols);
         let should_replace_with_csp_error = csp_request.is_some_and(|csp_request| {
             let (check_result, violations) = should_response_be_blocked_by_csp(
                 &csp_request,
@@ -790,11 +819,11 @@ pub async fn main_fetch(
         // contain `Range`, then set response and internalResponse to a network error.
         // Also checking if internal response is a network error to prevent crash from attemtping to
         // read status of a network error if we blocked the request above.
-        let internal_response = if !internal_response.is_network_error() &&
-            response_is_opaque &&
-            internal_response.status.is_a_range_status() &&
-            internal_response.range_requested &&
-            !request.headers.contains_key(RANGE)
+        let internal_response = if !internal_response.is_network_error()
+            && response_is_opaque
+            && internal_response.status.is_a_range_status()
+            && internal_response.range_requested
+            && !request.headers.contains_key(RANGE)
         {
             // Defer rebinding result
             blocked_error_response =
@@ -809,9 +838,9 @@ pub async fn main_fetch(
         // disregard any enqueuing toward it (if any).
         // NOTE: We check `internal_response` since we did not mutate `response` in the previous steps.
         let not_network_error = !response_is_network_error && !internal_response.is_network_error();
-        if not_network_error &&
-            (is_null_body_status(&internal_response.status) ||
-                matches!(request.method, Method::HEAD | Method::CONNECT))
+        if not_network_error
+            && (is_null_body_status(&internal_response.status)
+                || matches!(request.method, Method::HEAD | Method::CONNECT))
         {
             // when Fetch is used only asynchronously, we will need to make sure
             // that nothing tries to write to the body at this point
@@ -836,8 +865,8 @@ pub async fn main_fetch(
 
         // Step 19.2.
         let integrity_metadata = &request.integrity_metadata;
-        if response.termination_reason.is_none() &&
-            !is_response_integrity_valid(integrity_metadata, &response)
+        if response.termination_reason.is_none()
+            && !is_response_integrity_valid(integrity_metadata, &response)
         {
             Response::network_error(NetworkError::SubresourceIntegrity)
         } else {
@@ -992,8 +1021,8 @@ impl RangeRequestBounds {
     pub fn get_final(&self, len: Option<u64>) -> Result<RelativePos, &'static str> {
         match self {
             RangeRequestBounds::Final(pos) => {
-                if let Some(len) = len &&
-                    pos.start <= len as i64
+                if let Some(len) = len
+                    && pos.start <= len as i64
                 {
                     return Ok(*pos);
                 }
@@ -1032,9 +1061,19 @@ fn create_about_memory(url: ServoUrl, timing_type: ResourceTimingType) -> Respon
     response
 }
 
-/// Handle a request from the user interface to ignore validation errors for a certificate.
+/// Handle the request that the engine's own certificate error document makes, to accept the certificate
+/// that failed verification for the navigation it was made for. The body is the one-use token of a
+/// failure the network layer recorded itself: no certificate is taken from a page, and a request the
+/// engine's error document did not make is refused without adding anything.
 fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io::Result<()> {
     let error = |string| Err(io::Error::other(string));
+
+    // Only an internal request is this route at all. Web content reaches the same address with a
+    // document, a frame or a worker behind it, and gets a network error: see the `"chrome"` arm of
+    // `scheme_fetch`, which turns this error into one.
+    if request.is_internal_request != InternalRequest::Yes {
+        return error("allowcert request was not made by the engine");
+    }
 
     let body = match request.body.as_mut() {
         Some(body) => body,
@@ -1066,31 +1105,20 @@ fn handle_allowcert_request(request: &mut Request, context: &FetchContext) -> io
             );
             std::io::Error::other("Could not request request body chunk")
         })?;
-    let body_bytes = match body_port.recv().ok() {
+    let token = match body_port.recv().ok() {
         Some(BodyChunkResponse::Chunk(bytes)) => bytes,
-        _ => return error("Certificate not sent in a single chunk"),
+        _ => return error("No failure token sent in a single chunk"),
     };
 
-    let split_idx = match body_bytes.iter().position(|b| *b == b'&') {
-        Some(split_idx) => split_idx,
-        None => return error("Could not find ampersand in data"),
-    };
-    let (secret, cert_base64) = body_bytes.split_at(split_idx);
-
-    let secret = str::from_utf8(secret).ok().and_then(|s| s.parse().ok());
-    if secret != Some(*net_traits::PRIVILEGED_SECRET) {
-        return error("Invalid secret sent. Ignoring request");
-    }
-
-    let cert_bytes = match general_purpose::STANDARD_NO_PAD.decode(&cert_base64[1..]) {
-        Ok(bytes) => bytes,
-        Err(_) => return error("Could not decode certificate base64"),
-    };
-
-    context
+    // The failure named by this token, if the network layer recorded one and nobody has spent it yet.
+    if context
         .state
         .override_manager
-        .add_override(&CertificateDer::from_slice(&cert_bytes).into_owned());
+        .accept_failure(&token)
+        .is_none()
+    {
+        return error("No certificate failure recorded for the token sent");
+    }
     Ok(())
 }
 
@@ -1116,11 +1144,17 @@ async fn scheme_fetch(
             create_about_memory(url_and_blob_lock.url(), request.timing_type())
         },
 
-        "chrome" if url_and_blob_lock.path() == "allowcert" => {
-            if let Err(error) = handle_allowcert_request(request, context) {
-                warn!("Could not handle allowcert request: {error}");
+        // The engine's own address, named by the one rule main fetch also consults.
+        "chrome" if is_internal_address(&url_and_blob_lock) => {
+            match handle_allowcert_request(request, context) {
+                Ok(()) => create_blank_reply(url_and_blob_lock.url(), request.timing_type()),
+                Err(error) => {
+                    // Refused, and nothing was added: the page gets the same answer an unreachable
+                    // server gets, not a reply that could be read as a decision having been taken.
+                    warn!("Could not handle allowcert request: {error}");
+                    Response::network_error(NetworkError::HttpError(error.to_string()))
+                },
             }
-            create_blank_reply(url_and_blob_lock.url(), request.timing_type())
         },
 
         "http" | "https" => {
@@ -1146,10 +1180,10 @@ async fn scheme_fetch(
 fn is_null_body_status(status: &HttpStatus) -> bool {
     matches!(
         status.try_code(),
-        Some(StatusCode::SWITCHING_PROTOCOLS) |
-            Some(StatusCode::NO_CONTENT) |
-            Some(StatusCode::RESET_CONTENT) |
-            Some(StatusCode::NOT_MODIFIED)
+        Some(StatusCode::SWITCHING_PROTOCOLS)
+            | Some(StatusCode::NO_CONTENT)
+            | Some(StatusCode::RESET_CONTENT)
+            | Some(StatusCode::NOT_MODIFIED)
     )
 }
 
@@ -1225,8 +1259,8 @@ fn should_be_blocked_due_to_mime_type(
     //    - mimeType’s essence starts with "audio/", "image/", or "video/".
     //    - mimeType’s essence is "text/csv".
     // Step 5: Return allowed.
-    destination.is_script_like() &&
-        match mime_type.type_() {
+    destination.is_script_like()
+        && match mime_type.type_() {
             mime::AUDIO | mime::VIDEO | mime::IMAGE => true,
             mime::TEXT if mime_type.subtype() == mime::CSV => true,
             _ => false,
@@ -1257,8 +1291,8 @@ pub fn should_request_be_blocked_as_mixed_content(
     // Step 1. Return allowed if one or more of the following conditions are met:
     // 1.1. Does settings prohibit mixed security contexts?
     // returns "Does Not Restrict Mixed Security Contexts" when applied to request’s client.
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }
@@ -1289,8 +1323,8 @@ pub fn should_response_be_blocked_as_mixed_content(
     // Step 1. Return allowed if one or more of the following conditions are met:
     // 1.1. Does settings prohibit mixed security contexts? returns Does Not Restrict Mixed Content
     // when applied to request’s client.
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }
@@ -1389,8 +1423,8 @@ fn should_upgrade_request_to_potentially_trustworthy(
         // request’s header list if any of the following criteria are met:
         // * request’s URL is not a potentially trustworthy URL
         // * request’s URL's host is not a preloadable HSTS host
-        if !is_url_potentially_trustworthy(&context.protocols, &request.current_url()) ||
-            request
+        if !is_url_potentially_trustworthy(&context.protocols, &request.current_url())
+            || request
                 .current_url()
                 .host_str()
                 .is_none_or(|host| context.state.hsts_list.read().is_host_secure(host))
@@ -1466,8 +1500,8 @@ fn should_upgrade_mixed_content_request(
     }
 
     // Step 1.3
-    if do_settings_prohibit_mixed_security_contexts(request) ==
-        MixedSecurityProhibited::NotProhibited
+    if do_settings_prohibit_mixed_security_contexts(request)
+        == MixedSecurityProhibited::NotProhibited
     {
         return false;
     }

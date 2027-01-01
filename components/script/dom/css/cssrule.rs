@@ -24,6 +24,7 @@ use super::csspropertyrule::CSSPropertyRule;
 use super::cssstylerule::CSSStyleRule;
 use super::cssstylesheet::CSSStyleSheet;
 use super::csssupportsrule::CSSSupportsRule;
+use super::cssunknownrule::CSSUnknownRule;
 use crate::dom::bindings::codegen::Bindings::CSSRuleBinding::CSSRuleMethods;
 use crate::dom::bindings::inheritance::Castable;
 use crate::dom::bindings::root::{Dom, DomRoot};
@@ -83,6 +84,8 @@ impl CSSRule {
             rule as &dyn SpecificCSSRule
         } else if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
             rule as &dyn SpecificCSSRule
+        } else if let Some(rule) = self.downcast::<CSSUnknownRule>() {
+            rule as &dyn SpecificCSSRule
         } else {
             unreachable!()
         }
@@ -123,7 +126,6 @@ impl CSSRule {
             StyleCssRule::FontFeatureValues(rule) => DomRoot::upcast(
                 CSSFontFeatureValuesRule::new(cx, window, parent_rule, parent_stylesheet, rule),
             ),
-            StyleCssRule::CounterStyle(_) => unimplemented!(),
             StyleCssRule::Keyframes(s) => DomRoot::upcast(CSSKeyframesRule::new(
                 cx,
                 window,
@@ -152,9 +154,6 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => DomRoot::upcast(CSSLayerBlockRule::new(
                 cx,
                 window,
@@ -169,7 +168,6 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
             StyleCssRule::Property(s) => DomRoot::upcast(CSSPropertyRule::new(
                 cx,
                 window,
@@ -177,11 +175,6 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
             StyleCssRule::NestedDeclarations(s) => DomRoot::upcast(CSSNestedDeclarations::new(
                 cx,
                 window,
@@ -189,8 +182,14 @@ impl CSSRule {
                 parent_stylesheet,
                 s,
             )),
-            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
-            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
+            // Stylo can parse this at-rule, but there is no rule interface for it yet.
+            other => DomRoot::upcast(CSSUnknownRule::new(
+                cx,
+                window,
+                parent_rule,
+                parent_stylesheet,
+                other,
+            )),
         }
     }
 
@@ -226,6 +225,12 @@ impl CSSRule {
     }
 
     pub(crate) fn update_rule(&self, style_rule: &StyleCssRule, guard: &SharedRwLockReadGuard) {
+        // A CSSUnknownRule mirrors whichever stylo rule it was made from, so it re-serialises
+        // for any of them; the type-specific arms below would all miss it.
+        if let Some(rule) = self.downcast::<CSSUnknownRule>() {
+            rule.update_rule(style_rule, guard);
+            return;
+        }
         match style_rule {
             StyleCssRule::Import(s) => {
                 if let Some(rule) = self.downcast::<CSSImportRule>() {
@@ -242,8 +247,11 @@ impl CSSRule {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::FontFeatureValues(_) => unimplemented!(),
-            StyleCssRule::CounterStyle(_) => unimplemented!(),
+            StyleCssRule::FontFeatureValues(s) => {
+                if let Some(rule) = self.downcast::<CSSFontFeatureValuesRule>() {
+                    rule.update_rule(s.clone());
+                }
+            },
             StyleCssRule::Keyframes(s) => {
                 if let Some(rule) = self.downcast::<CSSKeyframesRule>() {
                     rule.update_rule(s.clone(), guard);
@@ -264,9 +272,6 @@ impl CSSRule {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::Page(_) => unreachable!(),
-            StyleCssRule::Container(_) => unimplemented!(), // TODO
-            StyleCssRule::Document(_) => unimplemented!(),  // TODO
             StyleCssRule::LayerBlock(s) => {
                 if let Some(rule) = self.downcast::<CSSLayerBlockRule>() {
                     rule.update_rule(s.clone(), guard);
@@ -277,24 +282,19 @@ impl CSSRule {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::FontPaletteValues(_) => unimplemented!(), // TODO
             StyleCssRule::Property(s) => {
                 if let Some(rule) = self.downcast::<CSSPropertyRule>() {
                     rule.update_rule(s.clone());
                 }
             },
-            StyleCssRule::Margin(_) => unimplemented!(), // TODO
-            StyleCssRule::Scope(_) => unimplemented!(),  // TODO
-            StyleCssRule::StartingStyle(_) => unimplemented!(), // TODO
-            StyleCssRule::PositionTry(_) => unimplemented!(), // TODO
-            StyleCssRule::CustomMedia(_) => unimplemented!(), // TODO
             StyleCssRule::NestedDeclarations(s) => {
                 if let Some(rule) = self.downcast::<CSSNestedDeclarations>() {
                     rule.update_rule(s.clone(), guard);
                 }
             },
-            StyleCssRule::AppearanceBase(_) => unimplemented!(), // TODO
-            StyleCssRule::ViewTransition(_) => unimplemented!(), // TODO
+            // Nothing to update: the stylo rule at this index has no interface of its own,
+            // and a CSSUnknownRule here was already handled at the top of this method.
+            _ => {},
         }
     }
 }
@@ -302,7 +302,7 @@ impl CSSRule {
 impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
     /// <https://drafts.csswg.org/cssom/#dom-cssrule-type>
     fn Type(&self) -> u16 {
-        let rule_type = self.as_specific().ty() as u16;
+        let rule_type = self.as_specific().type_constant();
         // Per https://drafts.csswg.org/cssom/#dom-cssrule-type for constants > 15
         // we return 0.
         if rule_type > 15 { 0 } else { rule_type }
@@ -337,6 +337,10 @@ impl CSSRuleMethods<crate::DomTypeHolder> for CSSRule {
 
 pub(crate) trait SpecificCSSRule {
     fn ty(&self) -> CssRuleType;
+    /// The value of `CSSRule.type`. Rules that have no CSSOM constant of their own report 0.
+    fn type_constant(&self) -> u16 {
+        self.ty() as u16
+    }
     fn get_css(&self) -> DOMString;
     /// Remove parentStylesheet from all transitive children
     fn deparent_children(&self) {

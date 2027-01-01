@@ -518,7 +518,7 @@ fn test_accessibility_children_of_heading_change() {
     let heading_children: Vec<_> = heading.children().collect();
     assert_eq!(heading_children.len(), 2);
     assert_eq!(heading_children[0].role(), Role::TextRun);
-    assert_eq!(heading_children[1].role(), Role::GenericContainer);
+    assert_eq!(heading_children[1].role(), Role::Code);
 
     let _ = evaluate_javascript(
         &servo_test,
@@ -553,7 +553,7 @@ fn test_accessibility_descendants_of_heading_change() {
     let heading_children: Vec<_> = heading.children().collect();
     assert_eq!(heading_children.len(), 3);
     assert_eq!(heading_children[0].role(), Role::TextRun);
-    assert_eq!(heading_children[1].role(), Role::GenericContainer);
+    assert_eq!(heading_children[1].role(), Role::Emphasis);
     assert_eq!(heading_children[2].role(), Role::TextRun);
 
     let em = heading_children[1];
@@ -910,12 +910,12 @@ fn test_accessibility_bounds_are_computed_for_inline_elements() {
     );
     assert!(heading.has_bounds());
 
-    let em = find_first_matching_node(heading, |node| node.role() == GenericContainer)
-        .expect("Heading should have one GenericContainer child");
+    let em = find_first_matching_node(heading, |node| node.role() == Role::Emphasis)
+        .expect("Heading should have one Emphasis child (HTML-AAM maps <em> to emphasis)");
     assert!(em.has_bounds());
 
-    let strong = find_first_matching_node(em, |node| node.role() == GenericContainer)
-        .expect("<em> should have one GenericContainer child");
+    let strong = find_first_matching_node(em, |node| node.role() == Role::Strong)
+        .expect("<em> should have one Strong child");
     assert!(strong.has_bounds());
 }
 
@@ -1645,4 +1645,526 @@ fn press_tab_key(webview: &servo::WebView) {
         KeyState::Up,
         Key::Named(NamedKey::Tab),
     )));
+}
+
+/// Apply incoming accessibility updates until `done(tree)` holds; panics after 10 s.
+fn update_tree_until(
+    servo_test: &ServoTest,
+    delegate: &Rc<WebViewDelegateImpl>,
+    tree: &mut accesskit_consumer::Tree,
+    mut done: impl FnMut(&accesskit_consumer::Tree) -> bool,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !done(tree) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "update_tree_until timed out after 10 s"
+        );
+        servo_test.spin(|| delegate.last_accesskit_tree_updates.borrow().is_empty());
+        let updates: Vec<TreeUpdate> = delegate
+            .last_accesskit_tree_updates
+            .borrow_mut()
+            .drain(..)
+            .collect();
+        for update in updates {
+            tree.update_and_process_changes(update, &mut NoOpChangeHandler);
+        }
+    }
+}
+
+/// Find the node with the given role and label anywhere under `root`.
+#[track_caller]
+fn find_node_by_role_and_label<'tree>(
+    root: accesskit_consumer::Node<'tree>,
+    role: Role,
+    label: &str,
+) -> accesskit_consumer::Node<'tree> {
+    find_first_matching_node(root, |node| {
+        node.role() == role && node.label().as_deref() == Some(label)
+    })
+    .unwrap_or_else(|| panic!("no node with role {role:?} and label {label:?}"))
+}
+
+/// Whether the node advertises support for `action` (using the common filter for parents).
+fn node_supports_action(node: &accesskit_consumer::Node, action: Action) -> bool {
+    node.supports_action(action, &accesskit_consumer::common_filter)
+}
+
+/// Spin the event loop for roughly `millis`, so that any pending actions can (not) take effect.
+fn spin_briefly(servo_test: &ServoTest, millis: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(millis);
+    while std::time::Instant::now() < deadline {
+        servo_test.servo.spin_event_loop();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_password_value_never_exposed() {
+    let url = "data:text/html,<label for='p'>Password</label>\
+               <input id='p' type='password' value='hunter2'>\
+               <input id='c' autocomplete='cc-number' value='4111111111111111' aria-label='Card'>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    // No node of the tree built from every update so far (build_webview_and_tree drains them
+    // into `tree`), nor any update still pending, may hold the secret values or a bullet.
+    let mut all_updates_debug = String::new();
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let nodes = find_all_matching_nodes(root, |_| true);
+    assert!(
+        nodes.len() >= 3,
+        "expected the label and both fields, got {}",
+        nodes.len()
+    );
+    for node in nodes {
+        let _ = write!(all_updates_debug, "{:?}", node.data());
+    }
+    for update in delegate.last_accesskit_tree_updates.borrow().iter() {
+        let _ = write!(all_updates_debug, "{:?}", update);
+    }
+    assert!(
+        !all_updates_debug.contains("hunter2"),
+        "a tree update leaked the password value"
+    );
+    assert!(
+        !all_updates_debug.contains("4111"),
+        "a tree update leaked the card number"
+    );
+    assert!(
+        !all_updates_debug.contains('•'),
+        "a tree update contained a bullet character"
+    );
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let password = find_node_by_role_and_label(root, Role::PasswordInput, "Password");
+    assert_eq!(password.value(), None);
+    assert_eq!(password.children().count(), 0);
+    assert!(!node_supports_action(&password, Action::SetValue));
+    assert!(node_supports_action(&password, Action::Focus));
+
+    let card = find_node_by_role_and_label(root, Role::TextInput, "Card");
+    assert_eq!(card.value(), None);
+    assert!(!node_supports_action(&card, Action::SetValue));
+    assert_eq!(card.class_name(), Some("secret"));
+
+    // SetValue on the password field must do nothing.
+    let (target_node, target_tree) = password.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(accesskit::ActionData::Value("x".into())),
+        });
+    spin_briefly(&servo_test, 500);
+    match evaluate_javascript(
+        &servo_test,
+        webview.clone(),
+        "document.getElementById('p').value",
+    ) {
+        Ok(servo::JSValue::String(s)) => assert_eq!(s, "hunter2"),
+        other => panic!("expected string value, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_text_field_name_value_placeholder() {
+    let url = "data:text/html,<label>Find <input id='q' type='search' value='milk' placeholder='What'></label>";
+    let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
+    let _ = &servo_test;
+    let _ = &delegate;
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let field = find_node_by_role_and_label(root, Role::SearchInput, "Find");
+    assert_eq!(field.value(), Some("milk".to_owned()));
+    assert_eq!(field.placeholder(), Some("What"));
+    assert_eq!(field.children().count(), 0);
+    assert!(node_supports_action(&field, Action::SetValue));
+    assert!(node_supports_action(&field, Action::Focus));
+    assert!(node_supports_action(&field, Action::Click));
+}
+
+#[test]
+fn test_accessibility_lucina_set_value_fires_input_and_change() {
+    let url = "data:text/html,<input id='q' aria-label='Query'>\
+               <script>window.seen=[];\
+               q.addEventListener('input',e=>seen.push('input:'+e.isTrusted));\
+               q.addEventListener('change',e=>seen.push('change:'+e.isTrusted));</script>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let field = find_node_by_role_and_label(root, Role::TextInput, "Query");
+    let (target_node, target_tree) = field.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(accesskit::ActionData::Value("eggs".into())),
+        });
+
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        let root = tree.state().root();
+        find_first_matching_node(root, |node| {
+            node.role() == Role::TextInput && node.value().as_deref() == Some("eggs")
+        })
+        .is_some()
+    });
+
+    match evaluate_javascript(&servo_test, webview.clone(), "seen.join(',')") {
+        Ok(servo::JSValue::String(s)) => assert_eq!(s, "input:true,change:true"),
+        other => panic!("expected string, got {other:?}"),
+    }
+    match evaluate_javascript(&servo_test, webview.clone(), "q.value") {
+        Ok(servo::JSValue::String(s)) => assert_eq!(s, "eggs"),
+        other => panic!("expected string, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_fill_and_submit_search_form() {
+    let url = "data:text/html,<form action='data:text/html,results'>\
+               <input name='q' aria-label='Search'><button>Go</button></form>";
+    let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let field = find_node_by_role_and_label(root, Role::TextInput, "Search");
+    let (target_node, target_tree) = field.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(accesskit::ActionData::Value("eggs".into())),
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::TextInput && node.value().as_deref() == Some("eggs")
+        })
+        .is_some()
+    });
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let button = find_node_by_role_and_label(root, Role::Button, "Go");
+    let (target_node, target_tree) = button.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::TextRun && node.value().map_or(false, |v| v.contains("q=eggs"))
+        })
+        .is_some()
+    });
+}
+
+#[test]
+fn test_accessibility_lucina_select_by_click_and_set_value() {
+    let url = "data:text/html,<label for='s'>Size</label>\
+               <select id='s'><option>Small</option><option selected>Large</option></select>\
+               <script>window.changes=0;s.addEventListener('change',()=>changes++);</script>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let combo = find_node_by_role_and_label(root, Role::ComboBox, "Size");
+    assert_eq!(combo.value(), Some("Large".to_owned()));
+    let options: Vec<accesskit_consumer::Node> = combo.children().collect();
+    assert_eq!(options.len(), 2);
+    assert_eq!(options[0].role(), Role::MenuListOption);
+    assert_eq!(options[0].label(), Some("Small".to_owned()));
+    assert_eq!(options[1].role(), Role::MenuListOption);
+    assert_eq!(options[1].label(), Some("Large".to_owned()));
+    assert_eq!(options[1].is_selected(), Some(true));
+
+    // Click the "Small" option.
+    let (target_node, target_tree) = options[0].locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::ComboBox && node.value().as_deref() == Some("Small")
+        })
+        .is_some()
+    });
+    match evaluate_javascript(&servo_test, webview.clone(), "s.value") {
+        Ok(servo::JSValue::String(s)) => assert_eq!(s, "Small"),
+        other => panic!("expected string, got {other:?}"),
+    }
+    match evaluate_javascript(&servo_test, webview.clone(), "window.changes") {
+        Ok(servo::JSValue::Number(n)) => assert_eq!(n, 1.0),
+        other => panic!("expected number, got {other:?}"),
+    }
+
+    // SetValue "Large" on the combo box itself.
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let combo = find_node_by_role_and_label(root, Role::ComboBox, "Size");
+    let (target_node, target_tree) = combo.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::SetValue,
+            target_tree,
+            target_node,
+            data: Some(accesskit::ActionData::Value("Large".into())),
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::ComboBox && node.value().as_deref() == Some("Large")
+        })
+        .is_some()
+    });
+}
+
+#[test]
+fn test_accessibility_lucina_checkbox_click_toggles() {
+    let url = "data:text/html,<input type='checkbox' id='c'><label for='c'>Agree</label>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let checkbox = find_node_by_role_and_label(root, Role::CheckBox, "Agree");
+    assert_eq!(checkbox.toggled(), Some(accesskit::Toggled::False));
+
+    let (target_node, target_tree) = checkbox.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::CheckBox && node.toggled() == Some(accesskit::Toggled::True)
+        })
+        .is_some()
+    });
+    match evaluate_javascript(&servo_test, webview.clone(), "c.checked") {
+        Ok(servo::JSValue::Boolean(b)) => assert!(b),
+        other => panic!("expected boolean, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_focus_and_blur_actions() {
+    let url = "data:text/html,<input aria-label='A'><input aria-label='B'>";
+    let (servo_test, delegate, _webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let b = find_node_by_role_and_label(root, Role::TextInput, "B");
+    let (target_node, target_tree) = b.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Focus,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        tree.state()
+            .focus()
+            .map_or(false, |f| f.label().as_deref() == Some("B"))
+    });
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let b = find_node_by_role_and_label(root, Role::TextInput, "B");
+    let (target_node, target_tree) = b.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Blur,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        tree.state()
+            .focus()
+            .map_or(true, |f| f.label().as_deref() != Some("B"))
+    });
+}
+
+/// Actions that arrive together are performed one after another, and one action's script can
+/// remove a later action's target: that action is skipped, and the ones after it still run.
+#[test]
+fn test_accessibility_lucina_action_on_a_node_an_earlier_action_removed() {
+    let url = "data:text/html,<script>window.clicks=[];</script>\
+               <button id='a' onclick=\"document.getElementById('b').remove();\
+               let junk=[];for(let k=0;k<200000;k++){junk.push({k});}junk=null;\
+               clicks.push('A')\">A</button>\
+               <button id='b' onclick=\"clicks.push('B')\">B</button>\
+               <button id='c' onclick=\"clicks.push('C')\">C</button>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let targets: Vec<_> = ["A", "B", "C"]
+        .into_iter()
+        .map(|label| find_node_by_role_and_label(root, Role::Button, label).locate())
+        .collect();
+    // Sent without spinning in between, so that layout resolves them in the same reflow.
+    for (target_node, target_tree) in targets {
+        servo_test
+            .servo
+            .forward_accessibility_action(ActionRequest {
+                action: Action::Click,
+                target_tree,
+                target_node,
+                data: None,
+            });
+    }
+    update_tree_until(&servo_test, &delegate, &mut tree, |tree| {
+        find_first_matching_node(tree.state().root(), |node| {
+            node.role() == Role::Button && node.label().as_deref() == Some("B")
+        })
+        .is_none()
+    });
+    spin_briefly(&servo_test, 500);
+
+    match evaluate_javascript(&servo_test, webview.clone(), "clicks.join(',')") {
+        Ok(servo::JSValue::String(s)) => assert_eq!(s, "A,C"),
+        other => panic!("expected string, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_scroll_actions() {
+    let url = "data:text/html,<div style='height:3000px'></div><button>Far</button>";
+    let (servo_test, delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let far = find_node_by_role_and_label(root, Role::Button, "Far");
+    let (target_node, target_tree) = far.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::ScrollIntoView,
+            target_tree,
+            target_node,
+            data: None,
+        });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut scrolled = false;
+    while std::time::Instant::now() < deadline && !scrolled {
+        servo_test.servo.spin_event_loop();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Ok(servo::JSValue::Number(n)) =
+            evaluate_javascript(&servo_test, webview.clone(), "window.scrollY")
+        {
+            scrolled = n > 0.0;
+        }
+    }
+    assert!(
+        scrolled,
+        "window.scrollY should be > 0 after ScrollIntoView"
+    );
+
+    let _ = evaluate_javascript(&servo_test, webview.clone(), "window.scrollTo(0, 0);");
+    let html = find_first_matching_node(tree.state().root(), |node| {
+        node.data().html_tag() == Some("html")
+    })
+    .expect("should have an html root node");
+    let (target_node, target_tree) = html.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::ScrollDown,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut scrolled = false;
+    while std::time::Instant::now() < deadline && !scrolled {
+        servo_test.servo.spin_event_loop();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        if let Ok(servo::JSValue::Number(n)) =
+            evaluate_javascript(&servo_test, webview.clone(), "window.scrollY")
+        {
+            scrolled = n > 0.0;
+        }
+    }
+    assert!(
+        scrolled,
+        "window.scrollY should be > 0 after ScrollDown on the root"
+    );
+    let _ = &delegate;
+}
+
+#[test]
+fn test_accessibility_lucina_disabled_button_refuses_click() {
+    let url = "data:text/html,<button disabled onclick='window.clicked=1'>No</button>";
+    let (servo_test, _delegate, webview, mut tree) = build_webview_and_tree(url);
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let button = find_node_by_role_and_label(root, Role::Button, "No");
+    assert!(button.is_disabled());
+    assert!(!node_supports_action(&button, Action::Click));
+
+    let (target_node, target_tree) = button.locate();
+    servo_test
+        .servo
+        .forward_accessibility_action(ActionRequest {
+            action: Action::Click,
+            target_tree,
+            target_node,
+            data: None,
+        });
+    spin_briefly(&servo_test, 500);
+    match evaluate_javascript(&servo_test, webview.clone(), "window.clicked === undefined") {
+        Ok(servo::JSValue::Boolean(b)) => assert!(b),
+        other => panic!("expected boolean, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_accessibility_lucina_names_levels_urls_hidden() {
+    let url = "data:text/html,<h2>Title</h2><a href='https://example.org/x'>X</a><img alt='A cat' src='data:, '>\
+               <span id='l'>Lab</span><button aria-labelledby='l'>ignored</button>\
+               <button aria-label='Close'>x</button><input title='Tip'>\
+               <div aria-hidden='true'><button>Secret</button></div>";
+    let (servo_test, _delegate, _webview, mut tree) = build_webview_and_tree(url);
+    let _ = &servo_test;
+
+    let root = assert_tree_structure_and_get_root_web_area(&tree);
+    let heading = find_node_by_role_and_label(root, Role::Heading, "Title");
+    assert_eq!(heading.level(), Some(2));
+
+    let link = find_node_by_role_and_label(root, Role::Link, "X");
+    assert!(
+        link.url().map_or(false, |u| u.ends_with("/x")),
+        "link url should end with /x, got {:?}",
+        link.url()
+    );
+
+    let image = find_node_by_role_and_label(root, Role::Image, "A cat");
+    assert_eq!(image.label(), Some("A cat".to_owned()));
+
+    let labelled = find_node_by_role_and_label(root, Role::Button, "Lab");
+    assert_eq!(labelled.label(), Some("Lab".to_owned()));
+    let close = find_node_by_role_and_label(root, Role::Button, "Close");
+    assert_eq!(close.label(), Some("Close".to_owned()));
+    let tip = find_node_by_role_and_label(root, Role::TextInput, "Tip");
+    assert_eq!(tip.label(), Some("Tip".to_owned()));
+
+    let hidden = find_first_matching_node(root, |node| {
+        node.data().html_tag() == Some("div") && node.is_hidden()
+    })
+    .expect("aria-hidden div should be hidden");
+    assert!(hidden.is_hidden());
 }

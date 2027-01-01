@@ -241,8 +241,8 @@ impl WebGLValidator for TexImage3DValidator<'_> {
 
         // GL_INVALID_OPERATION is generated if target is GL_TEXTURE_3D and
         // format is GL_DEPTH_COMPONENT, or GL_DEPTH_STENCIL.
-        if target == TexImageTarget::Texture3D &&
-            (format == TexFormat::DepthComponent || format == TexFormat::DepthStencil)
+        if target == TexImageTarget::Texture3D
+            && (format == TexFormat::DepthComponent || format == TexFormat::DepthStencil)
         {
             context.webgl_error(InvalidOperation);
             return Err(TexImageValidationError::InvalidTypeForFormat);

@@ -632,6 +632,18 @@ impl Node {
         cx: &mut JSContext,
         event_type: Atom,
     ) {
+        self.fire_synthetic_pointer_event(cx, event_type, false);
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#fire-a-synthetic-pointer-event>, with the not
+    /// trusted flag unset when `trusted`: for the user agent's own clicks, such as an accessibility
+    /// action's.
+    pub(crate) fn fire_synthetic_pointer_event(
+        &self,
+        cx: &mut JSContext,
+        event_type: Atom,
+        trusted: bool,
+    ) {
         // Spec says the choice of which global to create the pointer event
         // on is not well-defined,
         // and refers to heycam/webidl#135
@@ -674,7 +686,7 @@ impl Node {
         pointer_event.upcast::<Event>().set_composed(true);
 
         // Step 5. If the not trusted flag is set, initialize event's isTrusted attribute to false.
-        pointer_event.upcast::<Event>().set_trusted(false);
+        pointer_event.upcast::<Event>().set_trusted(trusted);
 
         // Step 6,8. TODO keyboard modifiers
 
@@ -1088,8 +1100,8 @@ impl Node {
     fn is_host_including_inclusive_ancestor(&self, child: &Node) -> bool {
         // An object A is a host-including inclusive ancestor of an object B, if either A is an inclusive ancestor of B,
         // or if B’s root has a non-null host and A is a host-including inclusive ancestor of B’s root’s host.
-        self.is_inclusive_ancestor_of(child) ||
-            child
+        self.is_inclusive_ancestor_of(child)
+            || child
                 .GetRootNode(&GetRootNodeOptions::empty())
                 .downcast::<DocumentFragment>()
                 .and_then(|fragment| fragment.host())
@@ -1440,8 +1452,8 @@ impl Node {
 
         // Step 3. If child is non-null and its parent is not newParent, then throw a
         // "NotFoundError" DOMException.
-        if let Some(child) = child &&
-            !new_parent.is_parent_of(child)
+        if let Some(child) = child
+            && !new_parent.is_parent_of(child)
         {
             return Err(Error::NotFound(Some(
                 "`child` node's parent node is not `newParent`".into(),
@@ -1460,13 +1472,13 @@ impl Node {
                     )));
                 }
             },
-            NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) |
-            NodeTypeId::CharacterData(CharacterDataTypeId::Comment) |
-            NodeTypeId::Element(_) => (),
-            NodeTypeId::DocumentFragment(_) |
-            NodeTypeId::DocumentType |
-            NodeTypeId::Document(_) |
-            NodeTypeId::Attr => {
+            NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction)
+            | NodeTypeId::CharacterData(CharacterDataTypeId::Comment)
+            | NodeTypeId::Element(_) => (),
+            NodeTypeId::DocumentFragment(_)
+            | NodeTypeId::DocumentType
+            | NodeTypeId::Document(_)
+            | NodeTypeId::Attr => {
                 return Err(Error::HierarchyRequest(Some(
                     "To move `node` into a `newParent`, it must be an Element".into(),
                 )));
@@ -1559,9 +1571,9 @@ impl Node {
 
         // Step 15. If oldParent’s root is a shadow root, and oldParent is a slot whose assigned
         // nodes is empty, then run signal a slot change for oldParent.
-        if old_parent.is_in_a_shadow_tree() &&
-            let Some(slot_element) = old_parent.downcast::<HTMLSlotElement>() &&
-            !slot_element.has_assigned_nodes()
+        if old_parent.is_in_a_shadow_tree()
+            && let Some(slot_element) = old_parent.downcast::<HTMLSlotElement>()
+            && !slot_element.has_assigned_nodes()
         {
             slot_element.signal_a_slot_change(cx);
         }
@@ -1608,9 +1620,9 @@ impl Node {
         // node is a slottable, then assign a slot for node.
         if let Some(shadow_root) = new_parent
             .downcast::<Element>()
-            .and_then(Element::shadow_root) &&
-            shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
-            (node.is::<Element>() || node.is::<Text>())
+            .and_then(Element::shadow_root)
+            && shadow_root.SlotAssignment() == SlotAssignmentMode::Named
+            && (node.is::<Element>() || node.is::<Text>())
         {
             rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(node)));
             slottable.assign_a_slot(cx);
@@ -1618,9 +1630,9 @@ impl Node {
 
         // Step 23. If newParent’s root is a shadow root, and newParent is a slot whose assigned
         // nodes is empty, then run signal a slot change for newParent.
-        if new_parent.is_in_a_shadow_tree() &&
-            let Some(slot_element) = new_parent.downcast::<HTMLSlotElement>() &&
-            !slot_element.has_assigned_nodes()
+        if new_parent.is_in_a_shadow_tree()
+            && let Some(slot_element) = new_parent.downcast::<HTMLSlotElement>()
+            && !slot_element.has_assigned_nodes()
         {
             slot_element.signal_a_slot_change(cx);
         }
@@ -1639,9 +1651,9 @@ impl Node {
                 .moving_steps(cx, &MoveContext::new(&old_parent, is_subtree_root));
 
             // Step 25.3. If inclusiveDescendant is custom and newParent is connected,
-            if let Some(descendant) = descendant.downcast::<Element>() &&
-                descendant.is_custom() &&
-                new_parent.is_connected()
+            if let Some(descendant) = descendant.downcast::<Element>()
+                && descendant.is_custom()
+                && new_parent.is_connected()
             {
                 // then enqueue a custom element callback reaction with
                 // inclusiveDescendant, callback name "connectedMoveCallback", and « ».
@@ -1761,8 +1773,8 @@ impl Node {
         shadow_including: ShadowIncluding,
     ) -> impl Iterator<Item = DomRoot<Node>> + use<> {
         SimpleNodeIterator::new(Some(DomRoot::from_ref(self)), move |n| {
-            if shadow_including == ShadowIncluding::Yes &&
-                let Some(shadow_root) = n.downcast::<ShadowRoot>()
+            if shadow_including == ShadowIncluding::Yes
+                && let Some(shadow_root) = n.downcast::<ShadowRoot>()
             {
                 return Some(DomRoot::from_ref(shadow_root.Host().upcast::<Node>()));
             }
@@ -1778,8 +1790,8 @@ impl Node {
         UnrootedSimpleNodeIterator::new(
             Some(UnrootedDom::from_ref(self, no_gc)),
             move |node, no_gc| {
-                if shadow_including == ShadowIncluding::Yes &&
-                    let Some(shadow_root) = node.downcast::<ShadowRoot>()
+                if shadow_including == ShadowIncluding::Yes
+                    && let Some(shadow_root) = node.downcast::<ShadowRoot>()
                 {
                     return Some(UnrootedDom::upcast(shadow_root.host_unrooted(no_gc)));
                 }
@@ -1855,8 +1867,9 @@ impl Node {
     }
 
     pub(crate) fn is_connected_with_browsing_context(&self, no_gc: &NoGC) -> bool {
-        self.is_connected() &&
-            self.owner_document_unrooted(no_gc)
+        self.is_connected()
+            && self
+                .owner_document_unrooted(no_gc)
                 .browsing_context()
                 .is_some()
     }
@@ -1944,8 +1957,8 @@ impl Node {
             let Some(root) = potential_host.shadow_root() else {
                 return false;
             };
-            !root.is_user_agent_widget() ||
-                servo_config::pref!(inspector_show_servo_internal_shadow_roots)
+            !root.is_user_agent_widget()
+                || servo_config::pref!(inspector_show_servo_internal_shadow_roots)
         });
 
         let num_children = if is_shadow_host {
@@ -2159,9 +2172,9 @@ impl Node {
         let is_shadow_root_with_slots = self
             .downcast::<ShadowRoot>()
             .is_some_and(|shadow_root| shadow_root.has_slot_descendants());
-        if !is_shadow_root_with_slots &&
-            !self.is::<HTMLSlotElement>() &&
-            matches!(force, ForceSlottableNodeReconciliation::Skip)
+        if !is_shadow_root_with_slots
+            && !self.is::<HTMLSlotElement>()
+            && matches!(force, ForceSlottableNodeReconciliation::Skip)
         {
             return;
         }
@@ -2338,8 +2351,8 @@ impl Node {
         self.downcast::<Element>()
             .and_then(Element::style_without_reflow)
             .is_some_and(|style| {
-                *style.get__moz_inert() == Inert::Inert ||
-                    *style.get_interactivity() == Interactivity::Inert
+                *style.get__moz_inert() == Inert::Inert
+                    || *style.get_interactivity() == Interactivity::Inert
             })
     }
 
@@ -2589,8 +2602,8 @@ impl Node {
         }
 
         // Step 3. If child is non-null and its parent is not parent, then throw a "NotFoundError" DOMException.
-        if let Some(child) = child &&
-            !parent.is_parent_of(child)
+        if let Some(child) = child
+            && !parent.is_parent_of(child)
         {
             return Err(Error::NotFound(Some(
                 "Child is non-null and its parent is not parent".to_owned(),
@@ -2615,10 +2628,10 @@ impl Node {
                     )));
                 }
             },
-            NodeTypeId::DocumentFragment(_) |
-            NodeTypeId::Element(_) |
-            NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) |
-            NodeTypeId::CharacterData(CharacterDataTypeId::Comment) => (),
+            NodeTypeId::DocumentFragment(_)
+            | NodeTypeId::Element(_)
+            | NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction)
+            | NodeTypeId::CharacterData(CharacterDataTypeId::Comment) => (),
             // Step 4. If node is not a DocumentFragment, DocumentType, Element,
             // or CharacterData node, then throw a "HierarchyRequestError" DOMException.
             NodeTypeId::Document(_) | NodeTypeId::Attr => {
@@ -2655,8 +2668,8 @@ impl Node {
                                         .into(),
                                 )));
                             }
-                            if let Some(child) = child &&
-                                child
+                            if let Some(child) = child
+                                && child
                                     .inclusively_following_siblings_unrooted(no_gc)
                                     .any(|sibling| sibling.is_doctype() && !excluded(&sibling))
                             {
@@ -2683,8 +2696,8 @@ impl Node {
                             "Parent has an element child".to_owned(),
                         )));
                     }
-                    if let Some(child) = child &&
-                        child
+                    if let Some(child) = child
+                        && child
                             .inclusively_following_siblings_unrooted(no_gc)
                             .any(|following| following.is_doctype() && !excluded(&following))
                     {
@@ -2868,9 +2881,9 @@ impl Node {
 
             // Step 7.4 If parent is a shadow host whose shadow root’s slot assignment is "named"
             // and node is a slottable, then assign a slot for node.
-            if let Some(ref shadow_root) = parent_shadow_root &&
-                shadow_root.SlotAssignment() == SlotAssignmentMode::Named &&
-                (kid.is::<Element>() || kid.is::<Text>())
+            if let Some(ref shadow_root) = parent_shadow_root
+                && shadow_root.SlotAssignment() == SlotAssignmentMode::Named
+                && (kid.is::<Element>() || kid.is::<Text>())
             {
                 rooted!(&in(cx) let slottable = Slottable(Dom::from_ref(kid)));
                 slottable.assign_a_slot(cx);
@@ -2878,9 +2891,9 @@ impl Node {
 
             // Step 7.5 If parent’s root is a shadow root, and parent is a slot whose assigned nodes
             // is the empty list, then run signal a slot change for parent.
-            if parent_in_shadow_tree &&
-                let Some(slot_element) = parent_as_slot &&
-                !slot_element.has_assigned_nodes()
+            if parent_in_shadow_tree
+                && let Some(slot_element) = parent_as_slot
+                && !slot_element.has_assigned_nodes()
             {
                 slot_element.signal_a_slot_change(cx);
             }
@@ -2897,8 +2910,8 @@ impl Node {
 
                 // From <https://github.com/whatwg/dom/issues/833>:
                 // try_upgrade_element fires even for disconnected elements.
-                if let Some(element) = descendant.downcast::<Element>() &&
-                    !element.is_custom()
+                if let Some(element) = descendant.downcast::<Element>()
+                    && !element.is_custom()
                 {
                     try_upgrade_element(cx, element);
                 }
@@ -2948,9 +2961,9 @@ impl Node {
                 // document to inclusiveDescendant’s custom element registry’s
                 // scoped document set.
                 else if let Some(shadow_root) =
-                    DomRoot::downcast::<ShadowRoot>(descendant.clone()) &&
-                    let Some(custom_element_registry) = shadow_root.custom_element_registry() &&
-                    custom_element_registry.is_scoped()
+                    DomRoot::downcast::<ShadowRoot>(descendant.clone())
+                    && let Some(custom_element_registry) = shadow_root.custom_element_registry()
+                    && custom_element_registry.is_scoped()
                 {
                     custom_element_registry.add_scoped_document(shadow_root.owner_doc());
                 }
@@ -3171,9 +3184,9 @@ impl Node {
 
         // Step 9. If parent’s root is a shadow root, and parent is a slot whose assigned nodes is the empty list,
         // then run signal a slot change for parent.
-        if parent.is_in_a_shadow_tree() &&
-            let Some(slot_element) = parent.downcast::<HTMLSlotElement>() &&
-            !slot_element.has_assigned_nodes()
+        if parent.is_in_a_shadow_tree()
+            && let Some(slot_element) = parent.downcast::<HTMLSlotElement>()
+            && !slot_element.has_assigned_nodes()
         {
             slot_element.signal_a_slot_change(cx);
         }
@@ -3670,9 +3683,9 @@ impl Node {
         // Return the first slotted node if this is a `<slot>` that has slotted nodes.
         // Important here is that fallback content (`self.first_child()`) is returned
         // if there are no slotted nodes.
-        if let Some(slot_element) = element.downcast::<HTMLSlotElement>() &&
-            slot_element.has_assigned_nodes() &&
-            let Some(assigned_node) = slot_element.assigned_nodes().first()
+        if let Some(slot_element) = element.downcast::<HTMLSlotElement>()
+            && slot_element.has_assigned_nodes()
+            && let Some(assigned_node) = slot_element.assigned_nodes().first()
         {
             return Some(assigned_node.0.as_unrooted(no_gc));
         }
@@ -3832,8 +3845,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
     /// <https://dom.spec.whatwg.org/#dom-node-getrootnode>
     fn GetRootNode(&self, options: &GetRootNodeOptions) -> DomRoot<Node> {
-        if !options.composed &&
-            let Some(shadow_root) = self.containing_shadow_root()
+        if !options.composed
+            && let Some(shadow_root) = self.containing_shadow_root()
         {
             return DomRoot::upcast(shadow_root);
         }
@@ -4013,9 +4026,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
 
         // Step 8. Let nodes be node’s children if node is a DocumentFragment node; otherwise « node ».
         rooted_vec!(let mut nodes);
-        let nodes = if node.type_id() ==
-            NodeTypeId::DocumentFragment(DocumentFragmentTypeId::DocumentFragment) ||
-            node.type_id() == NodeTypeId::DocumentFragment(DocumentFragmentTypeId::ShadowRoot)
+        let nodes = if node.type_id()
+            == NodeTypeId::DocumentFragment(DocumentFragmentTypeId::DocumentFragment)
+            || node.type_id() == NodeTypeId::DocumentFragment(DocumentFragmentTypeId::ShadowRoot)
         {
             nodes.extend(node.children().map(|node| Dom::from_ref(&*node)));
             nodes.as_ref_slice()
@@ -4192,24 +4205,24 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         fn is_equal_doctype(node: &Node, other: &Node) -> bool {
             let doctype = node.downcast::<DocumentType>().unwrap();
             let other_doctype = other.downcast::<DocumentType>().unwrap();
-            (*doctype.name() == *other_doctype.name()) &&
-                (*doctype.public_id() == *other_doctype.public_id()) &&
-                (*doctype.system_id() == *other_doctype.system_id())
+            (*doctype.name() == *other_doctype.name())
+                && (*doctype.public_id() == *other_doctype.public_id())
+                && (*doctype.system_id() == *other_doctype.system_id())
         }
         fn is_equal_element(node: &Node, other: &Node) -> bool {
             let element = node.downcast::<Element>().unwrap();
             let other_element = other.downcast::<Element>().unwrap();
-            (*element.namespace() == *other_element.namespace()) &&
-                (*element.prefix() == *other_element.prefix()) &&
-                (*element.local_name() == *other_element.local_name()) &&
-                (element.attrs().borrow().len() == other_element.attrs().borrow().len())
+            (*element.namespace() == *other_element.namespace())
+                && (*element.prefix() == *other_element.prefix())
+                && (*element.local_name() == *other_element.local_name())
+                && (element.attrs().borrow().len() == other_element.attrs().borrow().len())
         }
         fn is_equal_processinginstruction(node: &Node, other: &Node) -> bool {
             let pi = node.downcast::<ProcessingInstruction>().unwrap();
             let other_pi = other.downcast::<ProcessingInstruction>().unwrap();
-            (*pi.target() == *other_pi.target()) &&
-                (*pi.upcast::<CharacterData>().data() ==
-                    *other_pi.upcast::<CharacterData>().data())
+            (*pi.target() == *other_pi.target())
+                && (*pi.upcast::<CharacterData>().data()
+                    == *other_pi.upcast::<CharacterData>().data())
         }
         fn is_equal_characterdata(node: &Node, other: &Node) -> bool {
             let characterdata = node.downcast::<CharacterData>().unwrap();
@@ -4219,9 +4232,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         fn is_equal_attr(node: &Node, other: &Node) -> bool {
             let attr = node.downcast::<Attr>().unwrap();
             let other_attr = other.downcast::<Attr>().unwrap();
-            (*attr.namespace() == *other_attr.namespace()) &&
-                (attr.local_name() == other_attr.local_name()) &&
-                (**attr.value() == **other_attr.value())
+            (*attr.namespace() == *other_attr.namespace())
+                && (attr.local_name() == other_attr.local_name())
+                && (**attr.value() == **other_attr.value())
         }
         fn is_equal_element_attrs(node: &Node, other: &Node) -> bool {
             let element = node.downcast::<Element>().unwrap();
@@ -4229,9 +4242,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
             assert!(element.attrs().borrow().len() == other_element.attrs().borrow().len());
             element.attrs().borrow().iter().all(|attr| {
                 other_element.attrs().borrow().iter().any(|other_attr| {
-                    (*attr.namespace() == *other_attr.namespace()) &&
-                        (attr.local_name() == other_attr.local_name()) &&
-                        (**attr.value() == **other_attr.value())
+                    (*attr.namespace() == *other_attr.namespace())
+                        && (attr.local_name() == other_attr.local_name())
+                        && (**attr.value() == **other_attr.value())
                 })
             })
         }
@@ -4251,8 +4264,8 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 {
                     return false;
                 },
-                NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) |
-                NodeTypeId::CharacterData(CharacterDataTypeId::Comment)
+                NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))
+                | NodeTypeId::CharacterData(CharacterDataTypeId::Comment)
                     if !is_equal_characterdata(this, node) =>
                 {
                     return false;
@@ -4335,28 +4348,28 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         // This substep seems lacking in test coverage.
         // We hit this when comparing two attributes that have the
         // same owner element.
-        if let Some(node2) = node2 &&
-            Some(node2) == node1 &&
-            let (Some(a1), Some(a2)) = (attr1, attr2)
+        if let Some(node2) = node2
+            && Some(node2) == node1
+            && let (Some(a1), Some(a2)) = (attr1, attr2)
         {
             let attrs = node2.downcast::<Element>().unwrap().attrs();
             // go through the attrs in order to see if self
             // or other is first; spec is clear that we
             // want value-equality, not reference-equality
             for attr in attrs.borrow().iter() {
-                if (*attr.namespace() == *a1.namespace()) &&
-                    (attr.local_name() == a1.local_name()) &&
-                    (**attr.value() == **a1.value())
+                if (*attr.namespace() == *a1.namespace())
+                    && (attr.local_name() == a1.local_name())
+                    && (**attr.value() == **a1.value())
                 {
-                    return NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC +
-                        NodeConstants::DOCUMENT_POSITION_PRECEDING;
+                    return NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
+                        + NodeConstants::DOCUMENT_POSITION_PRECEDING;
                 }
-                if (*attr.namespace() == *a2.namespace()) &&
-                    (attr.local_name() == a2.local_name()) &&
-                    (**attr.value() == **a2.value())
+                if (*attr.namespace() == *a2.namespace())
+                    && (attr.local_name() == a2.local_name())
+                    && (**attr.value() == **a2.value())
                 {
-                    return NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC +
-                        NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+                    return NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC
+                        + NodeConstants::DOCUMENT_POSITION_FOLLOWING;
                 }
             }
             // both attrs have node2 as their owner element, so
@@ -4383,9 +4396,9 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
                 NodeConstants::DOCUMENT_POSITION_FOLLOWING
             };
 
-            return arbitrary_order +
-                NodeConstants::DOCUMENT_POSITION_DISCONNECTED +
-                NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
+            return arbitrary_order
+                + NodeConstants::DOCUMENT_POSITION_DISCONNECTED
+                + NodeConstants::DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC;
         }
 
         // Comparison goes here:
@@ -4399,21 +4412,21 @@ impl NodeMethods<crate::DomTypeHolder> for Node {
         // Step 7. If node1 is an ancestor of node2 and attr1 is null, or node1 is node2
         // and attr2 is non-null, then return the result of adding
         // DOCUMENT_POSITION_CONTAINS to DOCUMENT_POSITION_PRECEDING.
-        if (containment_flags.contains(DomPositionContainment::AContainsB) && attr1.is_none()) ||
-            (node1 == node2 && attr2.is_some())
+        if (containment_flags.contains(DomPositionContainment::AContainsB) && attr1.is_none())
+            || (node1 == node2 && attr2.is_some())
         {
-            return NodeConstants::DOCUMENT_POSITION_CONTAINS +
-                NodeConstants::DOCUMENT_POSITION_PRECEDING;
+            return NodeConstants::DOCUMENT_POSITION_CONTAINS
+                + NodeConstants::DOCUMENT_POSITION_PRECEDING;
         }
 
         // Step 8. If node1 is a descendant of node2 and attr2 is null, or node1 is node2
         // and attr1 is non-null, then return the result of adding
         // DOCUMENT_POSITION_CONTAINED_BY to DOCUMENT_POSITION_FOLLOWING.
-        if (containment_flags.contains(DomPositionContainment::BContainsA) && attr2.is_none()) ||
-            (node1 == node2 && attr1.is_some())
+        if (containment_flags.contains(DomPositionContainment::BContainsA) && attr2.is_none())
+            || (node1 == node2 && attr1.is_some())
         {
-            return NodeConstants::DOCUMENT_POSITION_CONTAINED_BY +
-                NodeConstants::DOCUMENT_POSITION_FOLLOWING;
+            return NodeConstants::DOCUMENT_POSITION_CONTAINED_BY
+                + NodeConstants::DOCUMENT_POSITION_FOLLOWING;
         }
 
         // Step 9. If node1 is preceding node2, then return DOCUMENT_POSITION_PRECEDING.
@@ -4556,8 +4569,8 @@ impl VirtualMethods for Node {
             s.children_changed(cx, mutation);
         }
 
-        if let Some(data) = self.rare_data.borrow().as_ref() &&
-            let Some(list) = data.child_list.get()
+        if let Some(data) = self.rare_data.borrow().as_ref()
+            && let Some(list) = data.child_list.get()
         {
             list.as_children_list().children_changed(mutation);
         }
@@ -4588,8 +4601,8 @@ impl VirtualMethods for Node {
             return;
         }
 
-        if event.type_() == atom!("keydown") &&
-            let Some(event) = event.downcast::<KeyboardEvent>()
+        if event.type_() == atom!("keydown")
+            && let Some(event) = event.downcast::<KeyboardEvent>()
         {
             self.owner_document()
                 .event_handler()

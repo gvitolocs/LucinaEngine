@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-audio"
+name = "lucina-media-audio"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

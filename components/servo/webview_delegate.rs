@@ -8,11 +8,12 @@ use std::rc::Rc;
 use embedder_traits::{
     AlertResponse, AllowOrDeny, AuthenticationResponse, BluetoothDeviceDescription,
     ConfirmResponse, ConsoleLogLevel, ContextMenuAction, ContextMenuElementInformation,
-    ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlResponse, FilePickerRequest,
-    FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus, MediaSessionEvent,
-    NewWebViewDetails, Notification, PermissionFeature, PromptResponse, RgbColor, ScreenGeometry,
-    SelectElementOptionOrOptgroup, SelectElementRequest, SimpleDialogRequest, TraversalId,
-    WebResourceRequest, WebResourceResponse, WebResourceResponseMsg,
+    ContextMenuItem, Cursor, DownloadId, EmbedderControlId, EmbedderControlResponse,
+    FilePickerRequest, FilterPattern, InputEventId, InputEventResult, InputMethodType, LoadStatus,
+    MediaSessionEvent, NewWebViewDetails, Notification, PermissionFeature, PromptResponse,
+    RgbColor, ScreenGeometry, SelectElementOptionOrOptgroup, SelectElementRequest,
+    SimpleDialogRequest, TraversalId, WebResourceRequest, WebResourceResponse,
+    WebResourceResponseMsg,
 };
 use paint_api::rendering_context::RenderingContext;
 use servo_base::generic_channel::{GenericCallback, GenericSender, SendError};
@@ -326,8 +327,8 @@ impl InterceptedWebResourceLoad {
 
 impl Drop for InterceptedWebResourceLoad {
     fn drop(&mut self) {
-        if !self.finished &&
-            let Err(error) = self
+        if !self.finished
+            && let Err(error) = self
                 .response_sender
                 .send(WebResourceResponseMsg::FinishLoad)
         {
@@ -984,6 +985,37 @@ pub trait WebViewDelegate {
     /// the page will enter or leave fullscreen state internally according to the [Fullscreen
     /// API](https://fullscreen.spec.whatwg.org/).
     fn notify_fullscreen_state_changed(&self, _webview: WebView, _is_fullscreen: bool) {}
+
+    /// A navigation in this [`WebView`] turned out to be a download (`Content-Disposition:
+    /// attachment`, a link with a `download` attribute, or a type Servo cannot show), so the
+    /// page stays and the response is saved as `file_name` in the downloads directory. `total`
+    /// is the size in bytes if the server gave it. Cancel it with [`WebView::cancel_download`].
+    fn notify_download_started(
+        &self,
+        _webview: WebView,
+        _id: DownloadId,
+        _file_name: String,
+        _total: Option<u64>,
+    ) {
+    }
+    /// A running download has written `received` bytes; sent at most four times a second.
+    fn notify_download_progress(
+        &self,
+        _webview: WebView,
+        _id: DownloadId,
+        _received: u64,
+        _total: Option<u64>,
+    ) {
+    }
+    /// A download ended: `Ok` with the path of the complete file, or `Err` with the reason it
+    /// failed or was cancelled (its partial file is already deleted).
+    fn notify_download_finished(
+        &self,
+        _webview: WebView,
+        _id: DownloadId,
+        _result: Result<PathBuf, String>,
+    ) {
+    }
 
     /// Whether or not to allow a [`WebView`] to load a URL in its main frame or one of its
     /// nested `<iframe>`s. [`NavigationRequest`]s are accepted by default.

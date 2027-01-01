@@ -107,10 +107,10 @@ impl VirtualMethods for MathMLElement {
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         // TODO(tannal) Add `displaystyle` and `scriptlevel`.
         match attr.local_name() {
-            &local_name!("mathcolor") |
-            &local_name!("mathbackground") |
-            &local_name!("mathsize") |
-            &local_name!("dir") => true,
+            &local_name!("mathcolor")
+            | &local_name!("mathbackground")
+            | &local_name!("mathsize")
+            | &local_name!("dir") => true,
             _ => self
                 .super_type()
                 .unwrap()
@@ -228,8 +228,8 @@ impl<'dom> LayoutDom<'dom, MathMLElement> {
         if let Some(value) = element.get_attr_val_for_layout(&ns!(), &LocalName::from(attr_name)) {
             let mut parser = cssparser::Parser::new(value);
             if let Ok(property) =
-                parser.parse_entirely(|parse_input| parse(parser_context, parse_input)) &&
-                predicate(&property)
+                parser.parse_entirely(|parse_input| parse(parser_context, parse_input))
+                && predicate(&property)
             {
                 push(property);
             }

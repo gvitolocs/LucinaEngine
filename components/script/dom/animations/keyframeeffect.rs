@@ -216,9 +216,9 @@ impl KeyframeEffectMethods<crate::DomTypeHolder> for KeyframeEffect {
                     output_keyframe.handle(),
                     &property_name,
                     value.handle(),
-                    PropertyFlags::ENUMERABLE |
-                        PropertyFlags::WRITABLE |
-                        PropertyFlags::CONFIGURABLE,
+                    PropertyFlags::ENUMERABLE
+                        | PropertyFlags::WRITABLE
+                        | PropertyFlags::CONFIGURABLE,
                 );
                 if !success {
                     if cfg!(debug_assertions) {

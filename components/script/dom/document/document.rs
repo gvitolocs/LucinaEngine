@@ -175,6 +175,7 @@ use crate::dom::focusevent::FocusEvent;
 use crate::dom::globalscope::GlobalScope;
 use crate::dom::hashchangeevent::HashChangeEvent;
 use crate::dom::history::History;
+use crate::dom::html::htmlallcollection::HTMLAllCollection;
 use crate::dom::html::htmlanchorelement::HTMLAnchorElement;
 use crate::dom::html::htmlareaelement::HTMLAreaElement;
 use crate::dom::html::htmlbaseelement::HTMLBaseElement;
@@ -332,8 +333,8 @@ impl RefreshRedirectDue {
         // automatic features browsing context flag set,
         // then navigate document's node navigable to urlRecord using document,
         // with historyHandling set to "replace".
-        if self.from_meta_element &&
-            window.Document().has_active_sandboxing_flag(
+        if self.from_meta_element
+            && window.Document().has_active_sandboxing_flag(
                 SandboxingFlagSet::SANDBOXED_AUTOMATIC_FEATURES_BROWSING_CONTEXT_FLAG,
             )
         {
@@ -486,6 +487,7 @@ pub(crate) struct Document {
     scripts: MutNullableDom<HTMLCollection>,
     anchors: MutNullableDom<HTMLCollection>,
     applets: MutNullableDom<HTMLCollection>,
+    all: MutNullableDom<HTMLAllCollection>,
     /// Information about the `<iframes>` in this [`Document`].
     iframes: IFrameCollection,
     /// Shared locks used for style attributes, author-origin stylesheets, and user and
@@ -589,6 +591,10 @@ pub(crate) struct Document {
     salvageable: Cell<bool>,
     /// Whether the document was aborted with an active parser
     active_parser_was_aborted: Cell<bool>,
+    /// Whether this document is the engine's own text for a failed navigation (a certificate error page,
+    /// a crash page). Only such a document may ask the network layer to do anything at all, and it is
+    /// what makes its requests to the internal addresses internal ones.
+    internal_document: Cell<bool>,
     /// Whether the unload event has already been fired.
     fired_unload: Cell<bool>,
     /// List of responsive images
@@ -830,6 +836,10 @@ pub(crate) struct Document {
     /// <https://html.spec.whatwg.org/multipage/#concept-settings-object-module-map>
     #[ignore_malloc_size_of = "mozjs"]
     module_map: DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>>,
+
+    /// Whether the embedder's user scripts already ran for this document. User scripts must run
+    /// once per document, even if the `<head>` element is removed and re-inserted.
+    userscripts_executed: Cell<bool>,
 }
 
 impl Document {
@@ -837,6 +847,12 @@ impl Document {
         &self,
     ) -> &DomRefCell<HashMapTracedValues<ModuleRequest, ModuleStatus>> {
         &self.module_map
+    }
+
+    /// Claims the single user script execution slot of this document, returning `false` if the
+    /// embedder's user scripts already ran.
+    pub(crate) fn claim_userscript_execution(&self) -> bool {
+        !self.userscripts_executed.replace(true)
     }
 
     pub(crate) fn history(&self, cx: &mut JSContext) -> DomRoot<History> {
@@ -1123,8 +1139,8 @@ impl Document {
         // > A Document d is said to be fully active when d is the active document of a
         // > navigable navigable, and either navigable is a top-level traversable or
         // > navigable's container document is fully active.
-        self.is_active() &&
-            (self.window.is_top_level() || self.activity.get() == DocumentActivity::FullyActive)
+        self.is_active()
+            && (self.window.is_top_level() || self.activity.get() == DocumentActivity::FullyActive)
     }
 
     /// <https://html.spec.whatwg.org/multipage/#nav-document>
@@ -1134,9 +1150,9 @@ impl Document {
         // The first two checks stand in for when the document is not the active session history
         // entry's document, as when that happens they will be false. The session history entry
         // is not really implemented in script in the same way the specification says.
-        self.browsing_context().is_some() &&
-            !self.window_detached() &&
-            self.activity.get() != DocumentActivity::Inactive
+        self.browsing_context().is_some()
+            && !self.window_detached()
+            && self.activity.get() != DocumentActivity::Inactive
     }
 
     #[inline]
@@ -1247,7 +1263,13 @@ impl Document {
     /// TODO: Remove this when we create documents after processing headers
     pub(crate) fn mark_as_internal(&self) {
         *self.origin.borrow_mut() = MutableOrigin::new(ImmutableOrigin::new_opaque());
+        self.internal_document.set(true);
         self.window().update_jsprincipals_from_document(self);
+    }
+
+    /// Whether this is a document the engine wrote itself, rather than one a server sent.
+    pub(crate) fn is_internal_document(&self) -> bool {
+        self.internal_document.get()
     }
 
     pub(crate) fn set_protocol_handler_automation_mode(&self, mode: CustomHandlersAutomationMode) {
@@ -1317,8 +1339,8 @@ impl Document {
         // FIXME: This should check the dirty bit on the document,
         // not the document element. Needs some layout changes to make
         // that workable.
-        if let Some(root) = self.get_document_element_unrooted(no_gc) &&
-            root.has_dirty_descendants()
+        if let Some(root) = self.get_document_element_unrooted(no_gc)
+            && root.has_dirty_descendants()
         {
             condition.insert(RestyleReason::DOMChanged);
         }
@@ -1573,6 +1595,8 @@ impl Document {
     }
 
     pub(crate) fn notify_embedder_of_load_completion(&self) {
+        // LucinaNet: once a page has loaded, its never-called functions' parse trees can go (Brimstone only).
+        crate::event_loop::lazy_trim_idle::request();
         if self.window().is_top_level() && !self.loader().aborted() {
             self.send_to_embedder(EmbedderMsg::NotifyLoadStatusChanged(
                 self.webview_id(),
@@ -2302,8 +2326,8 @@ impl Document {
         // to fire an event named hashchange at document's relevant global object, using HashChangeEvent,
         // with the oldURL attribute initialized to the serialization of oldURL
         // and the newURL attribute initialized to the serialization of entry's URL.
-        if old_url.as_url()[Position::BeforeFragment..] !=
-            new_url.as_url()[Position::BeforeFragment..]
+        if old_url.as_url()[Position::BeforeFragment..]
+            != new_url.as_url()[Position::BeforeFragment..]
         {
             let window = Trusted::new(self.owner_window().deref());
             let old_url = old_url.to_string();
@@ -2371,13 +2395,15 @@ impl Document {
         }
 
         // Step 8. Spin the event loop until there is nothing that delays the load event in the Document.
-        let document = Trusted::new(self);
-        self.owner_global()
-            .task_manager()
-            .dom_manipulation_task_source()
-            .queue(task!(wait_for_load_blockers: move |cx| {
-                document.root().wait_until_load_blockers_have_resolved(cx);
-            }));
+        //
+        // Step 8 is satisfied the instant the last blocker resolves, so check for it here rather
+        // than from a queued task: whatever runs in between (a timer, a layout image fetch) can
+        // add a new blocker and make that queued check give up, which starves the load event.
+        // Only Step 9 stays queued, as the spec wants, and `queue_document_completion` does that.
+        //
+        // `self.loader` must not be borrowed at this point, because
+        // `wait_until_load_blockers_have_resolved` borrows it.
+        self.wait_until_load_blockers_have_resolved(cx);
     }
 
     /// <https://html.spec.whatwg.org/multipage/#checking-if-unloading-is-canceled>
@@ -2904,8 +2930,8 @@ impl Document {
 
     /// Step 7 of <https://html.spec.whatwg.org/multipage/#the-end>
     fn wait_until_asap_scripts_have_executed(&self) {
-        if self.current_the_end_loading_phase.get() !=
-            TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts
+        if self.current_the_end_loading_phase.get()
+            != TheEndLoadingPhase::ProcessingAsSoonAsPossibleScripts
         {
             return;
         }
@@ -2938,8 +2964,8 @@ impl Document {
 
     /// Step 8 of <https://html.spec.whatwg.org/multipage/#the-end>
     pub(crate) fn wait_until_load_blockers_have_resolved(&self, cx: &mut JSContext) {
-        if self.current_the_end_loading_phase.get() !=
-            TheEndLoadingPhase::WaitingForLoadEventBlockers
+        if self.current_the_end_loading_phase.get()
+            != TheEndLoadingPhase::WaitingForLoadEventBlockers
         {
             return;
         }
@@ -2952,8 +2978,8 @@ impl Document {
                 .navigation_timing
                 .top_level_dom_complete
                 .get()
-                .is_none() &&
-                loader.is_only_blocked_by_iframes()
+                .is_none()
+                && loader.is_only_blocked_by_iframes()
             {
                 update_with_current_instant(&self.navigation_timing.top_level_dom_complete);
             }
@@ -3370,43 +3396,66 @@ impl Document {
     /// contents or pending events. This is used to decide whether or not to schedule
     /// a call to the "update the rendering" algorithm.
     pub(crate) fn needs_rendering_update(&self, no_gc: &NoGC) -> bool {
-        if !self.is_fully_active() {
-            return false;
-        }
-        if !self.window().layout_blocked() &&
-            (!self.restyle_reason(no_gc).is_empty() ||
-                self.window().layout().needs_new_display_list() ||
-                self.window().layout().needs_accessibility_update())
+        let reason = self.rendering_update_reason(no_gc);
+        // LucinaNet: `LUCINANET_RENDERING_REASON` says, once a second, why a page keeps updating.
+        thread_local!(static SAID: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) });
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if let Some(reason) = reason
+            && *LOG.get_or_init(|| std::env::var_os("LUCINANET_RENDERING_REASON").is_some())
         {
-            return true;
+            SAID.with(|said| {
+                if said.get().is_none_or(|at| at.elapsed().as_secs() >= 1) {
+                    said.set(Some(std::time::Instant::now()));
+                    eprintln!("rendering update: {reason}");
+                }
+            });
+        }
+        reason.is_some()
+    }
+
+    fn rendering_update_reason(&self, no_gc: &NoGC) -> Option<&'static str> {
+        if !self.is_fully_active() {
+            return None;
+        }
+        if !self.window().layout_blocked() {
+            if !self.restyle_reason(no_gc).is_empty() {
+                return Some("restyle");
+            }
+            if self.window().layout().needs_new_display_list() {
+                return Some("new display list");
+            }
+            if self.window().layout().needs_accessibility_update() {
+                return Some("accessibility");
+            }
         }
         if !self.rendering_update_reasons.get().is_empty() {
-            return true;
+            return Some("rendering update reasons");
         }
         if self.event_handler.has_pending_input_events() {
-            return true;
+            return Some("input events");
         }
         if self.has_pending_scroll_events() {
-            return true;
+            return Some("scroll events");
         }
         if self.window().has_unhandled_resize_event() {
-            return true;
+            return Some("resize");
         }
-        if self.has_pending_animated_image_update.get() || !self.dirty_canvases.borrow().is_empty()
-        {
-            return true;
+        if self.has_pending_animated_image_update.get() {
+            return Some("animated image");
+        }
+        if !self.dirty_canvases.borrow().is_empty() {
+            return Some("canvas");
         }
         if self.window().has_pending_media_query_evaluation() {
-            return true;
+            return Some("media query");
         }
         if self
             .selection()
             .is_some_and(|selection| selection.visible_selection_dirty())
         {
-            return true;
+            return Some("selection");
         }
-
-        false
+        None
     }
 
     /// <https://www.w3.org/TR/paint-timing/#mark-paint-timing>
@@ -4001,8 +4050,8 @@ impl Document {
             _ => {
                 // Step 9.1: If document's unload counter is greater than 0 or
                 // document's ignore-destructive-writes counter is greater than 0, then return.
-                if self.is_prompting_or_unloading() ||
-                    self.ignore_destructive_writes_counter.get() > 0
+                if self.is_prompting_or_unloading()
+                    || self.ignore_destructive_writes_counter.get() > 0
                 {
                     return Ok(());
                 }
@@ -4359,6 +4408,7 @@ impl Document {
             scripts: Default::default(),
             anchors: Default::default(),
             applets: Default::default(),
+            all: Default::default(),
             iframes: IFrameCollection::new(),
             shared_style_locks,
             stylesheets: DomRefCell::new(DocumentStylesheetSet::new()),
@@ -4401,6 +4451,7 @@ impl Document {
             page_showing: Cell::new(false),
             salvageable: Cell::new(true),
             active_parser_was_aborted: Cell::new(false),
+            internal_document: Cell::new(false),
             fired_unload: Cell::new(false),
             responsive_images: Default::default(),
             navigation_timing: Default::default(),
@@ -4475,6 +4526,7 @@ impl Document {
             window_detached: Default::default(),
             live_ranges: Default::default(),
             module_map: Default::default(),
+            userscripts_executed: Cell::new(false),
         }
     }
 
@@ -4497,8 +4549,8 @@ impl Document {
     pub(crate) fn insecure_requests_policy(&self) -> InsecureRequestsPolicy {
         if let Some(csp_list) = self.get_csp_list().as_ref() {
             for policy in &csp_list.0 {
-                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests") &&
-                    policy.disposition == PolicyDisposition::Enforce
+                if policy.contains_a_directive_whose_name_is("upgrade-insecure-requests")
+                    && policy.disposition == PolicyDisposition::Enforce
                 {
                     return InsecureRequestsPolicy::Upgrade;
                 }
@@ -5478,8 +5530,8 @@ impl Document {
     }
 
     pub(crate) fn has_trustworthy_ancestor_or_current_origin(&self) -> bool {
-        self.has_trustworthy_ancestor_origin.get() ||
-            self.origin().immutable().is_potentially_trustworthy()
+        self.has_trustworthy_ancestor_origin.get()
+            || self.origin().immutable().is_potentially_trustworthy()
     }
 
     /// <https://fetch.spec.whatwg.org/#determine-the-network-partition-key>
@@ -6677,8 +6729,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
 
         let node = new_body.upcast::<Node>();
         match node.type_id() {
-            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLBodyElement)) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLBodyElement))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLFrameSetElement,
             )) => {},
             _ => {
@@ -6749,8 +6801,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
     fn Links(&self, cx: &mut JSContext) -> DomRoot<HTMLCollection> {
         self.links.or_init(|| {
             HTMLCollection::new_with_filter_fn(cx, &self.window, self.upcast(), |element, _| {
-                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>()) &&
-                    element.has_attribute(&local_name!("href"))
+                (element.is::<HTMLAnchorElement>() || element.is::<HTMLAreaElement>())
+                    && element.has_attribute(&local_name!("href"))
             })
         })
     }
@@ -6780,6 +6832,12 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                 element.is::<HTMLAnchorElement>() && element.has_attribute(&local_name!("href"))
             })
         })
+    }
+
+    /// <https://html.spec.whatwg.org/multipage/#dom-document-all>
+    fn All(&self, cx: &mut JSContext) -> DomRoot<HTMLAllCollection> {
+        self.all
+            .or_init(|| HTMLAllCollection::new(cx, &self.window, self))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-document-applets>
@@ -6997,8 +7055,8 @@ impl DocumentMethods<crate::DomTypeHolder> for Document {
                         elem.get_name().as_ref() == Some(&self.name)
                     },
                     HTMLElementTypeId::HTMLImageElement => elem.get_name().is_some_and(|name| {
-                        name == *self.name ||
-                            !name.is_empty() && elem.get_id().as_ref() == Some(&self.name)
+                        name == *self.name
+                            || !name.is_empty() && elem.get_id().as_ref() == Some(&self.name)
                     }),
                     // TODO handle <embed> and <object>; these depend on whether the element is
                     // “exposed”, a concept that doesn’t fully make sense until embed/object
@@ -7690,9 +7748,9 @@ fn is_named_element_with_name_attribute(elem: &Element) -> bool {
         _ => return false,
     };
     match type_ {
-        HTMLElementTypeId::HTMLFormElement |
-        HTMLElementTypeId::HTMLIFrameElement |
-        HTMLElementTypeId::HTMLImageElement => true,
+        HTMLElementTypeId::HTMLFormElement
+        | HTMLElementTypeId::HTMLIFrameElement
+        | HTMLElementTypeId::HTMLImageElement => true,
         // TODO handle <embed> and <object>; these depend on whether the element is
         // “exposed”, a concept that doesn’t fully make sense until embed/object
         // behaviour is actually implemented

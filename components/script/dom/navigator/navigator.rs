@@ -343,7 +343,7 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-platform>
     fn Platform(&self) -> DOMString {
-        navigatorinfo::Platform()
+        navigatorinfo::Platform(&pref!(navigator_platform))
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-useragent>
@@ -388,6 +388,11 @@ impl NavigatorMethods<crate::DomTypeHolder> for Navigator {
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-online>
     fn OnLine(&self) -> bool {
         ScriptThread::online()
+    }
+
+    /// <https://w3c.github.io/webdriver/#dom-navigatorautomationinformation-webdriver>
+    fn Webdriver(&self) -> bool {
+        ScriptThread::webdriver_active()
     }
 
     /// <https://html.spec.whatwg.org/multipage/#dom-navigator-plugins>

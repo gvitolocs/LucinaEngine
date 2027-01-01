@@ -1,5 +1,5 @@
 [package]
-name = "servo-jstraceable-derive"
+name = "lucina-jstraceable-derive"
 edition.workspace = true
 version.workspace = true
 authors.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 description.workspace = true
 
 [lib]
+name = "servo_jstraceable_derive"
 path = "lib.rs"
 proc-macro = true
 

@@ -1,5 +1,5 @@
 [package]
-name = "servo-script-traits"
+name = "lucina-script-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

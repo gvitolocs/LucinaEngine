@@ -12,7 +12,8 @@ interface ServiceWorkerContainer : EventTarget {
                                                           optional RegistrationOptions options = {});
 
   [NewObject] Promise<(ServiceWorkerRegistration or undefined)> getRegistration(optional USVString clientURL = "");
-  //[NewObject] Promise<FrozenArray<ServiceWorkerRegistration>> getRegistrations();
+  // Workaround until FrozenArray gets implemented, as in Cache.webidl.
+  [NewObject] Promise<sequence<ServiceWorkerRegistration>> getRegistrations();
 
   //void startMessages();
 

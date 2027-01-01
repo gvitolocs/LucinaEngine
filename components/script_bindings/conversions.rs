@@ -528,8 +528,10 @@ where
 }
 
 /// Returns whether `value` is an array-like object (Array, FileList,
-/// HTMLCollection, HTMLFormControlsCollection, HTMLOptionsCollection,
-/// NodeList, DOMTokenList).
+/// HTMLAllCollection, HTMLCollection, HTMLFormControlsCollection,
+/// HTMLOptionsCollection, NodeList, DOMTokenList). This is what decides whether
+/// such a value can be converted to a `sequence<T>` IDL argument, so the
+/// interfaces listed here are the ones a `sequence` parameter accepts.
 pub fn is_array_like<D: crate::DomTypes>(cx: &mut JSContext, value: HandleValue) -> bool {
     let mut is_array = false;
     assert!(unsafe { IsArrayObject(cx, value, &mut is_array) });
@@ -543,11 +545,13 @@ pub fn is_array_like<D: crate::DomTypes>(cx: &mut JSContext, value: HandleValue)
     };
 
     unsafe {
-        // TODO: HTMLAllCollection
         if root_from_object::<D::DOMTokenList>(cx, object).is_ok() {
             return true;
         }
         if root_from_object::<D::FileList>(cx, object).is_ok() {
+            return true;
+        }
+        if root_from_object::<D::HTMLAllCollection>(cx, object).is_ok() {
             return true;
         }
         if root_from_object::<D::HTMLCollection>(cx, object).is_ok() {

@@ -4,7 +4,7 @@
 
 use crate::webstorage::OriginEntry;
 
-pub mod sqlite;
+pub mod redb;
 
 pub trait WebStorageEngine {
     type Error;

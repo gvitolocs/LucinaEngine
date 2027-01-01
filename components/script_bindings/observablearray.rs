@@ -330,78 +330,84 @@ unsafe extern "C" fn define_property(
     descriptor: RawHandle<PropertyDescriptor>,
     result: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let desc = unsafe { Handle::from_raw(descriptor) };
-    let mut result_ptr = unsafe { *result };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let desc = unsafe { Handle::from_raw(descriptor) };
+            let mut result_ptr = unsafe { *result };
 
-    if is_length_id(&cx, id) {
-        if is_accessor_descriptor(&descriptor) {
-            return (result_ptr).fail_not_data_descriptor();
-        }
-        if desc.hasConfigurable_() && desc.configurable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasEnumerable_() && desc.enumerable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasWritable_() && !desc.writable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasValue_() {
-            rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-            if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-                return false;
+            if is_length_id(&cx, id) {
+                if is_accessor_descriptor(&descriptor) {
+                    return (result_ptr).fail_not_data_descriptor();
+                }
+                if desc.hasConfigurable_() && desc.configurable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasEnumerable_() && desc.enumerable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasWritable_() && !desc.writable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasValue_() {
+                    rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+                    if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                        return false;
+                    }
+                    rooted!(&in(cx) let desc_value = desc.value_);
+                    return set_length_from_value(
+                        &mut cx,
+                        proxy,
+                        backing_list.handle(),
+                        desc_value.handle(),
+                        result,
+                    );
+                }
+                return (result_ptr).succeed();
             }
-            rooted!(&in(cx) let desc_value = desc.value_);
-            return set_length_from_value(
-                &mut cx,
-                proxy,
-                backing_list.handle(),
-                desc_value.handle(),
-                result,
-            );
-        }
-        return (result_ptr).succeed();
-    }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        if is_accessor_descriptor(&descriptor) {
-            return (result_ptr).fail_not_data_descriptor();
-        }
-        if desc.hasConfigurable_() && !desc.configurable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasEnumerable_() && !desc.enumerable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasWritable_() && !desc.writable_() {
-            return (result_ptr).fail_invalid_descriptor();
-        }
-        if desc.hasValue_() {
-            rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-            if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-                return false;
+            if let Some(index) = get_array_index_from_id(id) {
+                if is_accessor_descriptor(&descriptor) {
+                    return (result_ptr).fail_not_data_descriptor();
+                }
+                if desc.hasConfigurable_() && !desc.configurable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasEnumerable_() && !desc.enumerable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasWritable_() && !desc.writable_() {
+                    return (result_ptr).fail_invalid_descriptor();
+                }
+                if desc.hasValue_() {
+                    rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+                    if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                        return false;
+                    }
+                    rooted!(&in(cx) let desc_value = desc.value_);
+                    return unsafe {
+                        (config_for_proxy(proxy).set_indexed_value)(
+                            &mut cx,
+                            proxy,
+                            backing_list.handle(),
+                            index,
+                            desc_value.handle(),
+                            result,
+                        )
+                    };
+                }
+                return (result_ptr).succeed();
             }
-            rooted!(&in(cx) let desc_value = desc.value_);
-            return unsafe {
-                (config_for_proxy(proxy).set_indexed_value)(
-                    &mut cx,
-                    proxy,
-                    backing_list.handle(),
-                    index,
-                    desc_value.handle(),
-                    result,
-                )
-            };
-        }
-        return (result_ptr).succeed();
-    }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_DefinePropertyById(&mut cx, target.handle(), id, desc, result) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe { JS_DefinePropertyById(&mut cx, target.handle(), id, desc, result) }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#79
@@ -411,51 +417,59 @@ unsafe extern "C" fn delete_(
     id: RawHandleId,
     result: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let result_ptr = unsafe { &mut *result };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let result_ptr = unsafe { &mut *result };
 
-    if is_length_id(&cx, id) {
-        return result_ptr.fail_cant_delete();
-    }
+            if is_length_id(&cx, id) {
+                return result_ptr.fail_cant_delete();
+            }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-        if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-            return false;
-        }
+            if let Some(index) = get_array_index_from_id(id) {
+                rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+                if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                    return false;
+                }
 
-        let mut old_len = 0;
-        if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut old_len) } {
-            return false;
-        }
+                let mut old_len = 0;
+                if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut old_len) } {
+                    return false;
+                }
 
-        if old_len != index + 1 {
-            return result_ptr.fail_bad_index();
-        }
+                if old_len != index + 1 {
+                    return result_ptr.fail_bad_index();
+                }
 
-        rooted!(&in(cx) let mut value = UndefinedValue());
-        if unsafe { !JS_GetElement(&mut cx, backing_list.handle(), index, value.handle_mut()) } {
-            return false;
-        }
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                if unsafe {
+                    !JS_GetElement(&mut cx, backing_list.handle(), index, value.handle_mut())
+                } {
+                    return false;
+                }
 
-        if unsafe {
-            !(config_for_proxy(proxy).on_delete_item)(&mut cx, proxy, value.handle(), index)
-        } {
-            return false;
-        }
+                if unsafe {
+                    !(config_for_proxy(proxy).on_delete_item)(&mut cx, proxy, value.handle(), index)
+                } {
+                    return false;
+                }
 
-        if unsafe { !SetArrayLength(&mut cx, backing_list.handle(), index) } {
-            return false;
-        }
+                if unsafe { !SetArrayLength(&mut cx, backing_list.handle(), index) } {
+                    return false;
+                }
 
-        return result_ptr.succeed();
-    }
+                return result_ptr.succeed();
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_DeletePropertyById(&mut cx, target.handle(), id, result) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe { JS_DeletePropertyById(&mut cx, target.handle(), id, result) }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#125
@@ -466,38 +480,44 @@ unsafe extern "C" fn get(
     id: RawHandleId,
     vp: RawMutableHandleValue,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let receiver = unsafe { HandleValue::from_raw(receiver) };
-    let id = unsafe { Handle::from_raw(id) };
-    let mut vp = unsafe { MutableHandleValue::from_raw(vp) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let receiver = unsafe { HandleValue::from_raw(receiver) };
+            let id = unsafe { Handle::from_raw(id) };
+            let mut vp = unsafe { MutableHandleValue::from_raw(vp) };
 
-    rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-    if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-        return false;
-    }
+            rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+            if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                return false;
+            }
 
-    let mut length = 0;
-    if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut length) } {
-        return false;
-    }
+            let mut length = 0;
+            if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut length) } {
+                return false;
+            }
 
-    if is_length_id(&cx, id) {
-        length.to_jsval(&mut cx, vp);
-        return true;
-    }
+            if is_length_id(&cx, id) {
+                length.to_jsval(&mut cx, vp);
+                return true;
+            }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        if index >= length {
-            vp.set(UndefinedValue());
-            return true;
-        }
-        return unsafe { JS_GetElement(&mut cx, backing_list.handle(), index, vp) };
-    }
+            if let Some(index) = get_array_index_from_id(id) {
+                if index >= length {
+                    vp.set(UndefinedValue());
+                    return true;
+                }
+                return unsafe { JS_GetElement(&mut cx, backing_list.handle(), index, vp) };
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_ForwardGetPropertyTo(&mut cx, target.handle(), id, receiver, vp) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe { JS_ForwardGetPropertyTo(&mut cx, target.handle(), id, receiver, vp) }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#154
@@ -508,45 +528,53 @@ unsafe extern "C" fn get_own_property_descriptor(
     desc: RawMutableHandle<PropertyDescriptor>,
     is_none: *mut bool,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let desc = unsafe { MutableHandle::from_raw(desc) };
-    let is_none = unsafe { &mut *is_none };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let desc = unsafe { MutableHandle::from_raw(desc) };
+            let is_none = unsafe { &mut *is_none };
 
-    rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-    if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-        return false;
-    }
+            rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+            if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                return false;
+            }
 
-    let mut length = 0;
-    if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut length) } {
-        return false;
-    }
+            let mut length = 0;
+            if unsafe { !GetArrayLength(&mut cx, backing_list.handle(), &mut length) } {
+                return false;
+            }
 
-    if is_length_id(&cx, id) {
-        rooted!(&in(cx) let mut value = UndefinedValue());
-        length.to_jsval(&mut cx, value.handle_mut());
-        set_property_descriptor(desc, value.handle(), JSPROP_PERMANENT.into(), is_none);
-        return true;
-    }
+            if is_length_id(&cx, id) {
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                length.to_jsval(&mut cx, value.handle_mut());
+                set_property_descriptor(desc, value.handle(), JSPROP_PERMANENT.into(), is_none);
+                return true;
+            }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        if index >= length {
-            return true;
-        }
+            if let Some(index) = get_array_index_from_id(id) {
+                if index >= length {
+                    return true;
+                }
 
-        rooted!(&in(cx) let mut value = UndefinedValue());
-        if unsafe { !JS_GetElement(&mut cx, backing_list.handle(), index, value.handle_mut()) } {
-            return false;
-        }
-        set_property_descriptor(desc, value.handle(), JSPROP_ENUMERATE.into(), is_none);
-        return true;
-    }
+                rooted!(&in(cx) let mut value = UndefinedValue());
+                if unsafe {
+                    !JS_GetElement(&mut cx, backing_list.handle(), index, value.handle_mut())
+                } {
+                    return false;
+                }
+                set_property_descriptor(desc, value.handle(), JSPROP_ENUMERATE.into(), is_none);
+                return true;
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_GetOwnPropertyDescriptorById(&mut cx, target.handle(), id, desc, is_none) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe { JS_GetOwnPropertyDescriptorById(&mut cx, target.handle(), id, desc, is_none) }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#195
@@ -556,27 +584,33 @@ unsafe extern "C" fn has(
     id: RawHandleId,
     bp: *mut bool,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
 
-    if is_length_id(&cx, id) {
-        unsafe { *bp = true };
-        return true;
-    }
+            if is_length_id(&cx, id) {
+                unsafe { *bp = true };
+                return true;
+            }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        let mut length = 0;
-        if !get_backing_list_length(&mut cx, proxy, &mut length) {
-            return false;
-        }
-        unsafe { *bp = index < length };
-        return true;
-    }
+            if let Some(index) = get_array_index_from_id(id) {
+                let mut length = 0;
+                if !get_backing_list_length(&mut cx, proxy, &mut length) {
+                    return false;
+                }
+                unsafe { *bp = index < length };
+                return true;
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_HasPropertyById(&mut cx, target.handle(), id, bp) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe { JS_HasPropertyById(&mut cx, target.handle(), id, bp) }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#216
@@ -585,30 +619,36 @@ unsafe extern "C" fn own_property_keys(
     proxy: RawHandleObject,
     props: RawMutableHandleIdVector,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
 
-    let mut length = 0;
-    if !get_backing_list_length(&mut cx, proxy, &mut length) {
-        return false;
-    }
+            let mut length = 0;
+            if !get_backing_list_length(&mut cx, proxy, &mut length) {
+                return false;
+            }
 
-    rooted!(&in(cx) let mut rooted_jsid: jsid);
-    for i in 0..length {
-        unsafe { int_to_jsid(i as i32, rooted_jsid.handle_mut()) };
-        unsafe { AppendToIdVector(props, rooted_jsid.handle().into()) };
-    }
+            rooted!(&in(cx) let mut rooted_jsid: jsid);
+            for i in 0..length {
+                unsafe { int_to_jsid(i as i32, rooted_jsid.handle_mut()) };
+                unsafe { AppendToIdVector(props, rooted_jsid.handle().into()) };
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe {
-        GetPropertyKeys(
-            &mut cx,
-            target.handle(),
-            JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
-            props,
-        )
-    }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe {
+                GetPropertyKeys(
+                    &mut cx,
+                    target.handle(),
+                    JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
+                    props,
+                )
+            }
+        })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#232
@@ -617,7 +657,11 @@ unsafe extern "C" fn prevent_extensions(
     _proxy: RawHandleObject,
     result: *mut ObjectOpResult,
 ) -> bool {
-    (unsafe { *result }).fail_cant_prevent_extensions()
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool { (unsafe { *result }).fail_cant_prevent_extensions() })()
+    });
+    wrap_result
 }
 
 // https://searchfox.org/firefox-main/rev/c681e91369f59d0efae43bdc465872b855e8b269/dom/bindings/ObservableArrayProxyHandler.cpp#238
@@ -629,38 +673,46 @@ unsafe extern "C" fn set(
     receiver: RawHandleValue,
     result: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let proxy = unsafe { HandleObject::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let value = unsafe { HandleValue::from_raw(value) };
-    let receiver = unsafe { HandleValue::from_raw(receiver) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let proxy = unsafe { HandleObject::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let value = unsafe { HandleValue::from_raw(value) };
+            let receiver = unsafe { HandleValue::from_raw(receiver) };
 
-    if is_length_id(&cx, id) {
-        rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-        if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-            return false;
-        }
-        return set_length_from_value(&mut cx, proxy, backing_list.handle(), value, result);
-    }
+            if is_length_id(&cx, id) {
+                rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+                if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                    return false;
+                }
+                return set_length_from_value(&mut cx, proxy, backing_list.handle(), value, result);
+            }
 
-    if let Some(index) = get_array_index_from_id(id) {
-        rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
-        if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
-            return false;
-        }
-        return unsafe {
-            (config_for_proxy(proxy).set_indexed_value)(
-                &mut cx,
-                proxy,
-                backing_list.handle(),
-                index,
-                value,
-                result,
-            )
-        };
-    }
+            if let Some(index) = get_array_index_from_id(id) {
+                rooted!(&in(cx) let mut backing_list = ptr::null_mut::<JSObject>());
+                if !get_backing_list_object(&mut cx, proxy, backing_list.handle_mut()) {
+                    return false;
+                }
+                return unsafe {
+                    (config_for_proxy(proxy).set_indexed_value)(
+                        &mut cx,
+                        proxy,
+                        backing_list.handle(),
+                        index,
+                        value,
+                        result,
+                    )
+                };
+            }
 
-    rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
-    get_proxy_target(proxy, target.handle_mut());
-    unsafe { JS_ForwardSetPropertyTo(&mut cx, target.handle(), id, value, receiver, result) }
+            rooted!(&in(cx) let mut target = ptr::null_mut::<JSObject>());
+            get_proxy_target(proxy, target.handle_mut());
+            unsafe {
+                JS_ForwardSetPropertyTo(&mut cx, target.handle(), id, value, receiver, result)
+            }
+        })()
+    });
+    wrap_result
 }

@@ -32,6 +32,11 @@ use webrender_api::units::{DeviceIntRect, DevicePixel};
 /// management, and destruction of the rendering context and its associated
 /// resources.
 pub trait RenderingContext {
+    /// LucinaNet: how WebRender should composite for this context, if not by drawing tiles with GL. A
+    /// software GL context gives `SwCompositor` here, which moves finished tiles instead of drawing them.
+    fn compositor_config(&self) -> Option<webrender::CompositorConfig> {
+        None
+    }
     /// Prepare this [`RenderingContext`] to be rendered upon by Servo. For instance,
     /// by binding a framebuffer to the current OpenGL context.
     fn prepare_for_rendering(&self) {}
@@ -122,9 +127,9 @@ impl SurfmanRenderingContext {
     ) -> Result<Self, Error> {
         let device = connection.create_device(adapter)?;
 
-        let flags = ContextAttributeFlags::ALPHA |
-            ContextAttributeFlags::DEPTH |
-            ContextAttributeFlags::STENCIL;
+        let flags = ContextAttributeFlags::ALPHA
+            | ContextAttributeFlags::DEPTH
+            | ContextAttributeFlags::STENCIL;
         let gl_api = connection.gl_api();
         let version = match &gl_api {
             GLApi::GLES => surfman::GLVersion { major: 3, minor: 0 },

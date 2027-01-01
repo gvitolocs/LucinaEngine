@@ -38,7 +38,9 @@ use servo_base::generic_channel::{
     self, GenericCallback, GenericReceiver, GenericSender, GenericSharedMemory, SendError,
 };
 pub use webrender_api::ExternalImageSource;
-use webrender_api::units::{DevicePixel, LayoutVector2D, TexelRect};
+use webrender_api::units::{
+    DeviceIntRect, DevicePixel, LayoutTransform, LayoutVector2D, TexelRect,
+};
 use webrender_api::{
     BuiltDisplayList, BuiltDisplayListDescriptor, ExternalImage, ExternalImageData,
     ExternalImageHandler, ExternalImageId, ExternalScrollId, FontInstanceFlags, FontInstanceKey,
@@ -91,6 +93,9 @@ pub enum PaintMessage {
     SetFrameTreeForWebView(WebViewId, SendableFrameTree),
     /// Set whether to use less resources by stopping animations.
     SetThrottled(WebViewId, PipelineId, bool),
+    /// LucinaEngine: script needs one rendering update of this webview at the next frame start
+    /// (a document changed while nothing animates).
+    RequestRenderingUpdate(WebViewId),
     /// WebRender has produced a new frame. This message informs `Paint` that
     /// the frame is ready. It contains a bool to indicate if it needs to composite, the
     /// `DocumentId` of the new frame and the `PainterId` of the associated painter.
@@ -110,6 +115,14 @@ pub enum PaintMessage {
         WebRenderPipelineId,
         LayoutVector2D,
         ExternalScrollId,
+    ),
+    /// LucinaNet: new values for transforms and opacities that animate through property bindings
+    /// (binding id, value), so that a CSS animation of only these needs no new display list.
+    UpdateAnimatedProperties(
+        WebViewId,
+        WebRenderPipelineId,
+        Vec<(u64, LayoutTransform)>,
+        Vec<(u64, f32)>,
     ),
     /// Scroll the WebView's viewport by the given delta. This will also do panning
     /// in the pinch zoom viewport if possible and the remaining delta will be used
@@ -138,6 +151,11 @@ pub enum PaintMessage {
     /// Ask the renderer to generate a frame for the current set of display lists
     /// from the given `PainterId`s that have been sent to the renderer.
     GenerateFrame(Vec<PainterId>),
+    /// LucinaNet: the same as `GenerateFrame`, for a change known to be confined to
+    /// `damaged`: a rectangle of the painter's surface, in its device pixels. A new video frame
+    /// written into an image the current display list already shows is the only thing that
+    /// damages this little, as nothing else reaches the renderer without a new display list.
+    GenerateFrameDamaged(PainterId, DeviceIntRect),
     /// Create a new image key. The result will be returned via the
     /// provided channel sender.
     GenerateImageKey(WebViewId, GenericSender<ImageKey>),
@@ -239,8 +257,8 @@ impl CrossProcessPaintApi {
         callback: Option<Box<dyn Fn(PaintMessage) + Send + 'static>>,
     ) -> Self {
         let callback = GenericCallback::new(move |msg| {
-            if let Some(ref handler) = callback &&
-                let Ok(paint_message) = msg
+            if let Some(ref handler) = callback
+                && let Ok(paint_message) = msg
             {
                 handler(paint_message);
             }
@@ -276,6 +294,24 @@ impl CrossProcessPaintApi {
             scroll_id,
         )) {
             warn!("Error scrolling node: {error}");
+        }
+    }
+
+    /// LucinaNet: send the current values of compositor-animated transforms and opacities.
+    pub fn update_animated_properties(
+        &self,
+        webview_id: WebViewId,
+        pipeline_id: WebRenderPipelineId,
+        transforms: Vec<(u64, LayoutTransform)>,
+        opacities: Vec<(u64, f32)>,
+    ) {
+        if let Err(error) = self.0.send(PaintMessage::UpdateAnimatedProperties(
+            webview_id,
+            pipeline_id,
+            transforms,
+            opacities,
+        )) {
+            warn!("Error updating animated properties: {error}");
         }
     }
 
@@ -362,9 +398,30 @@ impl CrossProcessPaintApi {
     }
 
     /// Ask the Servo renderer to generate a new frame after having new display lists.
+    /// LucinaEngine: ask for one rendering update of `webview_id` at the next frame start.
+    pub fn request_rendering_update(&self, webview_id: WebViewId) {
+        if let Err(error) = self
+            .0
+            .send(PaintMessage::RequestRenderingUpdate(webview_id))
+        {
+            warn!("Error requesting a rendering update: {error}");
+        }
+    }
+
     pub fn generate_frame(&self, painter_ids: Vec<PainterId>) {
         if let Err(error) = self.0.send(PaintMessage::GenerateFrame(painter_ids)) {
             warn!("Error generating frame: {error}");
+        }
+    }
+
+    /// LucinaNet: ask the renderer to generate a new frame that only repaints `damaged`, the
+    /// rectangle of the painter's surface, in its device pixels, that has really changed.
+    pub fn generate_frame_damaged(&self, painter_id: PainterId, damaged: DeviceIntRect) {
+        if let Err(error) = self
+            .0
+            .send(PaintMessage::GenerateFrameDamaged(painter_id, damaged))
+        {
+            warn!("Error generating damaged frame: {error}");
         }
     }
 
@@ -654,24 +711,43 @@ impl ExternalImageHandler for WebRenderExternalImageHandlers {
         match handler_type {
             WebRenderImageHandlerType::WebGl => {
                 let (source, size) = self.webgl_handler.as_mut().unwrap().lock(key.0);
-                let texture_id = match source {
-                    ExternalImageSource::NativeTexture(b) => b,
-                    _ => panic!("Wrong type"),
-                };
+                // LucinaNet: `Invalid` is a legitimate answer here, not a bug to abort on. A canvas
+                // destroyed during navigation while WebRender still locks its `ExternalImageId` has
+                // nothing to hand over, because the key deletions it queued have not been processed
+                // yet. Panicking would then kill the engine thread and crash the browser, so the
+                // empty source passes through and WebRender renders nothing for that frame.
+                if !matches!(
+                    source,
+                    ExternalImageSource::NativeTexture(_) | ExternalImageSource::Invalid
+                ) {
+                    panic!("Wrong type");
+                }
                 ExternalImage {
                     uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
-                    source: ExternalImageSource::NativeTexture(texture_id),
+                    source,
                 }
             },
             WebRenderImageHandlerType::Media => {
                 let (source, size) = self.media_handler.as_mut().unwrap().lock(key.0);
-                let texture_id = match source {
-                    ExternalImageSource::NativeTexture(b) => b,
-                    _ => panic!("Wrong type"),
-                };
+                // LucinaNet: `Invalid` is a legitimate answer here, not a bug to abort on. A player
+                // that closed while WebRender still locks its `ExternalImageId` has nothing to hand
+                // over, because the key deletions it queued have not been processed yet. Panicking
+                // would then kill the engine thread and freeze the browser for good, so the empty
+                // source passes through and WebRender renders nothing for that frame.
+                if !matches!(
+                    source,
+                    ExternalImageSource::NativeTexture(_) | ExternalImageSource::Invalid
+                ) {
+                    panic!("Wrong type");
+                }
                 ExternalImage {
-                    uv: TexelRect::new(0.0, size.height as f32, size.width as f32, 0.0),
-                    source: ExternalImageSource::NativeTexture(texture_id),
+                    // LucinaNet: this fork's `Media` handler is `lucinanet-media`, which hands over swgl
+                    // textures made by `set_texture_buffer`: their row 0 is the top of the picture, where a
+                    // GL texture's row 0 is its bottom. Flipping the rect as the WebGL arm above does leaves
+                    // the shader's uv bounds with `min > max`, and a clamp against reversed bounds returns one
+                    // end for every fragment -- one source row broadcast over the whole scaled picture.
+                    uv: TexelRect::new(0.0, 0.0, size.width as f32, size.height as f32),
+                    source,
                 }
             },
             WebRenderImageHandlerType::WebGpu => {
@@ -817,5 +893,119 @@ impl PinchZoomInfos {
             zoom_factor: Scale::identity(),
             rect: Rect::from_size(size),
         }
+    }
+}
+
+#[cfg(test)]
+mod web_render_external_image_handlers_tests {
+    use super::*;
+
+    /// A media handler that always answers a `lock` with one source, so a test can stand in for
+    /// `lucinanet-media` before it drops a closed player or after.
+    struct MockMediaHandler {
+        /// `None` models a closed player, which is what makes the handler report `Invalid`.
+        texture: Option<u32>,
+        size: UntypedSize2D<i32>,
+    }
+
+    impl WebRenderExternalImageApi for MockMediaHandler {
+        fn lock(&mut self, _id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>) {
+            let source = match self.texture {
+                Some(texture) => ExternalImageSource::NativeTexture(texture),
+                None => ExternalImageSource::Invalid,
+            };
+            (source, self.size)
+        }
+
+        fn unlock(&mut self, _id: u64) {}
+    }
+
+    fn media_handlers(texture: Option<u32>) -> (WebRenderExternalImageHandlers, ExternalImageId) {
+        let mut id_manager = WebRenderExternalImageIdManager::default();
+        let mut handlers = WebRenderExternalImageHandlers::new(id_manager.clone());
+        let key = id_manager.next_id(WebRenderImageHandlerType::Media);
+        handlers.set_handler(
+            Box::new(MockMediaHandler {
+                texture,
+                size: UntypedSize2D::new(4, 2),
+            }),
+            WebRenderImageHandlerType::Media,
+        );
+        (handlers, key)
+    }
+
+    /// A player that closed before WebRender deleted its keys must not take the engine thread down
+    /// with it.
+    #[test]
+    fn media_lock_passes_an_invalid_source_through() {
+        let (mut handlers, key) = media_handlers(None);
+        let image = handlers.lock(key, 0, false);
+        assert!(matches!(image.source, ExternalImageSource::Invalid));
+        assert_eq!(image.uv, TexelRect::new(0.0, 0.0, 4.0, 2.0));
+    }
+
+    #[test]
+    fn media_lock_keeps_a_native_texture_and_its_unflipped_uv() {
+        let (mut handlers, key) = media_handlers(Some(7));
+        let image = handlers.lock(key, 0, false);
+        assert!(matches!(
+            image.source,
+            ExternalImageSource::NativeTexture(7)
+        ));
+        assert_eq!(image.uv, TexelRect::new(0.0, 0.0, 4.0, 2.0));
+    }
+
+    /// A WebGL handler that always answers a `lock` with one source, to stand in for a canvas which
+    /// was destroyed before WebRender deleted its keys, or which is still alive.
+    struct MockWebGLHandler {
+        /// `None` models a destroyed canvas, which is what makes the handler report `Invalid`.
+        texture: Option<u32>,
+        size: UntypedSize2D<i32>,
+    }
+
+    impl WebRenderExternalImageApi for MockWebGLHandler {
+        fn lock(&mut self, _id: u64) -> (ExternalImageSource<'_>, UntypedSize2D<i32>) {
+            let source = match self.texture {
+                Some(texture) => ExternalImageSource::NativeTexture(texture),
+                None => ExternalImageSource::Invalid,
+            };
+            (source, self.size)
+        }
+
+        fn unlock(&mut self, _id: u64) {}
+    }
+
+    fn webgl_handlers(texture: Option<u32>) -> (WebRenderExternalImageHandlers, ExternalImageId) {
+        let mut id_manager = WebRenderExternalImageIdManager::default();
+        let mut handlers = WebRenderExternalImageHandlers::new(id_manager.clone());
+        let key = id_manager.next_id(WebRenderImageHandlerType::WebGl);
+        handlers.set_handler(
+            Box::new(MockWebGLHandler {
+                texture,
+                size: UntypedSize2D::new(4, 2),
+            }),
+            WebRenderImageHandlerType::WebGl,
+        );
+        (handlers, key)
+    }
+
+    /// A canvas destroyed before WebRender deleted its keys must not take the engine thread down
+    /// with it.
+    #[test]
+    fn webgl_lock_passes_an_invalid_source_through() {
+        let (mut handlers, key) = webgl_handlers(None);
+        let image = handlers.lock(key, 0, false);
+        assert!(matches!(image.source, ExternalImageSource::Invalid));
+    }
+
+    #[test]
+    fn webgl_lock_keeps_a_native_texture_and_its_flipped_uv() {
+        let (mut handlers, key) = webgl_handlers(Some(7));
+        let image = handlers.lock(key, 0, false);
+        assert!(matches!(
+            image.source,
+            ExternalImageSource::NativeTexture(7)
+        ));
+        assert_eq!(image.uv, TexelRect::new(0.0, 2.0, 4.0, 0.0));
     }
 }

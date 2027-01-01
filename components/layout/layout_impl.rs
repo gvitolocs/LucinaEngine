@@ -8,6 +8,7 @@ use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::HashMap;
 use std::fmt::Debug;
 use std::rc::Rc;
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, LazyLock};
 
 use accesskit::{ActionRequest, Node};
@@ -23,12 +24,12 @@ use fonts_traits::{StylesheetWebFontLoadFinishedCallback, WebFontSetDifference};
 use icu_locale_core::subtags::Language;
 use layout_api::{
     AccessibilityActionRequest, AccessibilityDamage, AxesOverflow, BoxAreaType, CSSPixelRectVec,
-    ContainerTimingRecord, DangerousStyleNode, HitTestFlags, HitTestResult, IFrameSizes, Layout,
-    LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory, LayoutNode, NodeRenderingType,
-    OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal, ReflowPhasesRun, ReflowRequest,
-    ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult, ReflowStatistics,
-    ScrollContainerQueryFlags, ScrollContainerResponse, SegmentGranularity, TrustedNodeAddress,
-    with_layout_state,
+    ContainerSizeRestyleFixup, ContainerTimingRecord, DangerousStyleNode, HitTestFlags,
+    HitTestResult, IFrameSizes, Layout, LayoutConfig, LayoutDamage, LayoutElement, LayoutFactory,
+    LayoutNode, NodeRenderingType, OffsetParentResponse, PhysicalSides, QueryMsg, ReflowGoal,
+    ReflowPhasesRun, ReflowRequest, ReflowRequestAccessibility, ReflowRequestRestyle, ReflowResult,
+    ReflowStatistics, RestyleReason, ScrollContainerQueryFlags, ScrollContainerResponse,
+    SegmentGranularity, TrustedNodeAddress, container_size_changed, with_layout_state,
 };
 use log::{debug, warn};
 use malloc_size_of::{MallocConditionalSizeOf, MallocSizeOf, MallocSizeOfOps};
@@ -54,7 +55,8 @@ use servo_base::text::{Utf32CodeUnits, Utf32CodeUnitsOrNodeOffset};
 use servo_config::opts::{self, DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_config::pref;
 use servo_url::ServoUrl;
-use style::animation::DocumentAnimationSet;
+use style::animation::{AnimationSetKey, DocumentAnimationSet};
+use style::computed_value_flags::ComputedValueFlags;
 use style::context::{
     QuirksMode, RegisteredSpeculativePainter, RegisteredSpeculativePainters, SharedStyleContext,
 };
@@ -64,6 +66,7 @@ use style::dom::{OpaqueNode, ShowSubtreeDataAndPrimaryValues, TDocument, TElemen
 use style::font_metrics::FontMetrics;
 use style::global_style_data::GLOBAL_STYLE_DATA;
 use style::invalidation::element::restyle_hints::RestyleHint;
+use style::invalidation::element::state_and_attributes::propagate_dirty_bit_up_to;
 use style::invalidation::stylesheets::StylesheetInvalidationSet;
 use style::media_queries::{MediaList, MediaType};
 use style::properties::style_structs::Font;
@@ -87,6 +90,9 @@ use webrender_api::ExternalScrollId;
 use webrender_api::units::{DevicePixel, LayoutVector2D};
 
 use crate::accessibility::{AccessibilityContext, AccessibilityDamageMap, AccessibilityTree};
+use crate::compositor_animation::{
+    CompositorAnimated, compositor_animated_elements, differs_only_in_compositor_properties,
+};
 use crate::context::{CachedImageOrError, ImageResolver, LayoutContext};
 use crate::display_list::{DisplayListBuilder, HitTest, PaintTimingHandler, StackingContextTree};
 use crate::dom::NodeExt;
@@ -96,7 +102,7 @@ use crate::query::{
     process_containing_block_descendant_query, process_containing_block_query,
     process_current_css_zoom_query, process_effective_overflow_query,
     process_node_scroll_area_request, process_offset_parent_query, process_padding_request,
-    process_resolved_font_style_query, process_resolved_style_request,
+    process_range_rect_request, process_resolved_font_style_query, process_resolved_style_request,
     process_scroll_container_query,
 };
 use crate::selection::PositionInInlineFormattingContext;
@@ -130,6 +136,12 @@ static QUIRKS_MODE_CSS: &[u8] = include_bytes!("./stylesheets/quirks-mode.css");
 static ISO_8859_8_CSS: &[u8] = include_bytes!("./stylesheets/iso-8859-8.css");
 
 /// Information needed by layout.
+/// LucinaNet: (binding id, value) of animated transforms and opacities.
+type AnimatedValues = (
+    Vec<(u64, webrender_api::units::LayoutTransform)>,
+    Vec<(u64, f32)>,
+);
+
 pub struct LayoutThread {
     /// The ID of the pipeline that we belong to.
     id: PipelineId,
@@ -183,6 +195,14 @@ pub struct LayoutThread {
     /// layout trees remain the same.
     need_new_display_list: Cell<bool>,
 
+    /// LucinaNet: the elements whose animations run through property bindings, for the next
+    /// stacking context tree.
+    compositor_animated: RefCell<FxHashMap<AnimationSetKey, CompositorAnimated>>,
+
+    /// LucinaNet: values for bound transforms and opacities waiting for the next rendering update,
+    /// produced instead of a new display list.
+    pending_animated_values: RefCell<Option<AnimatedValues>>,
+
     /// Whether or not cumulative containing blocks offsets have been set into the
     /// [`FragmentTree`]. This typically happens during [`StackingContextTree`]
     /// construction, but if a layout query needs these value beforehand, they are
@@ -194,6 +214,11 @@ pub struct LayoutThread {
     /// don't simply clear the stacking context tree when it becomes dirty is that we need
     /// to preserve scroll offsets from the old tree to the new one.
     need_new_stacking_context_tree: Cell<bool>,
+
+    /// LucinaNet: whether a size container has been styled in this document so far. This is
+    /// sticky, so that documents which never use container queries pay a single boolean read
+    /// instead of a DOM walk on every reflow.
+    have_size_containers: Cell<bool>,
 
     /// The box tree.
     box_tree: RefCell<Option<Arc<BoxTree>>>,
@@ -293,9 +318,9 @@ impl Layout for LayoutThread {
         let device = self.stylist.device_mut();
         let device_pixel_ratio = Scale::new(viewport_details.hidpi_scale_factor.get());
         let device_size = viewport_details.device_size.cast_unit();
-        if device.viewport_size() == viewport_details.size &&
-            device.device_pixel_ratio() == device_pixel_ratio &&
-            device.device_size() == device_size
+        if device.viewport_size() == viewport_details.size
+            && device.device_pixel_ratio() == device_pixel_ratio
+            && device.device_size() == device_size
         {
             return false;
         }
@@ -461,6 +486,31 @@ impl Layout for LayoutThread {
                 stacking_context_tree,
                 node,
                 area,
+            ))
+        })
+        .unwrap_or_default()
+    }
+
+    #[servo_tracing::instrument(skip_all)]
+    fn query_range_rects(
+        &self,
+        node: TrustedNodeAddress,
+        start: Utf32CodeUnits,
+        end: Utf32CodeUnits,
+    ) -> CSSPixelRectVec {
+        with_layout_state(|| {
+            if self.fragment_tree.borrow().is_none() {
+                return None;
+            }
+
+            let node = unsafe { ServoLayoutNode::new(&node) };
+            let stacking_context_tree = self.stacking_context_tree.borrow();
+            let stacking_context_tree = stacking_context_tree.as_ref()?;
+            Some(process_range_rect_request(
+                self,
+                stacking_context_tree,
+                node,
+                start..end,
             ))
         })
         .unwrap_or_default()
@@ -740,8 +790,8 @@ impl Layout for LayoutThread {
 
     fn ensure_stacking_context_tree(&self, viewport_details: ViewportDetails) {
         with_layout_state(|| {
-            if self.stacking_context_tree.borrow().is_some() &&
-                !self.need_new_stacking_context_tree.get()
+            if self.stacking_context_tree.borrow().is_some()
+                && !self.need_new_stacking_context_tree.get()
             {
                 return;
             }
@@ -857,6 +907,20 @@ impl Layout for LayoutThread {
 
 impl LayoutThread {
     fn new(config: LayoutConfig) -> LayoutThread {
+        // LucinaNet: Stylo only parses `background-clip: text` when this preference is on and
+        // defaults it off, and no Servo preference has a slot for it (`servo_config::prefs::set`
+        // forwards only the nine it maps), so nothing but a direct write can enable it. Without it
+        // the text-clipped background of `display_list::background` is unreachable. The canonical
+        // home for this is a `components/config/prefs.rs` field; this is the earliest point of the
+        // content process which runs before any author style is parsed.
+        stylo_static_prefs::set_pref!("layout.css.background-clip.text.enabled", true);
+
+        // LucinaNet: `line-clamp` is a Stylo longhand that Stylo defaults off and no Servo
+        // preference has a slot for, so nothing but a direct write makes Stylo parse it. Without
+        // it `components/layout/flow/inline` can never see a clamp budget. The canonical home for
+        // this is a `components/config/prefs.rs` field.
+        stylo_static_prefs::set_pref!("layout.css.line-clamp.enabled", true);
+
         // Let webrender know about this pipeline by sending an empty display list.
         config
             .paint_api
@@ -913,7 +977,10 @@ impl LayoutThread {
             device_has_changed: false,
             need_containing_block_calculation: Cell::new(false),
             need_new_display_list: Cell::new(false),
+            compositor_animated: Default::default(),
+            pending_animated_values: Default::default(),
             need_new_stacking_context_tree: Cell::new(false),
+            have_size_containers: Cell::new(false),
             box_tree: Default::default(),
             fragment_tree: Default::default(),
             stacking_context_tree: Default::default(),
@@ -963,6 +1030,12 @@ impl LayoutThread {
         if reflow_request.restyle.is_some() {
             return false;
         }
+        // Animated values are waiting to be shown.
+        if self.pending_animated_values.borrow().is_some()
+            && matches!(reflow_request.reflow_goal, ReflowGoal::UpdateTheRendering)
+        {
+            return false;
+        }
         // We always need to at least build a fragment tree.
         if self.fragment_tree.borrow().is_none() {
             return false;
@@ -982,8 +1055,8 @@ impl LayoutThread {
         // If only the stacking context tree is required, and it's up-to-date,
         // layout is unnecessary, otherwise a layout is necessary.
         if necessary_phases == ReflowPhases::StackingContextTreeConstruction {
-            return self.stacking_context_tree.borrow().is_some() &&
-                !self.need_new_stacking_context_tree.get();
+            return self.stacking_context_tree.borrow().is_some()
+                && !self.need_new_stacking_context_tree.get();
         }
 
         // Otherwise, the only interesting thing is whether the current display
@@ -1057,6 +1130,7 @@ impl LayoutThread {
         };
         debug_assert!(!self.need_new_stacking_context_tree.get());
 
+        let facts = reflow_accessibility.facts;
         let accessibility_context = AccessibilityContext {
             layout_thread: self,
             stacking_context_tree,
@@ -1069,6 +1143,7 @@ impl LayoutThread {
         let (tree_update, counters) = accessibility_tree.update_tree(
             root_element,
             damage,
+            facts,
             action_requests,
             accessibility_context,
         );
@@ -1107,6 +1182,10 @@ impl LayoutThread {
     )]
     fn handle_reflow(&mut self, mut reflow_request: ReflowRequest) -> Option<ReflowResult> {
         self.maybe_print_reflow_event(&reflow_request);
+        *self.compositor_animated.borrow_mut() = compositor_animated_elements(
+            &reflow_request.animations,
+            reflow_request.animation_timeline_value,
+        );
 
         if self.can_skip_reflow_request_entirely(&reflow_request) {
             // We can skip layout, but we might need to update a scroll node.
@@ -1146,6 +1225,8 @@ impl LayoutThread {
                 .map(|accessibility| std::mem::take(&mut accessibility.damage)),
         );
 
+        // LucinaNet: `LUCINANET_LAYOUT_PHASES` times restyle, stacking context tree and display list.
+        let phases_started = std::time::Instant::now();
         let (mut reflow_phases_run, iframe_sizes, changed_web_fonts) = self
             .restyle_and_build_trees(
                 &mut reflow_request,
@@ -1155,14 +1236,38 @@ impl LayoutThread {
                 accessibility_damage.as_mut(),
             );
 
+        let restyled = phases_started.elapsed();
         if self.build_stacking_context_tree_for_reflow(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltStackingContextTree);
         }
         if self.build_display_list(&reflow_request, &image_resolver, &mut reflow_statistics) {
             reflow_phases_run.insert(ReflowPhasesRun::BuiltDisplayList);
         }
+        static PHASES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *PHASES.get_or_init(|| std::env::var_os("LUCINANET_LAYOUT_PHASES").is_some()) {
+            eprintln!(
+                "layout-phases restyle+trees {:.2} ms, stacking contexts and display list {:.2} ms, ran {:?}",
+                restyled.as_secs_f64() * 1000.0,
+                (phases_started.elapsed() - restyled).as_secs_f64() * 1000.0,
+                reflow_phases_run,
+            );
+        }
         if self.handle_update_scroll_node_request(&reflow_request) {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedScrollNodeOffset);
+        }
+        if reflow_phases_run.contains(ReflowPhasesRun::BuiltDisplayList) {
+            // The new display list carries the current values.
+            self.pending_animated_values.borrow_mut().take();
+        } else if matches!(reflow_request.reflow_goal, ReflowGoal::UpdateTheRendering)
+            && let Some((transforms, opacities)) = self.pending_animated_values.borrow_mut().take()
+        {
+            self.paint_api.update_animated_properties(
+                self.webview_id,
+                self.id.into(),
+                transforms,
+                opacities,
+            );
+            reflow_phases_run.insert(ReflowPhasesRun::UpdatedAnimatedProperties);
         }
         let mut pending_accessibility_actions = vec![];
         if self.handle_accessibility_tree_update(
@@ -1175,9 +1280,9 @@ impl LayoutThread {
             reflow_phases_run.insert(ReflowPhasesRun::UpdatedAccessibilityTree);
         }
 
-        if self.debug.is_enabled(DiagnosticsLoggingOption::FlowTree) &&
-            reflow_phases_run.contains(ReflowPhasesRun::RanLayout) &&
-            let Some(fragment_tree) = &*self.fragment_tree.borrow()
+        if self.debug.is_enabled(DiagnosticsLoggingOption::FlowTree)
+            && reflow_phases_run.contains(ReflowPhasesRun::RanLayout)
+            && let Some(fragment_tree) = &*self.fragment_tree.borrow()
         {
             fragment_tree.print();
         }
@@ -1294,6 +1399,17 @@ impl LayoutThread {
         image_resolver: &Arc<ImageResolver>,
         mut accessibility_damage: Option<&mut AccessibilityDamageMap<'dom>>,
     ) -> (ReflowPhasesRun, IFrameSizes, WebFontSetDifference) {
+        // LucinaNet: a restyle that only animations bound to the compositor can have caused:
+        // nothing but pending restyles, none with a state or attribute change.
+        let animation_only_restyle = reflow_request.restyle.as_ref().is_some_and(|restyle| {
+            (restyle.reason - RestyleReason::PendingRestyles).is_empty()
+                && !restyle.stylesheets_changed
+                && restyle
+                    .pending_restyles
+                    .iter()
+                    .all(|(_, pending)| pending.snapshot.is_none())
+        });
+
         let mut snapshot_map = SnapshotMap::new();
         let _snapshot_setter = match reflow_request.restyle.as_mut() {
             Some(restyle) => SnapshotSetter::new(restyle, &mut snapshot_map),
@@ -1357,6 +1473,8 @@ impl LayoutThread {
             allow_parallel_layout: rayon_pool.is_some(),
             image_resolver: image_resolver.clone(),
             painter_id: self.webview_id.into(),
+            damaged_elements: Mutex::default(),
+            has_size_containers: Default::default(),
             parallelism_job_count_minimum: pref!(layout_parallelism_job_count_minimum) as usize,
             parallelism_job_size_minimum: pref!(layout_parallelism_job_size_minimum) as usize,
             device_size: reflow_request.viewport_details.device_size.cast_unit(),
@@ -1395,6 +1513,15 @@ impl LayoutThread {
             dirty_root = driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
         }
 
+        // LucinaNet: sticky, so that only documents which have a size container pay for the
+        // container-size restyle pass below.
+        self.have_size_containers.set(
+            self.have_size_containers.get() ||
+                layout_context
+                    .has_size_containers
+                    .load(Ordering::Relaxed),
+        );
+
         let root_node = root_element.as_node();
         let damage_from_environment = if device_has_changed {
             LayoutDamage::Relayout
@@ -1423,6 +1550,21 @@ impl LayoutThread {
                 compute_damage_and_build_box_tree()
             }
         };
+
+        let damaged_elements = std::mem::take(&mut *layout_context.damaged_elements.lock());
+        if animation_only_restyle
+            && damage_from_environment.is_empty()
+            && let Some(values) =
+                self.animated_values_without_new_display_list(damage, &damaged_elements)
+        {
+            *self.pending_animated_values.borrow_mut() = Some(values);
+            layout_context.style_context.stylist.rule_tree().maybe_gc();
+            return (
+                ReflowPhasesRun::empty(),
+                IFrameSizes::default(),
+                stylist_update.changed_web_fonts,
+            );
+        }
 
         if damage.contains(LayoutDamage::RebuildStackingContextTree) {
             self.need_new_stacking_context_tree.set(true);
@@ -1488,19 +1630,70 @@ impl LayoutThread {
 
         insert_accessibility_damage_if_necessary(root_node);
 
-        let box_tree = &*box_tree;
         let viewport_size = self.stylist.device().au_viewport_size();
-        let run_layout = || {
-            box_tree
-                .as_ref()
-                .unwrap()
-                .layout(recalc_style_traversal.context(), viewport_size)
+        let run_layout = |box_tree: &Option<Arc<BoxTree>>| {
+            let layout = || {
+                box_tree
+                    .as_ref()
+                    .unwrap()
+                    .layout(recalc_style_traversal.context(), viewport_size)
+            };
+            if let Some(pool) = rayon_pool {
+                pool.install(layout)
+            } else {
+                layout()
+            }
         };
-        let fragment_tree = Rc::new(if let Some(pool) = rayon_pool {
-            pool.install(run_layout)
-        } else {
-            run_layout()
-        });
+        let mut fragment_tree = Rc::new(run_layout(&box_tree));
+
+        // LucinaNet: the cascade of a container's descendants runs before this container has any
+        // fragment, so container query units are resolved against a fallback size on the first
+        // frame and against a stale size whenever the container was resized. Restyle and lay out
+        // again for the containers whose laid out size differs from the size that was queried,
+        // bounded so that a container whose own size depends on the container units of its
+        // descendants cannot make layout loop forever.
+        let mut container_restyle = ContainerSizeRestyleFixup::default();
+        while self.have_size_containers.get() &&
+            container_restyle.next_pass_allowed() &&
+            self.restyle_changed_container_sizes(dangerous_root_element)
+        {
+            self.need_new_display_list.set(true);
+            self.need_new_stacking_context_tree.set(true);
+
+            let token = {
+                let shared = DomTraversal::<ServoDangerousStyleElement>::shared_context(
+                    &recalc_style_traversal,
+                );
+                RecalcStyle::pre_traverse(dangerous_root_element, shared)
+            };
+            if !token.should_traverse() {
+                break;
+            }
+            let restyle_root =
+                driver::traverse_dom(&recalc_style_traversal, token, rayon_pool).as_node();
+
+            let mut layout_roots = Vec::new();
+            {
+                let box_tree = &mut *box_tree;
+                let mut compute_damage_and_build_box_tree = || {
+                    compute_damage_and_rebuild_box_tree(
+                        box_tree,
+                        &layout_context,
+                        restyle_root.layout_node(),
+                        root_node,
+                        LayoutDamage::Relayout,
+                        &mut layout_roots,
+                    )
+                };
+                if let Some(pool) = rayon_pool {
+                    pool.install(compute_damage_and_build_box_tree);
+                } else {
+                    compute_damage_and_build_box_tree();
+                }
+            }
+
+            fragment_tree = Rc::new(run_layout(&box_tree));
+        }
 
         *self.fragment_tree.borrow_mut() = Some(fragment_tree);
 
@@ -1528,6 +1721,169 @@ impl LayoutThread {
             std::mem::take(&mut *iframe_sizes),
             stylist_update.changed_web_fonts,
         )
+    }
+
+    /// LucinaNet: invalidates the descendants of every size container whose laid out size is not
+    /// the size that Stylo resolved container query units against. Returns whether anything was
+    /// invalidated, which means that another style and layout pass is needed.
+    fn restyle_changed_container_sizes<'dom>(
+        &self,
+        root_element: ServoDangerousStyleElement<'dom>,
+    ) -> bool {
+        let mut elements = vec![root_element];
+        let mut any_changed = false;
+        while let Some(element) = elements.pop() {
+            for child in element.traversal_children() {
+                let Some(child) = child.as_element() else {
+                    continue;
+                };
+                elements.push(child);
+
+                // Only the nodes which have a box have a size for a re-cascade to resolve against.
+                let node = child.as_node().layout_node();
+                let Some(laid_out) = node.laid_out_container_size() else {
+                    continue;
+                };
+
+                // Only a declared size container gives its own size to the container query units
+                // below it, so the style of nothing else can depend on how this node was laid out.
+                if !Self::is_size_container(child) {
+                    continue;
+                }
+
+                match node.queried_container_size() {
+                    // Stylo never used this node as a query container, which is what happens on the
+                    // first pass: a node below a size container is cascaded while that container has
+                    // no layout data at all, so it resolved its container units against the viewport
+                    // fallback and no record of that was kept. Scan the subtree for the units which
+                    // need the real size instead, and remember the laid out one when there are none,
+                    // so that neither this scan nor the comparison above repeats for a container
+                    // which has nothing to restyle.
+                    None => {
+                        if !Self::subtree_uses_container_units(child) {
+                            node.record_queried_container_size(laid_out);
+                            continue;
+                        }
+                    },
+                    Some(queried) => {
+                        if !container_size_changed(queried, laid_out) {
+                            continue;
+                        }
+                    },
+                }
+
+                let Some(mut data) = child.mutate_data() else {
+                    continue;
+                };
+                data.hint.insert(RestyleHint::recascade_subtree());
+                drop(data);
+                // The restyle traversal starts at the document root and prunes clean subtrees, so
+                // the path down to this container has to be marked dirty for it to be reached.
+                propagate_dirty_bit_up_to(root_element, child);
+                // The re-cascade which follows answers the queries of this subtree with
+                // `laid_out`, so expect that size even where the re-cascade turns out not to ask.
+                node.record_queried_container_size(laid_out);
+                any_changed = true;
+            }
+        }
+        any_changed
+    }
+
+    /// LucinaNet: whether the computed style of this element makes it a container whose size is
+    /// what the container query units below it resolve against.
+    fn is_size_container(element: ServoDangerousStyleElement<'_>) -> bool {
+        element.borrow_data().is_some_and(|data| {
+            data.styles.get_primary().is_some_and(|style| {
+                style
+                    .get_box()
+                    .get_container_type()
+                    .is_size_container_type()
+            })
+        })
+    }
+
+    /// LucinaNet: whether any element below `container` resolves container query units, which is
+    /// all that a container's own size is ever used for. Eager pseudo-elements are included, as
+    /// they are cascaded together with the element they hang off.
+    fn subtree_uses_container_units(container: ServoDangerousStyleElement<'_>) -> bool {
+        let mut elements = vec![container];
+        while let Some(element) = elements.pop() {
+            for child in element.traversal_children() {
+                let Some(child) = child.as_element() else {
+                    continue;
+                };
+                let Some(data) = child.borrow_data() else {
+                    continue;
+                };
+                let styles = &data.styles;
+                if styles
+                    .get_primary()
+                    .into_iter()
+                    .chain(
+                        styles
+                            .pseudos
+                            .as_array()
+                            .iter()
+                            .filter_map(|style| style.as_ref()),
+                    )
+                    .any(|style| {
+                        style
+                            .flags
+                            .contains(ComputedValueFlags::USES_CONTAINER_UNITS)
+                    })
+                {
+                    return true;
+                }
+                elements.push(child);
+            }
+        }
+        false
+    }
+
+    /// LucinaNet: if the restyle damaged nothing but bound elements, and changed nothing of theirs
+    /// but transforms and opacity, their new values; the current display list stays.
+    fn animated_values_without_new_display_list(
+        &self,
+        damage: LayoutDamage,
+        damaged_elements: &[(OpaqueNode, LayoutDamage)],
+    ) -> Option<AnimatedValues> {
+        let paint_only = LayoutDamage::Repaint
+            | LayoutDamage::RebuildStackingContextTree
+            | LayoutDamage::RecalculateOverflow;
+        if damaged_elements.is_empty()
+            || !(damage - paint_only).is_empty()
+            || self.need_new_stacking_context_tree.get()
+            || self.need_new_display_list.get()
+        {
+            return None;
+        }
+        let stacking_context_tree = self.stacking_context_tree.borrow();
+        let bindings = &stacking_context_tree.as_ref()?.animated_bindings;
+        for (node, element_damage) in damaged_elements {
+            if !(*element_damage - paint_only).is_empty()
+                || !bindings.iter().any(|binding| binding.key.node == *node)
+            {
+                return None;
+            }
+        }
+        let mut transforms = Vec::new();
+        let mut opacities = Vec::new();
+        for binding in bindings {
+            let style = binding.fragment.style();
+            if !differs_only_in_compositor_properties(&binding.style, &style) {
+                return None;
+            }
+            if let Some(id) = binding.transform {
+                let transform = binding
+                    .fragment
+                    .animated_transform(&binding.containing_block_rect)?;
+                transforms.push((id, transform));
+            }
+            if let Some(id) = binding.opacity {
+                opacities.push((id, style.get_effects().opacity));
+            }
+        }
+        Some((transforms, opacities))
     }
 
     fn build_stacking_context_tree_for_reflow(&self, reflow_request: &ReflowRequest) -> bool {
@@ -1566,6 +1922,7 @@ impl LayoutThread {
             self.id.into(),
             !self.have_ever_generated_display_list.get(),
             &self.debug,
+            self.compositor_animated.borrow().clone(),
         );
 
         // When a new StackingContextTree is built, it contains a freshly built
@@ -1722,8 +2079,8 @@ impl LayoutThread {
                 external_scroll_id,
             );
 
-            if self.accessibility_active() &&
-                let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
+            if self.accessibility_active()
+                && let Some(accessibility_tree) = self.accessibility_tree.borrow_mut().as_mut()
             {
                 accessibility_tree.add_pending_scroll_update(external_scroll_id, offset);
 
@@ -2094,14 +2451,14 @@ impl ReflowPhases {
         let is_inset_longhand = |longhand: LonghandId| {
             matches!(
                 longhand,
-                LonghandId::Top |
-                    LonghandId::Right |
-                    LonghandId::Bottom |
-                    LonghandId::Left |
-                    LonghandId::InsetInlineStart |
-                    LonghandId::InsetInlineEnd |
-                    LonghandId::InsetBlockStart |
-                    LonghandId::InsetBlockEnd
+                LonghandId::Top
+                    | LonghandId::Right
+                    | LonghandId::Bottom
+                    | LonghandId::Left
+                    | LonghandId::InsetInlineStart
+                    | LonghandId::InsetInlineEnd
+                    | LonghandId::InsetBlockStart
+                    | LonghandId::InsetBlockEnd
             )
         };
 
@@ -2126,23 +2483,24 @@ impl ReflowPhases {
                 QueryMsg::NodesFromPointQuery => {
                     Self::StackingContextTreeConstruction | Self::DisplayListConstruction
                 },
-                QueryMsg::AccessKitNodeQuery |
-                QueryMsg::BoxArea |
-                QueryMsg::BoxAreas |
-                QueryMsg::ElementsFromPoint |
-                QueryMsg::FlushForUpdateTheRenderingQuery |
-                QueryMsg::OffsetParentQuery |
-                QueryMsg::ScrollingAreaOrOffsetQuery |
-                QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
-                QueryMsg::ClientRectQuery |
-                QueryMsg::CurrentCSSZoomQuery |
-                QueryMsg::EffectiveOverflow |
-                QueryMsg::ElementInnerOuterTextQuery |
-                QueryMsg::InnerWindowDimensionsQuery |
-                QueryMsg::PaddingQuery |
-                QueryMsg::ResolvedFontStyleQuery |
-                QueryMsg::ScrollParentQuery |
-                QueryMsg::StyleQuery => Self::empty(),
+                QueryMsg::AccessKitNodeQuery
+                | QueryMsg::BoxArea
+                | QueryMsg::BoxAreas
+                | QueryMsg::ElementsFromPoint
+                | QueryMsg::FlushForUpdateTheRenderingQuery
+                | QueryMsg::OffsetParentQuery
+                | QueryMsg::RangeRectQuery
+                | QueryMsg::ScrollingAreaOrOffsetQuery
+                | QueryMsg::TextIndexOrSegmentQuery => Self::StackingContextTreeConstruction,
+                QueryMsg::ClientRectQuery
+                | QueryMsg::CurrentCSSZoomQuery
+                | QueryMsg::EffectiveOverflow
+                | QueryMsg::ElementInnerOuterTextQuery
+                | QueryMsg::InnerWindowDimensionsQuery
+                | QueryMsg::PaddingQuery
+                | QueryMsg::ResolvedFontStyleQuery
+                | QueryMsg::ScrollParentQuery
+                | QueryMsg::StyleQuery => Self::empty(),
             },
             ReflowGoal::UpdateScrollNode(..) | ReflowGoal::UpdateTheRendering => {
                 Self::StackingContextTreeConstruction | Self::DisplayListConstruction

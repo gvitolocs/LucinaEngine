@@ -1,5 +1,5 @@
 [package]
-name = "servo-metrics"
+name = "lucina-metrics"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

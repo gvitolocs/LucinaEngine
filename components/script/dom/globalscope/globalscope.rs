@@ -114,7 +114,7 @@ use crate::dom::event::{Event, EventBubbles, EventCancelable};
 use crate::dom::eventsource::EventSource;
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::file::File;
-use crate::dom::globalscope::auto_close_worker::AutoCloseWorker;
+use crate::dom::globalscope::auto_close_worker::{AutoCloseWorker, SharedAutoCloseWorker};
 use crate::dom::globalscope::broadcastchannel::BroadcastChannel;
 use crate::dom::globalscope::listeners::{
     BlobInfo, BlobResult, BlobTracker, BroadcastChannelState, BroadcastListener, FileListener,
@@ -249,7 +249,9 @@ pub(crate) struct GlobalScope {
     permission_state_invocation_results: DomRefCell<HashMap<PermissionName, PermissionState>>,
 
     /// Vector storing closing references of all workers
-    list_auto_close_worker: DomRefCell<Vec<AutoCloseWorker>>,
+    #[no_trace]
+    #[ignore_malloc_size_of = "Rc shared with ScriptThread"]
+    list_auto_close_worker: DomRefCell<Vec<SharedAutoCloseWorker>>,
 
     /// Vector storing references of all eventsources.
     event_source_tracker: DOMTracker<EventSource>,
@@ -710,10 +712,16 @@ impl GlobalScope {
         // Drop each ref to a worker explicitly now,
         // which will send a shutdown signal,
         // and join on the worker thread.
-        self.list_auto_close_worker
-            .borrow_mut()
-            .drain(0..)
-            .for_each(drop);
+        let workers = std::mem::take(&mut *self.list_auto_close_worker.borrow_mut());
+        for worker in &workers {
+            worker.take_and_close();
+        }
+
+        // LN-C183: the `ScriptThread` registry still holds a slot for each of these workers;
+        // drop the closed ones so that it does not keep the slots alive.
+        if self.is::<Window>() {
+            ScriptThread::prune_dedicated_workers();
+        }
     }
 
     /// Update our state to un-managed,
@@ -997,15 +1005,15 @@ impl GlobalScope {
         // Step 7, a few preliminary steps.
 
         // - Check the worker is not closing.
-        if let Some(worker) = self.downcast::<WorkerGlobalScope>() &&
-            worker.is_closing()
+        if let Some(worker) = self.downcast::<WorkerGlobalScope>()
+            && worker.is_closing()
         {
             return;
         }
 
         // - Check the associated document is fully-active.
-        if let Some(window) = self.downcast::<Window>() &&
-            !window.Document().is_fully_active()
+        if let Some(window) = self.downcast::<Window>()
+            && !window.Document().is_fully_active()
         {
             return;
         }
@@ -1987,25 +1995,34 @@ impl GlobalScope {
         control_sender: Sender<DedicatedWorkerControlMsg>,
         context: ThreadSafeJSContext,
     ) {
-        self.list_auto_close_worker
-            .borrow_mut()
-            .push(AutoCloseWorker {
-                closing,
-                animation_frame_provider_supported,
-                join_handle: Some(join_handle),
-                control_sender,
-                context,
-            });
+        let worker = SharedAutoCloseWorker::new(AutoCloseWorker {
+            closing,
+            animation_frame_provider_supported,
+            join_handle: Some(join_handle),
+            control_sender,
+            context,
+        });
+        self.list_auto_close_worker.borrow_mut().push(worker.clone());
+
+        // LN-C183: this global's list is not enough to bound the worker's lifetime, because a
+        // `Window` can leave the document collection (and this list with it) while its worker is
+        // still alive. Registering the worker on the `ScriptThread` that owns the child `Runtime`
+        // guarantees that the worker is closed and joined before that `Runtime` is dropped.
+        if self.is::<Window>() {
+            ScriptThread::register_dedicated_worker(worker);
+        }
     }
 
     pub(crate) fn disable_owned_worker_animation_frame_providers(&self) {
         for worker in &*self.list_auto_close_worker.borrow() {
-            worker
-                .animation_frame_provider_supported
-                .store(false, Ordering::SeqCst);
-            let _ = worker
-                .control_sender
-                .send(DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported);
+            worker.with_worker(|worker| {
+                worker
+                    .animation_frame_provider_supported
+                    .store(false, Ordering::SeqCst);
+                let _ = worker
+                    .control_sender
+                    .send(DedicatedWorkerControlMsg::AnimationFrameProviderUnsupported);
+            });
         }
     }
 
@@ -2951,8 +2968,8 @@ impl GlobalScope {
                 // Step 2. If the result of Is url potentially trustworthy?
                 // given environment's top-level creation URL is "Potentially Trustworthy", then return true.
                 // Step 3. Return false.
-                if top_level_creation_url.scheme() == "blob" &&
-                    Some(true) == self.inherited_secure_context
+                if top_level_creation_url.scheme() == "blob"
+                    && Some(true) == self.inherited_secure_context
                 {
                     return true;
                 }
@@ -3283,9 +3300,11 @@ impl GlobalScope {
 
     pub(crate) fn set_network_online_state_on_dedicated_workers(&self, online: bool) {
         for worker in &*self.list_auto_close_worker.borrow() {
-            _ = worker
-                .control_sender
-                .send(DedicatedWorkerControlMsg::SetNetworkOnlineState(online));
+            worker.with_worker(|worker| {
+                _ = worker
+                    .control_sender
+                    .send(DedicatedWorkerControlMsg::SetNetworkOnlineState(online));
+            });
         }
     }
 }

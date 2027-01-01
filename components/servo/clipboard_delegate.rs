@@ -98,6 +98,10 @@ mod fallback_clipboard {
         });
     }
 
+    /// Read the in-process clipboard. Only the `clipboard` implementations that have no system
+    /// clipboard behind them use this: the `arboard` one reports a failure instead, so that an
+    /// unavailable system clipboard is never mistaken for an empty one.
+    #[allow(dead_code)]
     pub(super) fn get_text(request: StringRequest) {
         with_shared_clipboard(move |clipboard_string| request.success(clipboard_string.clone()));
     }
@@ -114,7 +118,7 @@ mod fallback_clipboard {
     not(any(target_os = "android", target_env = "ohos"))
 ))]
 mod clipboard {
-    use std::sync::OnceLock;
+    use std::sync::LazyLock;
 
     use arboard::Clipboard;
     use parking_lot::Mutex;
@@ -122,38 +126,176 @@ mod clipboard {
     use super::StringRequest;
     use crate::clipboard_delegate::fallback_clipboard;
 
-    /// A shared clipboard for use by the [`DefaultClipboardDelegate`](super::DefaultClipboardDelegate).
-    /// This is protected by a mutex so that it can only be used by one thread at a time.
-    /// The `arboard` documentation suggests that more than one thread shouldn't try to access
-    /// the Windows clipboard at a time. See <https://docs.rs/arboard/latest/arboard/struct.Clipboard.html>.
-    static SHARED_CLIPBOARD: OnceLock<Option<Mutex<Clipboard>>> = OnceLock::new();
+    /// A shared clipboard for use by the
+    /// [`DefaultClipboardDelegate`](super::DefaultClipboardDelegate). This is protected by a mutex
+    /// so that it can only be used by one thread at a time. The `arboard` documentation suggests
+    /// that more than one thread shouldn't try to access the Windows clipboard at a time. See
+    /// <https://docs.rs/arboard/latest/arboard/struct.Clipboard.html>.
+    ///
+    /// A handle that fails to open is not stored, so the next use opens the system clipboard
+    /// again. Caching the failure would pin the process to [`fallback_clipboard`] - an
+    /// in-process string that cannot see anything another application copied - forever.
+    struct SharedClipboard<Client> {
+        client: Mutex<Option<Client>>,
+    }
 
-    fn with_shared_clipboard<ResultType>(
-        callback: impl FnOnce(&mut Clipboard) -> Result<ResultType, arboard::Error>,
-    ) -> Result<ResultType, arboard::Error> {
-        match SHARED_CLIPBOARD.get_or_init(|| Clipboard::new().ok().map(Mutex::new)) {
-            Some(clipboard_mutex) => callback(&mut clipboard_mutex.lock()),
-            None => Err(arboard::Error::ClipboardNotSupported),
+    impl<Client> SharedClipboard<Client> {
+        fn new() -> Self {
+            Self {
+                client: Mutex::new(None),
+            }
+        }
+
+        /// Run `callback` on an open system clipboard, opening it first if there is no handle.
+        /// Every `arboard` error is logged, whether it comes from opening or from the operation.
+        fn with<ResultType>(
+            &self,
+            operation: &str,
+            open: impl FnOnce() -> Result<Client, arboard::Error>,
+            callback: impl FnOnce(&mut Client) -> Result<ResultType, arboard::Error>,
+        ) -> Result<ResultType, arboard::Error> {
+            let mut client = self.client.lock();
+            if client.is_none() {
+                match open() {
+                    Ok(new_client) => *client = Some(new_client),
+                    Err(error) => {
+                        log::warn!(
+                            "Could not open the system clipboard ({error}); will try again on next use"
+                        );
+                        return Err(error);
+                    },
+                }
+            }
+            callback(client.as_mut().expect("Clipboard just opened above")).inspect_err(|error| {
+                log::warn!("System clipboard {operation} failed ({error})");
+            })
+        }
+    }
+
+    static SHARED_CLIPBOARD: LazyLock<SharedClipboard<Clipboard>> =
+        LazyLock::new(SharedClipboard::new);
+
+    /// Answer a string request from the result of a system clipboard access. Only a genuinely
+    /// empty system clipboard is reported as success with no text; an unavailable one is a
+    /// failure, so that the script thread and the log can tell the two apart.
+    fn respond(result: Result<String, arboard::Error>, request: StringRequest) {
+        match result {
+            Ok(text) => request.success(text),
+            Err(error) => request.failure(format!("System clipboard unavailable ({error})")),
         }
     }
 
     pub(super) fn clear() {
-        if with_shared_clipboard(|clipboard| clipboard.clear()).is_err() {
+        if SHARED_CLIPBOARD
+            .with("clear", Clipboard::new, |clipboard| clipboard.clear())
+            .is_err()
+        {
             fallback_clipboard::clear();
         }
     }
 
     pub(super) fn get_text(request: StringRequest) {
-        if let Ok(text) = with_shared_clipboard(|clipboard| clipboard.get_text()) {
-            request.success(text);
-            return;
-        };
-        fallback_clipboard::get_text(request);
+        respond(
+            SHARED_CLIPBOARD.with("get_text", Clipboard::new, |clipboard| clipboard.get_text()),
+            request,
+        );
     }
 
     pub(super) fn set_text(new_contents: String) {
-        if with_shared_clipboard(|clipboard| clipboard.set_text(&new_contents)).is_err() {
+        if SHARED_CLIPBOARD
+            .with("set_text", Clipboard::new, |clipboard| {
+                clipboard.set_text(&new_contents)
+            })
+            .is_err()
+        {
             fallback_clipboard::set_text(new_contents);
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::cell::Cell;
+
+        use servo_base::generic_channel::GenericCallback;
+
+        use super::{SharedClipboard, respond};
+        use crate::clipboard_delegate::StringRequest;
+
+        struct Fake {
+            text: String,
+        }
+
+        /// A failed `Clipboard::new()` must not be cached: the next use has to try again,
+        /// otherwise one transient failure pins the process to the in-memory fallback
+        /// clipboard forever.
+        #[test]
+        fn a_failed_open_is_retried_on_the_next_use() {
+            let open_attempts = Cell::new(0_u32);
+            let shared = SharedClipboard::<Fake>::new();
+
+            let open = || {
+                open_attempts.set(open_attempts.get() + 1);
+                if open_attempts.get() == 1 {
+                    Err(arboard::Error::ClipboardNotSupported)
+                } else {
+                    Ok(Fake {
+                        text: "pasted".to_owned(),
+                    })
+                }
+            };
+            let read = |fake: &mut Fake| Ok(fake.text.clone());
+
+            assert!(
+                shared.with("get_text", &open, &read).is_err(),
+                "the first read should fail while the clipboard cannot be opened"
+            );
+            assert_eq!(
+                shared.with("get_text", &open, &read).as_deref().ok(),
+                Some("pasted"),
+                "the next use should open the clipboard again and succeed"
+            );
+            assert_eq!(open_attempts.get(), 2);
+
+            // A handle that opened successfully is cached, so it is not reopened every time.
+            assert_eq!(
+                shared.with("get_text", &open, &read).as_deref().ok(),
+                Some("pasted")
+            );
+            assert_eq!(open_attempts.get(), 2);
+        }
+
+        /// An unavailable system clipboard has to be reported as a failure. Reporting it as
+        /// success with no text is indistinguishable from a genuinely empty clipboard, which
+        /// makes the paste silently do nothing.
+        #[test]
+        fn an_unavailable_system_clipboard_reports_failure() {
+            let (callback, receiver) = GenericCallback::new_blocking()
+                .expect("Could not create the clipboard text callback");
+            respond(
+                Err(arboard::Error::ClipboardNotSupported),
+                StringRequest::from(callback),
+            );
+
+            let reply = receiver
+                .recv()
+                .expect("Could not receive the clipboard text reply");
+            assert!(
+                reply.is_err(),
+                "an unavailable clipboard must not look like an empty one"
+            );
+        }
+
+        /// Only a truly empty system clipboard may be reported as success with no text.
+        #[test]
+        fn an_empty_system_clipboard_reports_success() {
+            let (callback, receiver) = GenericCallback::new_blocking()
+                .expect("Could not create the clipboard text callback");
+            respond(Ok(String::new()), StringRequest::from(callback));
+
+            let reply = receiver
+                .recv()
+                .expect("Could not receive the clipboard text reply");
+            assert_eq!(reply, Ok(String::new()));
         }
     }
 }

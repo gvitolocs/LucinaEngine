@@ -86,10 +86,18 @@ pub(crate) mod module {
     };
     pub(crate) use js::rust::{CustomAutoRooterGuard, GCMethods, Handle, MutableHandle};
     pub(crate) use js::{
-        JS_CALLEE, JSCLASS_GLOBAL_SLOT_COUNT, JSCLASS_IS_GLOBAL, JSCLASS_RESERVED_SLOTS_MASK,
-        typedarray,
+        JS_CALLEE, JSCLASS_GLOBAL_SLOT_COUNT, JSCLASS_IS_GLOBAL, JSCLASS_IS_PROXY,
+        JSCLASS_RESERVED_SLOTS_MASK, typedarray,
     };
     pub(crate) use servo_config::pref;
+
+    /// SpiderMonkey's `JSCLASS_EMULATES_UNDEFINED` (`js/public/Class.h`, 1 << 6),
+    /// the class flag that stands for the [[IsHTMLDDA]] internal slot of
+    /// ECMA-262 B.3.6 and gives an interface's proxies `typeof` "undefined".
+    /// The flag is read off the class by the engine's glue when the proxy is
+    /// created; the release of the JS bindings this builds against spells the
+    /// other `JSCLASS_` flags out but not this one, so the value lives here.
+    pub(crate) const JSCLASS_EMULATES_UNDEFINED: u32 = 1 << 6;
 
     pub(crate) use super::base::*;
     pub(crate) use crate::codegen::Globals::Globals;

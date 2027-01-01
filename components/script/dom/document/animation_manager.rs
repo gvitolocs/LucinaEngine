@@ -227,6 +227,47 @@ impl AnimationManager {
         // a node.
         sets.retain(|_, state| !state.is_empty());
         let have_running_animations = sets.values().any(|state| state.needs_animation_ticks());
+        // LucinaNet: `LUCINANET_RENDERING_REASON` also lists, once a second, what keeps animation ticks coming.
+        thread_local!(static SAID: Cell<Option<std::time::Instant>> = const { Cell::new(None) });
+        static LOG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if have_running_animations
+            && *LOG.get_or_init(|| std::env::var_os("LUCINANET_RENDERING_REASON").is_some())
+            && SAID.with(|said| {
+                let due = said.get().is_none_or(|at| at.elapsed().as_secs() >= 1);
+                if due {
+                    said.set(Some(std::time::Instant::now()));
+                }
+                due
+            })
+        {
+            let rooted_nodes = self.rooted_animation_nodes.borrow();
+            for (key, set) in sets.iter().filter(|(_, set)| set.needs_animation_ticks()) {
+                let element = rooted_nodes.get(&NoTrace(key.node)).and_then(|node| {
+                    let element = node.downcast::<crate::dom::element::Element>()?;
+                    Some(format!(
+                        "{}.{} rendered {}",
+                        element.local_name(),
+                        element.get_string_attribute(&html5ever::local_name!("class")),
+                        node.is_being_rendered_or_delegates_rendering(key.pseudo_element),
+                    ))
+                });
+                let animations: Vec<String> = set
+                    .animations
+                    .iter()
+                    .map(|a| format!("{} {:?}", a.name, a.state))
+                    .collect();
+                let transitions: Vec<String> = set
+                    .transitions
+                    .iter()
+                    .map(|t| format!("{:?}", t.state))
+                    .collect();
+                eprintln!(
+                    "animation ticks: {} {:?}: animations {animations:?} transitions {transitions:?}",
+                    element.unwrap_or_else(|| "?".into()),
+                    key.pseudo_element,
+                );
+            }
+        }
 
         self.update_running_animations_presence(window, have_running_animations);
 
@@ -506,8 +547,8 @@ impl AnimationManager {
                 continue;
             }
 
-            if set.animations.iter().any(|animation| animation.is_new) ||
-                set.transitions.iter().any(|transition| transition.is_new)
+            if set.animations.iter().any(|animation| animation.is_new)
+                || set.transitions.iter().any(|transition| transition.is_new)
             {
                 root_node_and_mark_as_having_animated(&mut rooted_nodes, opaque_node);
             }
@@ -534,8 +575,8 @@ impl AnimationManager {
         // Calculate the `elapsed-time` property of the event and take the absolute
         // value to prevent -0 values.
         let elapsed_time = match event_type {
-            TransitionOrAnimationEventType::TransitionRun |
-            TransitionOrAnimationEventType::TransitionStart => transition
+            TransitionOrAnimationEventType::TransitionRun
+            | TransitionOrAnimationEventType::TransitionStart => transition
                 .property_animation
                 .duration
                 .min((-transition.delay).max(0.)),
@@ -572,8 +613,8 @@ impl AnimationManager {
         pipeline_id: PipelineId,
     ) {
         let iteration_index = match animation.iteration_state {
-            KeyframesIterationState::Finite(current, _) |
-            KeyframesIterationState::Infinite(current) => current,
+            KeyframesIterationState::Finite(current, _)
+            | KeyframesIterationState::Infinite(current) => current,
         };
 
         let active_duration = match animation.iteration_state {
@@ -739,14 +780,14 @@ impl TransitionOrAnimationEventType {
     /// Whether or not this event is a transition-related event.
     pub(crate) fn is_transition_event(&self) -> bool {
         match *self {
-            Self::TransitionRun |
-            Self::TransitionEnd |
-            Self::TransitionCancel |
-            Self::TransitionStart => true,
-            Self::AnimationEnd |
-            Self::AnimationIteration |
-            Self::AnimationStart |
-            Self::AnimationCancel => false,
+            Self::TransitionRun
+            | Self::TransitionEnd
+            | Self::TransitionCancel
+            | Self::TransitionStart => true,
+            Self::AnimationEnd
+            | Self::AnimationIteration
+            | Self::AnimationStart
+            | Self::AnimationCancel => false,
         }
     }
 }

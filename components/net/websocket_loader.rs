@@ -38,7 +38,7 @@ use tungstenite::protocol::CloseFrame;
 use tungstenite::{ClientRequestBuilder, Message};
 
 use crate::async_runtime::spawn_task;
-use crate::connector::TlsConfig;
+use crate::connector::{TlsConfig, connect_for_port};
 use crate::cookie::ServoCookie;
 use crate::hosts::replace_host;
 use crate::http_loader::HttpState;
@@ -145,8 +145,8 @@ fn process_ws_response(
         if !ServoCookie::is_valid_name_or_value(cookie_bytes) {
             continue;
         }
-        if let Ok(s) = std::str::from_utf8(cookie_bytes) &&
-            let Some(cookie) =
+        if let Ok(s) = std::str::from_utf8(cookie_bytes)
+            && let Some(cookie) =
                 ServoCookie::from_cookie_string(s, resource_url, CookieSource::HTTP)
         {
             jar.push(cookie, resource_url, CookieSource::HTTP);
@@ -336,8 +336,10 @@ pub(crate) async fn start_websocket(
         .ok_or_else(|| Error::Url(UrlError::UnableToConnect("Unknown port".into())))?;
 
     // Race the entire connection attempt (including DNS, TCP and TLS) against
-    // cancellation, so a stalled handshake cannot retain the DOM callback.
-    let connection = async {
+    // cancellation, so a stalled handshake cannot retain the DOM callback. The connect is run as this
+    // host and port, because rustls shows a verifier the server name only and a certificate exception
+    // is bound to both name and port.
+    let connection = connect_for_port(port, async {
         let try_socket = TcpStream::connect((&*domain.to_string(), port)).await;
         let socket = try_socket.map_err(Error::Io)?;
         let connector = TlsConnector::from(Arc::new(tls_config));
@@ -359,13 +361,16 @@ pub(crate) async fn start_websocket(
         }
 
         client_async_tls_with_connector_and_config(builder, socket, Some(connector), None).await
-    };
+    });
     let (stream, response) = select! {
         biased;
         // No messages can be sent while CONNECTING, so the first DOM action
         // must be Abort or Close. Dropping `connection` releases the pending socket.
         _ = dom_receiver.recv() => return Err(Error::ConnectionClosed),
-        result = connection => result?,
+        // A websocket handshake has no security information of its own to report and no error
+        // document of its own to name a failure for, so what let this handshake through, and what its
+        // verifier recorded, is nobody's business here.
+        (result, _report) = connection => result?,
     };
 
     let protocol_in_use = process_ws_response(&http_state, &response, &url, protocols)?;

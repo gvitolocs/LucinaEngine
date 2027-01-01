@@ -49,9 +49,9 @@ use servo_url::{ImmutableOrigin, ServoUrl};
 use url::Url;
 
 use crate::{
-    create_generic_embedder_proxy_and_receiver, fetch, fetch_with_context, make_body, make_server,
-    make_ssl_server, mock_origin, new_fetch_context, receive_credential_prompt_msgs,
-    replace_host_table, spawn_blocking_task,
+    allow_server_certificate, create_generic_embedder_proxy_and_receiver, fetch,
+    fetch_with_context, make_body, make_server, make_ssl_server, mock_origin, new_fetch_context,
+    receive_credential_prompt_msgs, replace_host_table, spawn_blocking_task,
 };
 
 fn assert_cookie_for_domain(
@@ -2056,11 +2056,9 @@ fn test_security_info_for_https_connection() {
 
     let mut context = new_fetch_context(Some(devtools_sender), None);
 
-    // The server certificate is self-signed, so we need to add an override
-    // so that the connection works properly.
-    for certificate in server.certificates.as_ref().unwrap().iter() {
-        context.state.override_manager.add_override(certificate);
-    }
+    // The server certificate is self-signed, so it needs an exception naming this host and port
+    // before the connection can work.
+    allow_server_certificate(&context.state.override_manager, &url, &server);
 
     let request = RequestBuilder::new(Some(TEST_WEBVIEW_ID), url.clone(), Referrer::NoReferrer)
         .method(Method::GET)

@@ -262,8 +262,8 @@ fn traverse_pseudo_element_contents<'dom>(
                 };
                 // `display` is not inherited, so we get the initial value
                 debug_assert!(
-                    Display::from(anonymous_info.style.get_box().display) ==
-                        Display::GeneratingBox(display_inline)
+                    Display::from(anonymous_info.style.get_box().display)
+                        == Display::GeneratingBox(display_inline)
                 );
                 handler.handle_element(
                     anonymous_info,
@@ -281,12 +281,12 @@ impl Contents {
         let is_widget = matches!(
             node.type_id(),
             Some(LayoutNodeType::Element(
-                LayoutElementType::HTMLButtonElement |
-                    LayoutElementType::HTMLInputElement |
-                    LayoutElementType::HTMLMeterElement |
-                    LayoutElementType::HTMLProgressElement |
-                    LayoutElementType::HTMLSelectElement |
-                    LayoutElementType::HTMLTextAreaElement
+                LayoutElementType::HTMLButtonElement
+                    | LayoutElementType::HTMLInputElement
+                    | LayoutElementType::HTMLMeterElement
+                    | LayoutElementType::HTMLProgressElement
+                    | LayoutElementType::HTMLSelectElement
+                    | LayoutElementType::HTMLTextAreaElement
             ))
         );
         if is_widget {
@@ -344,9 +344,12 @@ pub(crate) fn generate_pseudo_element_content(
 ) -> Vec<PseudoElementContentItem> {
     match &pseudo_element_info.style.get_counters().content {
         Content::Items(items) => {
+            // `content: <items> / <alt text>`: the items after `alt_start` are the alternative text for assistive technology
+            // and are never rendered. (Rendering them printed MDN's visually hidden "(external)" over the text.)
             items
                 .items
                 .iter()
+                .take(items.alt_start)
                 .filter_map(|item| {
                     match item {
                         ContentItem::String(s) => {

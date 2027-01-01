@@ -73,9 +73,9 @@ impl ChannelSplitterNodeMethods<crate::DomTypeHolder> for ChannelSplitterNode {
             ))));
         }
 
-        if node_options.count != options.numberOfOutputs ||
-            node_options.mode != ChannelCountMode::Explicit ||
-            node_options.interpretation != ChannelInterpretation::Discrete
+        if node_options.count != options.numberOfOutputs
+            || node_options.mode != ChannelCountMode::Explicit
+            || node_options.interpretation != ChannelInterpretation::Discrete
         {
             return Err(Error::InvalidState(Some(
                 "Invalid channel options for ChannelSplitterNode".into(),

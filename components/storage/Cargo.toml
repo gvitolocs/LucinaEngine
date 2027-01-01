@@ -1,5 +1,5 @@
 [package]
-name = "servo-storage"
+name = "lucina-storage"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -15,17 +15,14 @@ name = "storage"
 path = "lib.rs"
 
 [dependencies]
-libc = { workspace = true }
 log = { workspace = true }
 malloc_size_of = { workspace = true }
 malloc_size_of_derive = { workspace = true }
 net_traits = { workspace = true }
 postcard = { workspace = true }
+profile_store = { workspace = true }
 profile_traits = { workspace = true }
-rusqlite = { workspace = true }
 rustc-hash = { workspace = true }
-sea-query = { workspace = true }
-sea-query-rusqlite = { workspace = true }
 serde = { workspace = true }
 servo-base = { workspace = true }
 servo-config = { workspace = true }

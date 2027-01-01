@@ -34,14 +34,20 @@ macro_rules! native_raw_obj_fn {
             argc: u32,
             vp: *mut JSVal,
         ) -> bool {
-            let mut cx = unsafe {
-                // SAFETY: We are in SM hook
-                js::context::JSContext::from_ptr(
-                    std::ptr::NonNull::new(cx).expect("JSContext is not null in SM hook"),
-                )
-            };
-            let call_args = unsafe { CallArgs::from_vp(vp, argc) };
-            $call(&mut cx, call_args)
+            let mut wrap_result = false;
+            js::panic::wrap_panic(&mut || {
+                wrap_result = (|| -> bool {
+                    let mut cx = unsafe {
+                        // SAFETY: We are in SM hook
+                        js::context::JSContext::from_ptr(
+                            std::ptr::NonNull::new(cx).expect("JSContext is not null in SM hook"),
+                        )
+                    };
+                    let call_args = unsafe { CallArgs::from_vp(vp, argc) };
+                    $call(&mut cx, call_args)
+                })()
+            });
+            wrap_result
         }
         #[expect(unsafe_code)]
         #[allow(clippy::macro_metavars_in_unsafe)]

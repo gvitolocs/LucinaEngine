@@ -3,7 +3,9 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::{Cell, Ref, RefCell, RefMut};
+use std::collections::HashMap;
 use std::hash::Hash;
+use std::path::PathBuf;
 use std::rc::{Rc, Weak};
 
 use accesskit::{
@@ -12,18 +14,19 @@ use accesskit::{
 };
 use dpi::PhysicalSize;
 use embedder_traits::{
-    ContextMenuAction, ContextMenuItem, Cursor, EmbedderControlId, EmbedderControlRequest, Image,
-    InputEvent, InputEventAndId, InputEventId, JSValue, JavaScriptEvaluationError, LoadStatus,
-    MediaSessionActionType, NewWebViewDetails, ScreenGeometry, ScreenshotCaptureError, Scroll,
-    Theme, TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
+    ContextMenuAction, ContextMenuItem, Cursor, DownloadId, EmbedderControlId,
+    EmbedderControlRequest, FindScrollAck, Image, InputEvent, InputEventAndId, InputEventId,
+    JSValue, JavaScriptEvaluationError, LoadStatus, MediaSessionActionType, NewWebViewDetails,
+    PageText, PageTextId, ScreenGeometry, ScreenshotCaptureError, Scroll, TextRunRange, Theme,
+    TraversalId, UrlRequest, ViewportDetails, WebViewPoint, WebViewRect,
 };
 use euclid::{Scale, Size2D};
 use image::RgbaImage;
-use log::debug;
+use log::{debug, warn};
 use paint_api::WebViewTrait;
 use paint_api::rendering_context::RenderingContext;
 use servo_base::Epoch;
-use servo_base::generic_channel::GenericSender;
+use servo_base::generic_channel::{GenericCallback, GenericSender};
 use servo_base::id::WebViewId;
 use servo_config::pref;
 use servo_constellation_traits::{
@@ -141,6 +144,9 @@ pub(crate) struct WebViewInner {
 
     /// The current index in the back / forward list.
     back_forward_list_index: usize,
+
+    /// How to cancel each download of this [`WebView`] that has not finished yet.
+    downloads: HashMap<DownloadId, GenericCallback<()>>,
 }
 
 impl Drop for WebViewInner {
@@ -190,6 +196,7 @@ impl WebView {
             back_forward_list: Default::default(),
             back_forward_list_index: 0,
             user_content_manager: builder.user_content_manager.clone(),
+            downloads: Default::default(),
         })));
 
         let viewport_details = webview.viewport_details();
@@ -264,6 +271,24 @@ impl WebView {
             responder: AutomaticResponder::new(response_sender, None),
         };
         self.delegate().request_create_new(self.clone(), request);
+    }
+
+    /// The screen this web view reports to script: the delegate's [`ScreenGeometry`] when it gives one, else
+    /// the documented fallback of a screen the size of the `RenderingContext` with the web view at its origin.
+    /// Without the fallback `screen.width`/`screen.height` were 0, which player anti-bot checks (nhplayer.com's
+    /// get-video-url-v2.php answers "Invalid client") read as a headless browser and refuse the video.
+    pub(crate) fn screen_geometry_or_viewport(&self) -> ScreenGeometry {
+        if let Some(geometry) = self.delegate().screen_geometry(self.clone()) {
+            if geometry.size.width > 0 && geometry.size.height > 0 {
+                return geometry;
+            }
+        }
+        let size = self.inner().rendering_context.size2d().to_i32();
+        ScreenGeometry {
+            size,
+            available_size: size,
+            window_rect: DeviceIntRect::from_size(size),
+        }
     }
 
     pub(crate) fn viewport_details(&self) -> ViewportDetails {
@@ -391,6 +416,35 @@ impl WebView {
     /// to changes in the [`WebView`]'s favicon.
     pub fn favicon(&self) -> Option<Ref<'_, Image>> {
         Ref::filter_map(self.inner(), |inner| inner.favicon.as_ref()).ok()
+    }
+
+    pub(crate) fn download_started(
+        self,
+        id: DownloadId,
+        file_name: String,
+        total: Option<u64>,
+        cancel: GenericCallback<()>,
+    ) {
+        self.inner_mut().downloads.insert(id, cancel);
+        self.delegate()
+            .notify_download_started(self, id, file_name, total);
+    }
+
+    pub(crate) fn download_finished(self, id: DownloadId, result: Result<PathBuf, String>) {
+        self.inner_mut().downloads.remove(&id);
+        self.delegate().notify_download_finished(self, id, result);
+    }
+
+    /// Stops a download that is still running and deletes what it wrote so far. The delegate
+    /// still gets [`WebViewDelegate::notify_download_finished`], with an error. Does nothing
+    /// for a download that has already finished.
+    pub fn cancel_download(&self, id: DownloadId) {
+        let Some(cancel) = self.inner_mut().downloads.remove(&id) else {
+            return;
+        };
+        if let Err(error) = cancel.send(()) {
+            warn!("Could not cancel download {id}: {error:?}");
+        }
     }
 
     pub(crate) fn set_favicon(self, new_value: Option<Image>) {
@@ -753,6 +807,75 @@ impl WebView {
         );
     }
 
+    /// Ask the engine for the text of the document shown in this [`WebView`], as blocks, for a
+    /// find bar. `callback` is called once, later, with the result.
+    ///
+    /// The walk runs inside the script thread, by the engine's own DOM traversal over its
+    /// internal structs: no page JavaScript is evaluated, no event fires, nothing is mutated or
+    /// selected or focused, and the page cannot observe it. Nothing leaves the process. The
+    /// engine keeps no copy of the text: the returned [`PageText`] is owned by the caller.
+    ///
+    /// At most `limit_bytes` bytes of text are returned in all, counted over the runs. If there is
+    /// more, the blocks that fit come back (the last run cut at a character boundary) and
+    /// [`PageText::partial`] is true; that is not an error.
+    ///
+    /// What is covered: the text nodes of the top document only. Frames, iframes and shadow
+    /// trees are not walked; cross-origin frames only later, by the same in-engine walk per
+    /// pipeline, never through script. `script`, `style`, `noscript`, `template` and `head`
+    /// content, elements with the `hidden` attribute (but not `hidden="until-found"`) and elements
+    /// whose own inline style says `display: none` are skipped; `display: none` coming from a
+    /// stylesheet is not seen (resolved style would force layout), and `visibility: hidden` text
+    /// is included. `<input>` and `<textarea>` contribute nothing, so form values (passwords
+    /// included) are never reachable; the text of `<option>`, `<button>` and `<label>` is
+    /// included.
+    ///
+    /// If the page navigates away or exits before the walk is answered, `callback` gets an empty
+    /// [`PageText`], never text of the old page.
+    ///
+    /// Returns the [`PageTextId`] of this request. The node ids in the answer
+    /// ([`embedder_traits::TextRun::node`]) belong to this request and are valid only until the
+    /// next page text request for the page: pass this id with a match to
+    /// [`WebView::scroll_to_find_match`].
+    pub fn request_page_text(
+        &self,
+        limit_bytes: usize,
+        callback: impl FnOnce(PageText) + 'static,
+    ) -> PageTextId {
+        self.servo()
+            .page_text_requests_mut()
+            .request(self.id(), limit_bytes, Box::new(callback))
+    }
+
+    /// Scroll the document shown in this [`WebView`] so that a find match is visible, for a find
+    /// bar. `page_text` is the id [`WebView::request_page_text`] returned for the request whose
+    /// answer holds the `run` (node ids and offsets are valid only against the answer they came
+    /// from) and `run` names the match as a byte range of one run of that answer. `ack` is
+    /// called once, later, with the outcome:
+    ///
+    /// - [`FindScrollAck::Scrolled`]: the match was not visible and the page was scrolled.
+    /// - [`FindScrollAck::AlreadyVisible`]: the match is visible; nothing was scrolled.
+    /// - [`FindScrollAck::Stale`]: the page text is no longer current (the page navigated or
+    ///   exited, was asked for its text again, or the node was removed or its text changed).
+    /// - [`FindScrollAck::NoSuchMatch`]: the ids are current but the match cannot be located (no
+    ///   such node id, an empty range, or the text is not rendered).
+    /// - [`FindScrollAck::NoText`]: there is no page text to resolve against.
+    ///
+    /// The scroll is an ordinary scroll as the engine does for any scroll (scrolling an element
+    /// into view): the page sees its `scroll` event, and nothing else. Nothing in the document is
+    /// changed, no selection is made and the focus does not move. Nothing is painted (that is a
+    /// later change). Node ids stay in the engine process: they are opaque counters, never
+    /// addresses, and no text is logged.
+    pub fn scroll_to_find_match(
+        &self,
+        page_text: PageTextId,
+        run: TextRunRange,
+        ack: impl FnOnce(FindScrollAck) + 'static,
+    ) {
+        self.servo()
+            .find_scroll_requests_mut()
+            .request(self.id(), page_text, run, Box::new(ack));
+    }
+
     /// Asynchronously take a screenshot of the [`WebView`] contents, given a `rect` or the whole
     /// viewport, if no `rect` is given.
     ///
@@ -891,6 +1014,11 @@ impl WebView {
     /// graft node (and send *that* update to AccessKit) before sending any updates from this
     /// webview to AccessKit, then it must queue those updates until it can guarantee that.
     ///
+    /// The webview’s root node is *not* sent from this call stack: activation only marks the
+    /// webview dirty, and `Servo::spin_event_loop()` sends the root node on the next spin. This
+    /// gives the embedder the returned [`TreeId`] first, so it can graft the subtree before the
+    /// first update arrives.
+    ///
     /// [graft]: https://docs.rs/accesskit/0.24.0/accesskit/struct.Node.html#method.tree_id
     /// [`set_tree_id()`]: https://docs.rs/accesskit/0.24.0/accesskit/struct.Node.html#method.set_tree_id
     pub fn set_accessibility_active(&self, active: bool) -> Option<TreeId> {
@@ -905,13 +1033,18 @@ impl WebView {
         if active {
             let accesskit_tree_id = TreeId(AccesskitUuid::new_v4());
             self.inner_mut().accesskit_tree_id = Some(accesskit_tree_id);
+            // Sending the root node must not happen on this call stack: the embedder only learns
+            // the `TreeId` once this method returns, so it cannot have grafted the subtree yet, and
+            // `notify_accessibility_tree_update` would be re-entered with embedder locks held.
+            // Deferring to the event loop guarantees the root node is sent after the graft.
+            self.note_accessibility_viewport_changed();
         } else {
             self.inner_mut().accesskit_tree_id = None;
             self.inner_mut().grafted_accesskit_tree_id = None;
             self.inner_mut().grafted_accesskit_tree_epoch = None;
+            // Drop any root node send that was deferred while accessibility was still active.
+            self.inner().accessibility_viewport_changed.set(false);
         }
-
-        self.send_accessibility_root_node();
 
         self.servo().constellation_proxy().send(
             EmbedderToConstellationMessage::SetAccessibilityActive(self.id(), active),

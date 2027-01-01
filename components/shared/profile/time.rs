@@ -21,8 +21,8 @@ pub struct ProfilerChan(pub Option<GenericSender<ProfilerMsg>>);
 
 impl ProfilerChan {
     pub fn send(&self, msg: ProfilerMsg) {
-        if let Some(sender) = &self.0 &&
-            let Err(e) = sender.send(msg)
+        if let Some(sender) = &self.0
+            && let Err(e) = sender.send(msg)
         {
             warn!("Error communicating with the time profiler thread: {}", e);
         }
@@ -214,6 +214,37 @@ where
 
     send_profile_data(category, meta, &profiler_chan, start_time, end_time);
     val
+}
+
+/// LucinaNet: `LUCINANET_VIDEO_TRACE=1` prints the steps that decide whether a `<video>` box gets
+/// a picture at all — the first frame, the image key it installs, the display list that names it,
+/// the layout read of that key — on stderr, on one clock (epoch milliseconds) so that the script,
+/// layout and paint threads interleave in the order the events really happened. Silent otherwise,
+/// and the format arguments are not built.
+pub fn video_tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LUCINANET_VIDEO_TRACE").is_some())
+}
+
+/// The clock `video_trace!` stamps with: milliseconds since the Unix epoch.
+pub fn video_trace_clock() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|since| since.as_millis())
+        .unwrap_or(0)
+}
+
+#[macro_export]
+macro_rules! video_trace {
+    ($($arg:tt)*) => {
+        if $crate::time::video_tracing() {
+            eprintln!(
+                "lucinanet-video: {} {}",
+                $crate::time::video_trace_clock(),
+                format_args!($($arg)*)
+            );
+        }
+    };
 }
 
 pub fn send_profile_data(

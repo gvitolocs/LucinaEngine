@@ -264,6 +264,17 @@ pub trait ImageCache: Sync + Send {
     /// Removes the rasterized image from the image_cache, identified by the id of the SVG
     fn evict_rasterized_image(&self, svg_id: &Uuid);
 
+    /// LucinaNet: the newest rasterization of the SVG element `svg_id` that was complete when its
+    /// subtree last changed. Layout paints it while the new serialisation is parsed and rasterized,
+    /// so an animated inline SVG (Lottie) never shows an empty frame in between.
+    fn last_complete_svg_rasterization(&self, _svg_id: &Uuid) -> Option<RasterImage> {
+        None
+    }
+
+    /// LucinaNet: drops what [`Self::last_complete_svg_rasterization`] keeps for `svg_id` (the element
+    /// left the tree) and deletes its WebRender images.
+    fn forget_svg_rasterization(&self, _svg_id: &Uuid) {}
+
     /// Removes the completed image from the image_cache, identified by url, origin, and cors
     fn evict_completed_image(
         &self,

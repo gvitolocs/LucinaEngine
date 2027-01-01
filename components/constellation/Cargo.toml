@@ -1,5 +1,5 @@
 [package]
-name = "servo-constellation"
+name = "lucina-constellation"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -29,6 +29,7 @@ workspace = true
 
 [dependencies]
 accesskit = { workspace = true }
+background_hang_monitor_api = { workspace = true }
 backtrace = { workspace = true }
 base64 = { workspace = true }
 content-security-policy = { workspace = true }
@@ -52,7 +53,6 @@ rustc-hash = { workspace = true }
 script_traits = { workspace = true }
 serde = { workspace = true }
 servo-background-hang-monitor = { workspace = true }
-servo-background-hang-monitor-api = { workspace = true }
 servo-base = { workspace = true }
 servo-bluetooth-traits = { workspace = true, optional = true }
 servo-canvas = { workspace = true }

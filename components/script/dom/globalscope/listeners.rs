@@ -250,10 +250,17 @@ fn stream_handle_incoming(
 ) {
     match bytes {
         Ok(b) => {
-            stream.enqueue_native(cx, b);
+            // Erroring the stream is how an enqueue failure reaches the reader; dropping the chunk
+            // would let the listener close a truncated stream as a success. The readability check
+            // guards `error_native`, which asserts that the stream is still readable.
+            if let Err(error) = stream.enqueue_native(cx, b) && stream.is_readable() {
+                stream.error_native(cx, error);
+            }
         },
         Err(e) => {
-            stream.error_native(cx, e);
+            if stream.is_readable() {
+                stream.error_native(cx, e);
+            }
         },
     }
 }
@@ -334,8 +341,8 @@ impl FileListener {
                 },
             },
             Err(_) => match self.state.take() {
-                Some(FileListenerState::Receiving(_, target)) |
-                Some(FileListenerState::Empty(target)) => {
+                Some(FileListenerState::Receiving(_, target))
+                | Some(FileListenerState::Empty(target)) => {
                     let error = Err(Error::Network(Some("No more file to receive.".into())));
 
                     match target {

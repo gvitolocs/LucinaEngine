@@ -459,8 +459,8 @@ fn initialize_response(
 
         // 6.3 If body’s type is non-null and response’s header list does not contain `Content-Type`,
         // then append (`Content-Type`, body’s type) to response’s header list.
-        if let Some(content_type_contents) = &body.content_type &&
-            !response
+        if let Some(content_type_contents) = &body.content_type
+            && !response
                 .Headers(cx)
                 .Has(ByteString::new(b"Content-Type".to_vec()))
                 .unwrap()
@@ -546,7 +546,11 @@ impl Response {
 
     pub(crate) fn stream_chunk(&self, cx: &mut js::context::JSContext, chunk: Bytes) {
         if let Some(body) = self.fetch_body_stream.get() {
-            body.enqueue_native(cx, chunk.to_vec());
+            // A chunk that could not be enqueued must not be reported as delivered: erroring the
+            // stream surfaces the failure to the reader instead of silently truncating the body.
+            if let Err(error) = body.enqueue_native(cx, chunk.to_vec()) && body.is_readable() {
+                body.error_native(cx, error);
+            }
         }
     }
 

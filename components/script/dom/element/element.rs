@@ -48,6 +48,7 @@ use selectors::sink::Push;
 use servo_arc::{Arc as ServoArc, ArcBorrow as ServoArcBorrow};
 use style::applicable_declarations::ApplicableDeclarationBlock;
 use style::attr::{AttrValue, LengthOrPercentageOrAuto};
+use style::computed_values::visibility::T as Visibility;
 use style::context::QuirksMode;
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::longhands::{
@@ -88,7 +89,8 @@ use crate::dom::bindings::cell::AtomicSafeBorrowMut;
 use crate::dom::bindings::codegen::Bindings::AttrBinding::AttrMethods;
 use crate::dom::bindings::codegen::Bindings::DocumentBinding::DocumentMethods;
 use crate::dom::bindings::codegen::Bindings::ElementBinding::{
-    ElementMethods, GetHTMLOptions, ScrollIntoViewContainer, ScrollLogicalPosition, ShadowRootInit,
+    CheckVisibilityOptions, ElementMethods, GetHTMLOptions, ScrollIntoViewContainer,
+    ScrollLogicalPosition, ShadowRootInit,
 };
 use crate::dom::bindings::codegen::Bindings::EventHandlerBinding::EventHandlerNonNull;
 use crate::dom::bindings::codegen::Bindings::FunctionBinding::Function;
@@ -723,8 +725,8 @@ impl Element {
             // Step 4.2. If currentShadowRoot’s declarative is false
             // or currentShadowRoot’s mode is not mode
             // then throw a "NotSupportedError" DOMException.
-            if !current_shadow_root.is_declarative() ||
-                current_shadow_root.shadow_root_mode() != mode
+            if !current_shadow_root.is_declarative()
+                || current_shadow_root.shadow_root_mode() != mode
             {
                 return Err(Error::NotSupported(Some(
                     "Cannot attach a second shadow root to the same element".into(),
@@ -767,8 +769,8 @@ impl Element {
         if node.is_connected() {
             document.remove_style_and_layout_data_from_subtree(cx.no_gc(), node);
         }
-        if let Some(selection) = self.owner_document().selection() &&
-            node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
+        if let Some(selection) = self.owner_document().selection()
+            && node.get_flag(NodeFlags::OVERLAPS_DOCUMENT_SELECTION)
         {
             selection.set_visible_selection_dirty();
         }
@@ -816,8 +818,8 @@ impl Element {
                 _ => {},
             }
         }
-        if let Some(parent) = self.upcast::<Node>().GetParentNode() &&
-            let Some(elem) = parent.downcast::<Element>()
+        if let Some(parent) = self.upcast::<Node>().GetParentNode()
+            && let Some(elem) = parent.downcast::<Element>()
         {
             return elem.is_translate_enabled();
         }
@@ -912,6 +914,8 @@ impl Element {
     }
 
     /// <https://drafts.csswg.org/cssom-view/#scroll-a-target-into-view>
+    ///
+    /// Returns whether any scrolling box was scrolled.
     pub(crate) fn scroll_into_view_with_options(
         &self,
         cx: &mut JSContext,
@@ -920,7 +924,8 @@ impl Element {
         inline: ScrollAxisState,
         container: Option<&Element>,
         inner_target_rect: Option<Rect<Au, CSSPixel>>,
-    ) {
+    ) -> bool {
+        let mut scrolled = false;
         let get_target_rect = |cx: &mut JSContext| match inner_target_rect {
             None => self.upcast::<Node>().border_box(cx).unwrap_or_default(),
             Some(inner_target_rect) => inner_target_rect.translate(
@@ -968,6 +973,7 @@ impl Element {
                 //    Step 3: Perform a scroll of the viewport to `position`, with `root element`
                 //    as the associated element and `behavior` as the scroll behavior.
                 scrolling_box.scroll_to(cx, position, behavior);
+                scrolled = true;
             }
 
             // Step 1.4: If `container` is not null and either `scrolling box` is a shadow-including
@@ -979,26 +985,27 @@ impl Element {
                     .node()
                     .is_shadow_including_inclusive_ancestor_of(container_node)
             }) {
-                return;
+                return scrolled;
             }
         }
 
         let window_proxy = self.owner_window_unrooted(cx.no_gc()).window_proxy();
         let Some(frame_element) = window_proxy.frame_element() else {
-            return;
+            return scrolled;
         };
 
         let inner_target_rect = Some(get_target_rect(cx));
         let mut realm = enter_auto_realm(cx, frame_element);
         let cx = &mut realm;
-        frame_element.scroll_into_view_with_options(
+        let scrolled_in_parent = frame_element.scroll_into_view_with_options(
             cx,
             behavior,
             block,
             inline,
             None,
             inner_target_rect,
-        )
+        );
+        scrolled || scrolled_in_parent
     }
 
     pub(crate) fn ensure_contenteditable_selection_range(
@@ -1134,24 +1141,24 @@ pub(crate) fn is_valid_shadow_host_name(name: &LocalName) -> bool {
     // >   "h4", "h5", "h6", "header", "main", "nav", "p", "section", or "span"
     matches!(
         name,
-        &local_name!("article") |
-            &local_name!("aside") |
-            &local_name!("blockquote") |
-            &local_name!("body") |
-            &local_name!("div") |
-            &local_name!("footer") |
-            &local_name!("h1") |
-            &local_name!("h2") |
-            &local_name!("h3") |
-            &local_name!("h4") |
-            &local_name!("h5") |
-            &local_name!("h6") |
-            &local_name!("header") |
-            &local_name!("main") |
-            &local_name!("nav") |
-            &local_name!("p") |
-            &local_name!("section") |
-            &local_name!("span")
+        &local_name!("article")
+            | &local_name!("aside")
+            | &local_name!("blockquote")
+            | &local_name!("body")
+            | &local_name!("div")
+            | &local_name!("footer")
+            | &local_name!("h1")
+            | &local_name!("h2")
+            | &local_name!("h3")
+            | &local_name!("h4")
+            | &local_name!("h5")
+            | &local_name!("h6")
+            | &local_name!("header")
+            | &local_name!("main")
+            | &local_name!("nav")
+            | &local_name!("p")
+            | &local_name!("section")
+            | &local_name!("span")
     )
 }
 
@@ -1410,9 +1417,9 @@ impl<'dom> LayoutDom<'dom, Element> {
             .and_then(|input_element| {
                 // FIXME(pcwalton): More use of atoms, please!
                 match self.get_attr_val_for_layout(&ns!(), &local_name!("type")) {
-                    Some("hidden") | Some("range") | Some("color") | Some("checkbox") |
-                    Some("radio") | Some("file") | Some("submit") | Some("image") |
-                    Some("reset") | Some("button") => None,
+                    Some("hidden") | Some("range") | Some("color") | Some("checkbox")
+                    | Some("radio") | Some("file") | Some("submit") | Some("image")
+                    | Some("reset") | Some("button") => None,
                     // Others
                     _ => match input_element.size_for_layout() {
                         0 => None,
@@ -1545,9 +1552,9 @@ impl<'dom> LayoutDom<'dom, Element> {
 
         // Aspect ratio when providing both width and height.
         // https://html.spec.whatwg.org/multipage/#attributes-for-embedded-content-and-images
-        if (self.is::<HTMLImageElement>() || self.is::<HTMLVideoElement>()) &&
-            let LengthOrPercentageOrAuto::Length(width) = width &&
-            let LengthOrPercentageOrAuto::Length(height) = height
+        if (self.is::<HTMLImageElement>() || self.is::<HTMLVideoElement>())
+            && let LengthOrPercentageOrAuto::Length(width) = width
+            && let LengthOrPercentageOrAuto::Length(height) = height
         {
             let width_value = NonNegative(specified::Number::new(width.to_f32_px()));
             let height_value = NonNegative(specified::Number::new(height.to_f32_px()));
@@ -1949,8 +1956,8 @@ impl Element {
         // Step 6. Return the result of running locate a namespace on its parent element using prefix.
         for element in inclusive_ancestor_elements {
             // Step 3. If its namespace is non-null and its namespace prefix is prefix, then return namespace.
-            if element.namespace() != &ns!() &&
-                element.prefix().as_ref().map(|p| &**p) == prefix.as_deref()
+            if element.namespace() != &ns!()
+                && element.prefix().as_ref().map(|p| &**p) == prefix.as_deref()
             {
                 return element.namespace().clone();
             }
@@ -2016,24 +2023,24 @@ impl Element {
         match self.local_name {
             /* List of void elements from
             https://html.spec.whatwg.org/multipage/#html-fragment-serialisation-algorithm */
-            local_name!("area") |
-            local_name!("base") |
-            local_name!("basefont") |
-            local_name!("bgsound") |
-            local_name!("br") |
-            local_name!("col") |
-            local_name!("embed") |
-            local_name!("frame") |
-            local_name!("hr") |
-            local_name!("img") |
-            local_name!("input") |
-            local_name!("keygen") |
-            local_name!("link") |
-            local_name!("meta") |
-            local_name!("param") |
-            local_name!("source") |
-            local_name!("track") |
-            local_name!("wbr") => true,
+            local_name!("area")
+            | local_name!("base")
+            | local_name!("basefont")
+            | local_name!("bgsound")
+            | local_name!("br")
+            | local_name!("col")
+            | local_name!("embed")
+            | local_name!("frame")
+            | local_name!("hr")
+            | local_name!("img")
+            | local_name!("input")
+            | local_name!("keygen")
+            | local_name!("link")
+            | local_name!("meta")
+            | local_name!("param")
+            | local_name!("source")
+            | local_name!("track")
+            | local_name!("wbr") => true,
             _ => false,
         }
     }
@@ -2061,16 +2068,16 @@ impl Element {
         {
             let element = node.downcast::<Element>()?;
             // Step 1.
-            if *element.namespace() == namespace &&
-                let Some(prefix) = element.GetPrefix()
+            if *element.namespace() == namespace
+                && let Some(prefix) = element.GetPrefix()
             {
                 return Some(prefix);
             }
 
             // Step 2.
             for attr in element.attrs.borrow().iter() {
-                if attr.prefix() == Some(&namespace_prefix!("xmlns")) &&
-                    **attr.value() == *namespace
+                if attr.prefix() == Some(&namespace_prefix!("xmlns"))
+                    && **attr.value() == *namespace
                 {
                     return Some(TracedDOMString::from(attr.local_name().clone()).root());
                 }
@@ -2102,24 +2109,24 @@ impl Element {
         match node.type_id() {
             NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLButtonElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            ))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLInputElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            ))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLSelectElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            ))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLTextAreaElement,
-            )) |
-            NodeTypeId::Element(ElementTypeId::HTMLElement(
+            ))
+            | NodeTypeId::Element(ElementTypeId::HTMLElement(
                 HTMLElementTypeId::HTMLOptionElement,
             )) => self.disabled_state(),
             NodeTypeId::Element(ElementTypeId::HTMLElement(HTMLElementTypeId::HTMLElement)) => {
                 self.downcast::<HTMLElement>()
                     .unwrap()
-                    .is_form_associated_custom_element() &&
-                    self.disabled_state()
+                    .is_form_associated_custom_element()
+                    && self.disabled_state()
             },
             // TODO:
             // an optgroup element that has a disabled attribute
@@ -2540,6 +2547,74 @@ impl Element {
         };
     }
 
+    /// Re-parse this element's inline style against the base URL of the document that owns the
+    /// element now, after it changed documents.
+    ///
+    /// Stylo resolves `url()` values while parsing, so a declaration block that was parsed in a
+    /// document with another base URL (such as the inert document of a `<template>`) keeps its
+    /// unresolved URLs once the element moves out of that document, which makes every request for
+    /// such a URL fail.
+    fn reparse_style_attribute_for_document(&self, cx: &mut JSContext, old_doc: &Document) {
+        // Most elements carry no inline style, so keep them away from the URL comparison.
+        if self.style_attribute.borrow().is_none() {
+            return;
+        }
+
+        let new_doc = self.upcast::<Node>().owner_doc();
+        if old_doc.base_url() == new_doc.base_url() {
+            return;
+        }
+
+        // The attribute serializes the declarations as they were written, including the ones set
+        // through `element.style`, so re-parsing it is what the new document would do for markup
+        // that says the same thing. A `Declaration` value serializes itself with the lock that
+        // wrapped its block, which is why no lock of ours has to be held here.
+        let source = self.with_attribute(&ns!(), &local_name!("style"), |attr| {
+            let value = attr.value();
+            (
+                String::from(&**value),
+                matches!(&*value, AttrValue::Declaration { .. }),
+            )
+        });
+        let Some((css, caches_block)) = source else {
+            return;
+        };
+
+        let win = self.owner_window();
+        let declarations = parse_style_attribute(
+            &css,
+            &UrlExtraData(new_doc.base_url().get_arc()),
+            Some(win.css_error_reporter()),
+            new_doc.quirks_mode(),
+            CssRuleType::Style,
+        );
+        let block = ServoArc::new(new_doc.style_shared_author_lock().wrap(declarations));
+        *self.style_attribute.borrow_mut() = Some(block.clone());
+
+        // The `style` attribute caches the block that was parsed for it, so that setting it again
+        // does not have to parse it. Rewrite that cache, keeping the serialization it holds (that
+        // is what `getAttribute` hands out), because otherwise a later mutation or a clone of the
+        // attribute would resurrect the URLs of the old document.
+        if caches_block {
+            let attribute = self
+                .get_attribute_with_namespace(cx, &ns!(), &local_name!("style"))
+                .expect("the style attribute was found moments ago");
+            let mut value = (*attribute.value()).clone();
+            if let AttrValue::Declaration {
+                block: cached,
+                lock,
+                ..
+            } = &mut value
+            {
+                *cached = block.clone();
+                *lock = new_doc.style_shared_author_lock().clone();
+            }
+            attribute.swap_value(&mut value);
+        }
+
+        self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Style);
+    }
+
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-set>
     /// including steps of
     /// <https://dom.spec.whatwg.org/#concept-element-attributes-replace>
@@ -2563,8 +2638,8 @@ impl Element {
 
         // Step 2. If attr’s element is neither null nor element,
         // throw an "InUseAttributeError" DOMException.
-        if let Some(owner) = attr.GetOwnerElement() &&
-            &*owner != self
+        if let Some(owner) = attr.GetOwnerElement()
+            && &*owner != self
         {
             return Err(Error::InUseAttribute(Some(
                 "Attribute is already in use by another element".into(),
@@ -2962,15 +3037,15 @@ impl Element {
         if matches!(
             self.upcast::<Node>().type_id(),
             NodeTypeId::Element(ElementTypeId::HTMLElement(
-                HTMLElementTypeId::HTMLAnchorElement |
-                    HTMLElementTypeId::HTMLAreaElement |
-                    HTMLElementTypeId::HTMLButtonElement |
-                    HTMLElementTypeId::HTMLFrameElement |
-                    HTMLElementTypeId::HTMLIFrameElement |
-                    HTMLElementTypeId::HTMLInputElement |
-                    HTMLElementTypeId::HTMLObjectElement |
-                    HTMLElementTypeId::HTMLSelectElement |
-                    HTMLElementTypeId::HTMLTextAreaElement
+                HTMLElementTypeId::HTMLAnchorElement
+                    | HTMLElementTypeId::HTMLAreaElement
+                    | HTMLElementTypeId::HTMLButtonElement
+                    | HTMLElementTypeId::HTMLFrameElement
+                    | HTMLElementTypeId::HTMLIFrameElement
+                    | HTMLElementTypeId::HTMLInputElement
+                    | HTMLElementTypeId::HTMLObjectElement
+                    | HTMLElementTypeId::HTMLSelectElement
+                    | HTMLElementTypeId::HTMLTextAreaElement
             ))
         ) {
             return 0;
@@ -3007,8 +3082,9 @@ impl Element {
         // be a bit smarter. For instance, maybe only returning true if any mutation
         // observer is installed on an inclusive ancestor and only if it has an observer
         // with the attribute filter set to include `style`.
-        self.owner_window().get_exists_mut_observer() ||
-            self.get_custom_element_definition()
+        self.owner_window().get_exists_mut_observer()
+            || self
+                .get_custom_element_definition()
                 .is_some_and(|custom_element_definition| {
                     custom_element_definition.has_attribute_changed_callback()
                 })
@@ -3456,6 +3532,37 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
             rect.size.width.to_f64_px(),
             rect.size.height.to_f64_px(),
         )
+    }
+
+    /// <https://drafts.csswg.org/cssom-view/#dom-element-checkvisibility>
+    fn CheckVisibility(&self, options: &CheckVisibilityOptions) -> bool {
+        if !self.upcast::<Node>().is_connected() {
+            return false;
+        }
+
+        // An element without any associated box (display: none) is never visible.
+        // `checkVisibility` reaches the bindings without a `JSContext`, so the reflow has to be
+        // requested through the deprecated no-context path, as `Element::style` used to do.
+        self.owner_window()
+            .layout_reflow_deprecated(QueryMsg::StyleQuery);
+        let Some(style) = self.style_without_reflow() else {
+            return false;
+        };
+        if style.get_display().is_none() {
+            return false;
+        }
+
+        if (options.checkVisibilityCSS || options.visibilityProperty)
+            && style.get_inherited_box().visibility != Visibility::Visible
+        {
+            return false;
+        }
+
+        if (options.checkOpacity || options.opacityProperty) && style.get_effects().opacity == 0.0 {
+            return false;
+        }
+
+        true
     }
 
     /// <https://drafts.csswg.org/cssom-view/#dom-element-scroll>
@@ -3934,9 +4041,9 @@ impl ElementMethods<crate::DomTypeHolder> for Element {
 
         // Fast path for when the value is small, doesn't contain any markup and doesn't require
         // extra work to set innerHTML.
-        if !self.node.has_weird_parser_insertion_mode() &&
-            value.len_utf8_or_latin1() < 100 &&
-            !value
+        if !self.node.has_weird_parser_insertion_mode()
+            && value.len_utf8_or_latin1() < 100
+            && !value
                 .as_bytes(cx.no_gc())
                 .iter()
                 .any(|c| matches!(*c, b'&' | b'\0' | b'<' | b'\r'))
@@ -4892,6 +4999,15 @@ impl VirtualMethods for Element {
         self.super_type()
             .unwrap()
             .attribute_mutated(cx, attr, mutation);
+        // No accessibility fact reads style, classes or data attributes (what they hide, layout
+        // sees), and pages animate them every frame.
+        let name = attr.local_name();
+        if *name != local_name!("style") &&
+            *name != local_name!("class") &&
+            !name.starts_with("data-")
+        {
+            self.note_accessibility_facts_may_change(cx.no_gc());
+        }
         let node = self.upcast::<Node>();
         match *attr.local_name() {
             // https://html.spec.whatwg.org/multipage/#event-handler-attributes:event-handler-content-attributes-3
@@ -5193,8 +5309,8 @@ impl VirtualMethods for Element {
             // All children of this node need to be restyled when any child changes.
             self.upcast::<Node>().dirty(cx.no_gc(), NodeDamage::Other);
         } else {
-            if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS) &&
-                let Some(next_child) = mutation.next_child()
+            if flags.intersects(ElementSelectorFlags::HAS_SLOW_SELECTOR_LATER_SIBLINGS)
+                && let Some(next_child) = mutation.next_child()
             {
                 for child in next_child.inclusively_following_siblings_unrooted(cx.no_gc()) {
                     if child.is::<Element>() {
@@ -5202,8 +5318,8 @@ impl VirtualMethods for Element {
                     }
                 }
             }
-            if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR) &&
-                let Some(child) = mutation.modified_edge_element(cx.no_gc())
+            if flags.intersects(ElementSelectorFlags::HAS_EDGE_CHILD_SELECTOR)
+                && let Some(child) = mutation.modified_edge_element(cx.no_gc())
             {
                 child.dirty(cx.no_gc(), NodeDamage::Other);
             }
@@ -5212,6 +5328,7 @@ impl VirtualMethods for Element {
 
     fn adopting_steps(&self, cx: &mut JSContext, old_doc: &Document) {
         self.super_type().unwrap().adopting_steps(cx, old_doc);
+        self.reparse_style_attribute_for_document(cx, old_doc);
     }
 
     fn post_connection_steps(&self, cx: &mut JSContext) {
@@ -5237,6 +5354,9 @@ impl VirtualMethods for Element {
         if let Some(rare_data) = self.rare_data().as_ref() {
             elem.update_nonce_internal_slot(rare_data.cryptographic_nonce.clone(), cx.no_gc());
         }
+        if maybe_doc.is_some() {
+            elem.reparse_style_attribute_for_document(cx, &self.owner_document());
+        }
     }
 }
 impl Element {
@@ -5256,8 +5376,8 @@ impl Element {
         let mut rect = self.upcast::<Node>().client_rect(cx);
         let in_quirks_mode = doc.quirks_mode() == QuirksMode::Quirks;
 
-        if (in_quirks_mode && doc.GetBody().as_deref() == self.downcast::<HTMLElement>()) ||
-            (!in_quirks_mode && self.is_document_element())
+        if (in_quirks_mode && doc.GetBody().as_deref() == self.downcast::<HTMLElement>())
+            || (!in_quirks_mode && self.is_document_element())
         {
             rect.size = doc.window().viewport_details().size.round().to_i32();
         }
@@ -5415,6 +5535,14 @@ impl Element {
         self.state.get()
     }
 
+    /// Something an element's accessibility facts depend on (its state or an attribute) changed.
+    fn note_accessibility_facts_may_change(&self, no_gc: &NoGC) {
+        let document = self.owner_document_unrooted(no_gc);
+        if document.accessibility_active() {
+            document.accessibility_data_mut().mark_facts_dirty();
+        }
+    }
+
     pub(crate) fn set_state(&self, no_gc: &NoGC, which: ElementState, value: bool) {
         let mut state = self.state.get();
         let previous_state = state;
@@ -5428,6 +5556,8 @@ impl Element {
             // Nothing to do
             return;
         }
+
+        self.note_accessibility_facts_may_change(no_gc);
 
         // Add a pending restyle for this node which captures a snapshot of the state
         // before the change.
@@ -5565,8 +5695,8 @@ impl Element {
             if !ancestor_element.upcast::<Element>().disabled_state() {
                 continue;
             }
-            if !ancestor.is_parent_of(node) &&
-                ancestor
+            if !ancestor.is_parent_of(node)
+                && ancestor
                     .children_unrooted(no_gc)
                     .find(|node| node.is::<HTMLLegendElement>())
                     .is_some_and(|fieldset| fieldset == child)
@@ -5749,17 +5879,17 @@ pub(crate) fn is_element_affected_by_legacy_background_presentational_hint(
     namespace: &Namespace,
     local_name: &LocalName,
 ) -> bool {
-    *namespace == ns!(html) &&
-        matches!(
+    *namespace == ns!(html)
+        && matches!(
             *local_name,
-            local_name!("body") |
-                local_name!("table") |
-                local_name!("thead") |
-                local_name!("tbody") |
-                local_name!("tfoot") |
-                local_name!("tr") |
-                local_name!("td") |
-                local_name!("th")
+            local_name!("body")
+                | local_name!("table")
+                | local_name!("thead")
+                | local_name!("tbody")
+                | local_name!("tfoot")
+                | local_name!("tr")
+                | local_name!("td")
+                | local_name!("th")
         )
 }
 

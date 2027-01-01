@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-gstreamer-render-android"
+name = "lucina-media-gstreamer-render-android"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

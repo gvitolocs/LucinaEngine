@@ -1,5 +1,5 @@
 [package]
-name = "servo-webgpu"
+name = "lucina-webgpu"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

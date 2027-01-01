@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html>
+<title>play() on an already-playing media element must not stop playback</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<script>
+    // Resolves with `currentTime` at the first `timeupdate` that moves the clock past `from`.
+    // Rejects when the clock does not move: a pipeline that was paused underneath an element whose
+    // `paused` attribute is still false produces no `pause` event and no further `timeupdate`, so
+    // a timeout with the element's state in its message is the failure this test is about.
+    function nextProgress(t, element, from) {
+        return new Promise((resolve, reject) => {
+            const stop = () => {
+                element.removeEventListener("timeupdate", onTimeUpdate);
+                clearTimeout(watchdog);
+            };
+            const onTimeUpdate = () => {
+                if (element.currentTime > from) {
+                    stop();
+                    resolve(element.currentTime);
+                }
+            };
+            const watchdog = t.step_timeout(() => {
+                stop();
+                reject(new Error("clock did not move from " + from +
+                                 " (currentTime=" + element.currentTime +
+                                 ", readyState=" + element.readyState +
+                                 ", paused=" + element.paused + ")"));
+            }, 4000);
+            element.addEventListener("timeupdate", onTimeUpdate);
+        });
+    }
+
+    function newVideoElement(t) {
+        const element = document.createElement("video");
+        element.src = "/media/counting.webm";
+        document.body.appendChild(element);
+        t.add_cleanup(() => {
+            element.pause();
+            element.remove();
+        });
+        return element;
+    }
+
+    // Watches the element for `ms` and reports how many `timeupdate` events arrived and how far the
+    // clock got. A player that is stopped underneath an element whose `paused` attribute is still
+    // false stands still in both measures, and fires no `pause` event to say so.
+    function watchProgress(t, element, ms) {
+        return new Promise(resolve => {
+            let events = 0;
+            const from = element.currentTime;
+            const onTimeUpdate = () => {
+                events++;
+            };
+            element.addEventListener("timeupdate", onTimeUpdate);
+            t.step_timeout(() => {
+                element.removeEventListener("timeupdate", onTimeUpdate);
+                resolve({ events, from, to: element.currentTime });
+            }, ms);
+        });
+    }
+
+    promise_test(async t => {
+        const element = newVideoElement(t);
+        await new Promise(resolve => element.addEventListener("canplay", resolve, { once: true }));
+
+        await element.play();
+        assert_false(element.paused, "a playing element is not paused");
+
+        await nextProgress(t, element, 0);
+
+        let pauseEvents = 0;
+        element.addEventListener("pause", () => pauseEvents++);
+
+        // The element is already playing, so this is the spec's no-op branch of the play() method.
+        await element.play();
+
+        assert_false(element.paused, "a second play() leaves paused false");
+        assert_equals(pauseEvents, 0, "a second play() fires no pause event");
+
+        // Step 6 of the time marches on steps: a position reached "through the usual monotonic
+        // increase of the current playback position during normal playback" owes a `timeupdate`
+        // whenever the element has not had one "in the past 15 to 250ms". Two seconds of playing are
+        // therefore about eight events and about two seconds of clock; the pre-fix code answers the
+        // second play() by pausing the player, and stands at nought in both. Servo's own cadence is
+        // the 250 ms bound, so five events is the loosest count a stopped pipeline cannot reach.
+        const progress = await watchProgress(t, element, 2000);
+        assert_greater_than_equal(progress.events, 5,
+                                  "a second play() leaves a steady stream of timeupdate events");
+        assert_greater_than(progress.to, progress.from + 0.5,
+                            "the clock keeps advancing across the two seconds");
+        assert_false(element.paused, "the element is still not paused at the end of the window");
+    }, "play() on an already-playing element keeps it playing");
+
+    promise_test(async t => {
+        const element = newVideoElement(t);
+        await new Promise(resolve => element.addEventListener("canplay", resolve, { once: true }));
+
+        await element.play();
+        await nextProgress(t, element, 0);
+
+        const paused = new Promise(resolve =>
+            element.addEventListener("pause", resolve, { once: true }));
+        element.pause();
+        await paused;
+
+        assert_true(element.paused, "pause() sets paused");
+        const at = element.currentTime;
+        await new Promise(resolve => t.step_timeout(resolve, 1000));
+        assert_equals(element.currentTime, at, "the clock stays where pause() left it");
+    }, "pause() still stops an element that is playing");
+</script>
+</body>

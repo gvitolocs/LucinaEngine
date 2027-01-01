@@ -11,11 +11,15 @@ use std::rc::Rc;
 
 use content_security_policy::sandboxing_directive::SandboxingFlagSet;
 use crossbeam_channel::Sender;
+use embedder_traits::ScriptToEmbedderChan;
 use embedder_traits::ViewportDetails;
 use embedder_traits::user_contents::UserContentManagerId;
 use http::header;
+use hyper_serde::Serde;
 use js::context::JSContext;
+use mime::Mime;
 use net_traits::blob_url_store::UrlWithBlobClaim;
+use net_traits::download::navigation_response_is_download;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
     CredentialsMode, InsecureRequestsPolicy, Origin, PreloadedResources, RedirectMode,
@@ -46,6 +50,7 @@ use crate::dom::html::htmliframeelement::HTMLIFrameElement;
 use crate::dom::node::node::NodeTraits;
 use crate::dom::window::Window;
 use crate::dom::windowproxy::WindowProxy;
+use crate::download::DownloadWriter;
 use crate::event_loop::script_thread::ScriptThread;
 use crate::messaging::MainThreadScriptMsg;
 
@@ -56,21 +61,34 @@ pub struct NavigationListener {
     // Whether or not results are sent to the main thread. After a redirect results are no longer sent,
     // as the main thread has already started a new request.
     send_results_to_main_thread: Cell<bool>,
+    /// See [`LoadData::download_attribute`].
+    download_attribute: Option<String>,
+    embedder_sender: ScriptToEmbedderChan,
+    core_resource_thread: CoreResourceThread,
+    /// Set once the response turned out to be a download; the rest of the body goes there.
+    download: Option<DownloadWriter>,
 }
 
 impl NavigationListener {
-    pub(crate) fn into_callback(self) -> BoxedFetchCallback {
+    pub(crate) fn into_callback(mut self) -> BoxedFetchCallback {
         Box::new(move |response_msg| self.notify_fetch(response_msg))
     }
 
-    pub fn new(
+    pub(crate) fn new(
         request_builder: RequestBuilder,
         main_thread_sender: Sender<MainThreadScriptMsg>,
+        download_attribute: Option<String>,
+        embedder_sender: ScriptToEmbedderChan,
+        core_resource_thread: CoreResourceThread,
     ) -> NavigationListener {
         NavigationListener {
             request_builder,
             main_thread_sender,
             send_results_to_main_thread: Cell::new(true),
+            download_attribute,
+            embedder_sender,
+            core_resource_thread,
+            download: None,
         }
     }
 
@@ -87,22 +105,52 @@ impl NavigationListener {
         );
     }
 
-    fn notify_fetch(&self, message: FetchResponseMsg) {
+    fn notify_fetch(&mut self, message: FetchResponseMsg) {
+        if let Some(download) = &self.download {
+            download.forward(message);
+            return;
+        }
+
         // If we've already asked the main thread to redirect the response, then stop sending results
         // for this fetch. The main thread has already replaced it.
         if !self.send_results_to_main_thread.get() {
             return;
         }
 
-        // If this is a redirect, don't send any more message after this one.
-        if Self::http_redirect_metadata(&message).is_some() {
-            self.send_results_to_main_thread.set(false);
-        }
-
         let pipeline_id = self
             .request_builder
             .pipeline_id
             .expect("Navigation should always have an associated Pipeline");
+
+        // If this is a redirect, don't send any more message after this one.
+        if Self::http_redirect_metadata(&message).is_some() {
+            self.send_results_to_main_thread.set(false);
+        } else if let Some(metadata) = self.download_metadata(&message) {
+            // <https://html.spec.whatwg.org/multipage/#navigate> "handle as a download": this is
+            // decided here, on the fetch thread, as soon as the headers are known, so that the
+            // body can go straight to the file and no document is ever made for it.
+            let webview_id = self
+                .request_builder
+                .target_webview_id
+                .expect("Navigation should always have an associated WebView");
+            self.download = Some(DownloadWriter::start(
+                webview_id,
+                message.request_id(),
+                metadata,
+                self.download_attribute.as_deref(),
+                self.embedder_sender.clone(),
+                self.core_resource_thread.clone(),
+            ));
+            self.send_results_to_main_thread.set(false);
+            if let Err(error) = self
+                .main_thread_sender
+                .send(MainThreadScriptMsg::NavigationBecameDownload { pipeline_id })
+            {
+                warn!("Failed to send download to pipeline {pipeline_id:?}: {error:?}");
+            }
+            return;
+        }
+
         let result = self
             .main_thread_sender
             .send(MainThreadScriptMsg::NavigationResponse {
@@ -116,6 +164,29 @@ impl NavigationListener {
                 pipeline_id
             );
         }
+    }
+
+    /// The response's metadata if it is to be saved as a file rather than shown.
+    fn download_metadata<'a>(&self, message: &'a FetchResponseMsg) -> Option<&'a Metadata> {
+        let FetchResponseMsg::ProcessResponse(_, Ok(metadata)) = message else {
+            return None;
+        };
+        let metadata = metadata.metadata();
+        // A 204 or 205 has no body to save; the main thread ends such a navigation itself.
+        if metadata.status.in_range(204..=205) {
+            return None;
+        }
+        let content_type: Option<Mime> = metadata
+            .content_type
+            .clone()
+            .map(Serde::into_inner)
+            .map(Into::into);
+        navigation_response_is_download(
+            metadata.headers.as_deref(),
+            content_type.as_ref(),
+            self.download_attribute.as_deref(),
+        )
+        .then_some(metadata)
     }
 
     pub(crate) fn http_redirect_metadata(message: &FetchResponseMsg) -> Option<&Metadata> {
@@ -303,15 +374,19 @@ pub(crate) fn determine_the_origin(
     // Step 3. If url is about:srcdoc, then:
     if url.as_str() == "about:srcdoc" {
         // Step 3.1 Assert: sourceOrigin is non-null.
-        let source_origin =
-            source_origin.expect("Can't have a null source origin for about:srcdoc");
+        // LucinaNet: that only holds when the creator document could be resolved, and a page
+        // can leave it unresolvable (its frame element detached, its parent still parsing), so
+        // a missing source origin becomes a new opaque origin, as in steps 1 and 2 above.
+        let Some(source_origin) = source_origin else {
+            return MutableOrigin::new(ImmutableOrigin::new_opaque());
+        };
         // Step 3.2 Return sourceOrigin
         return source_origin;
     }
 
     // Step 4. If url matches about:blank and sourceOrigin is non-null, then return sourceOrigin.
-    if url.as_str() == "about:blank" &&
-        let Some(source_origin) = source_origin
+    if url.as_str() == "about:blank"
+        && let Some(source_origin) = source_origin
     {
         return source_origin;
     }
@@ -401,9 +476,9 @@ pub(crate) fn navigate(
     // Step 4 and 5
     let pipeline_id = window.pipeline_id();
     let window_proxy = window.window_proxy();
-    if let Some(active) = window_proxy.currently_active() &&
-        pipeline_id == active &&
-        document.is_prompting_or_unloading()
+    if let Some(active) = window_proxy.currently_active()
+        && pipeline_id == active
+        && document.is_prompting_or_unloading()
     {
         return;
     }

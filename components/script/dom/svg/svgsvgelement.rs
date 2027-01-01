@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::cell::Cell;
+use std::collections::HashSet;
 
 use atomic_refcell::AtomicRefCell;
 use base64::Engine as _;
@@ -14,6 +15,7 @@ use js::rust::HandleObject;
 use layout_api::SVGElementData;
 use servo_url::ServoUrl;
 use style::attr::{AttrValue, parse_double};
+use style::properties::PropertyId;
 use style::parser::ParserContext;
 use style::str::char_is_whitespace;
 use style::stylesheets::Origin;
@@ -38,6 +40,8 @@ use crate::dom::node::{
     ChildrenMutation, CloneChildrenFlag, Node, NodeDamage, NodeTraits, UnbindContext,
 };
 use crate::dom::svg::svggraphicselement::SVGGraphicsElement;
+use crate::dom::svg::svgstyle::{BAKED_PROPERTIES, bake_style, baked_declarations, fingerprint};
+use crate::dom::window::Window;
 
 #[dom_struct]
 pub(crate) struct SVGSVGElement {
@@ -50,6 +54,24 @@ pub(crate) struct SVGSVGElement {
     // on each layout and must be invalidated when the subtree changes.
     #[no_trace]
     cached_serialized_data_url: AtomicRefCell<Option<Result<ServoUrl, ()>>>,
+    // Fingerprint of the page style baked into the cached serialisation. When it
+    // differs from the current one the cached image is stale.
+    #[no_trace]
+    cached_style_fingerprint: AtomicRefCell<Option<u64>>,
+}
+
+/// The id a `<use>` element references, from the values of its `href` and `xlink:href`
+/// attributes. SVG 1.1 sprite sheets carry the reference in `xlink:href` and SVG 2 in `href`,
+/// which wins as soon as it is set. A reference into another document yields nothing, because the
+/// serialised copy of the `<svg>` has no outside to reach.
+fn referenced_id(href: Option<&str>, xlink_href: Option<&str>) -> Option<String> {
+    let value = [href, xlink_href]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())?;
+    let (document, fragment) = value.split_once('#')?;
+    document.is_empty().then_some(fragment.to_owned())
 }
 
 impl SVGSVGElement {
@@ -63,6 +85,7 @@ impl SVGSVGElement {
             uuid: Uuid::new_v4(),
             viewbox_ratio: Default::default(),
             cached_serialized_data_url: Default::default(),
+            cached_style_fingerprint: Default::default(),
         }
     }
 
@@ -82,7 +105,19 @@ impl SVGSVGElement {
         )
     }
 
-    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) {
+    /// Serialise the subtree (with the resolved page style baked in) unless the cached
+    /// serialisation is still current. Returns whether the cached data changed.
+    pub(crate) fn serialize_and_cache_subtree(&self, cx: &mut js::context::JSContext) -> bool {
+        let baked = self.collect_baked_styles();
+        let fingerprint = fingerprint(&baked);
+        if self.cached_serialized_data_url.borrow().is_some() {
+            if *self.cached_style_fingerprint.borrow() == Some(fingerprint) {
+                return false;
+            }
+            // The page style changed since the last serialisation.
+            self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        }
+
         let document_fragment = self.owner_document().CreateDocumentFragment(cx);
         let cloned_node = Node::clone(
             cx,
@@ -98,14 +133,18 @@ impl SVGSVGElement {
         {
             error!("Unable to clone SVG tree");
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return true;
         }
+
+        // Bake before `use` expansion: the clone has the same shape as the original here.
+        Self::apply_baked_styles(cx, &cloned_node, &baked);
+        *self.cached_style_fingerprint.borrow_mut() = Some(fingerprint);
 
         self.process_use_elements(cx, &cloned_node);
 
         let Ok(xml_source) = cloned_node.xml_serialize(TraversalScope::IncludeNode) else {
             *self.cached_serialized_data_url.borrow_mut() = Some(Err(()));
-            return;
+            return true;
         };
 
         let xml_source: String = xml_source.into();
@@ -115,12 +154,88 @@ impl SVGSVGElement {
             Ok(url) => *self.cached_serialized_data_url.borrow_mut() = Some(Ok(url)),
             Err(error) => error!("Unable to parse serialized SVG data url: {error}"),
         };
+        true
+    }
+
+    /// The resolved page style to bake for every element of the subtree, in preorder.
+    fn collect_baked_styles(&self) -> Vec<Vec<(&'static str, String)>> {
+        let window = self.owner_window();
+        let root = self.upcast::<Node>();
+        let ids: HashSet<String> = root
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(|node| node.downcast::<Element>().and_then(|e| e.get_id()))
+            .map(|id| id.to_string())
+            .collect();
+        let mut out = Vec::new();
+        Self::collect_element_styles(&window, root, None, &ids, &mut out);
+        out
+    }
+
+    fn collect_element_styles(
+        window: &Window,
+        node: &Node,
+        parent_values: Option<&[String]>,
+        ids: &HashSet<String>,
+        out: &mut Vec<Vec<(&'static str, String)>>,
+    ) {
+        let Some(element) = node.downcast::<Element>() else {
+            return;
+        };
+        let connected = node.is_connected();
+        let values: Vec<String> = BAKED_PROPERTIES
+            .iter()
+            .map(|property| {
+                if !connected {
+                    return String::new();
+                }
+                match PropertyId::parse_enabled_for_all_content(property.name) {
+                    Ok(id) => window
+                        .resolved_style_query_no_flush(node.to_trusted_node_address(), id)
+                        .to_string(),
+                    Err(_) => String::new(),
+                }
+            })
+            .collect();
+        out.push(baked_declarations(
+            &values,
+            parent_values,
+            ids,
+            element.has_attribute(&local_name!("transform")),
+        ));
+
+        for child in node.children() {
+            Self::collect_element_styles(window, &child, Some(&values), ids, out);
+        }
+    }
+
+    /// Write the baked declarations into the `style` attribute of the cloned elements.
+    fn apply_baked_styles(
+        cx: &mut JSContext,
+        cloned_root: &Node,
+        baked: &[Vec<(&'static str, String)>],
+    ) {
+        let elements: Vec<DomRoot<Element>> = cloned_root
+            .traverse_preorder(ShadowIncluding::No)
+            .filter_map(DomRoot::downcast::<Element>)
+            .collect();
+        if elements.len() != baked.len() {
+            error!("SVG clone does not match the original tree, not baking styles");
+            return;
+        }
+        for (element, declarations) in elements.iter().zip(baked) {
+            if declarations.is_empty() {
+                continue;
+            }
+            let existing = element.get_string_attribute(&local_name!("style"));
+            let merged = bake_style(&existing.str(), declarations);
+            element.set_string_attribute(cx, &local_name!("style"), DOMString::from(merged));
+        }
     }
 
     fn process_use_elements(&self, cx: &mut JSContext, root_node: &Node) {
         for node in root_node.traverse_preorder(ShadowIncluding::No) {
-            if let Some(element) = node.downcast::<Element>() &&
-                element.local_name() == &local_name!("use")
+            if let Some(element) = node.downcast::<Element>()
+                && element.local_name() == &local_name!("use")
             {
                 self.process_single_use_element(cx, element, root_node)
             }
@@ -134,12 +249,14 @@ impl SVGSVGElement {
         root_node: &Node,
     ) {
         let href = use_element.get_string_attribute(&local_name!("href"));
-        let Some(id_string) = href.str().strip_prefix("#").map(DOMString::from) else {
+        let xlink_href = use_element
+            .get_attribute_string_value_with_namespace(&ns!(xlink), &local_name!("href"));
+        let Some(id) = referenced_id(Some(&*href.str()), xlink_href.as_deref()) else {
             return;
         };
 
         let document = self.upcast::<Node>().owner_doc();
-        let Some(referenced_element) = document.GetElementById(cx, id_string) else {
+        let Some(referenced_element) = document.GetElementById(cx, DOMString::from(id)) else {
             return;
         };
         let referenced_node = referenced_element.upcast::<Node>();
@@ -185,6 +302,7 @@ impl SVGSVGElement {
         }
 
         *self.cached_serialized_data_url.borrow_mut() = None;
+        *self.cached_style_fingerprint.borrow_mut() = None;
         self.upcast::<Node>().dirty(no_gc, NodeDamage::Other);
     }
 
@@ -326,5 +444,47 @@ impl VirtualMethods for SVGSVGElement {
         }
 
         self.invalidate_cached_serialized_subtree_and_rasterization_result(cx.no_gc());
+        // LucinaNet: out of the tree, the element keeps no fallback picture.
+        self.owner_window()
+            .image_cache()
+            .forget_svg_rasterization(&self.uuid);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::referenced_id;
+
+    #[test]
+    fn an_id_reference_is_read_from_either_attribute() {
+        assert_eq!(referenced_id(Some("#icon"), None).as_deref(), Some("icon"));
+        // Icon sets still ship SVG 1.1 sprite sheets, and an empty `href` is no `href`.
+        assert_eq!(
+            referenced_id(None, Some("#icon")).as_deref(),
+            Some("icon")
+        );
+        assert_eq!(
+            referenced_id(Some("  "), Some(" #icon ")).as_deref(),
+            Some("icon")
+        );
+    }
+
+    #[test]
+    fn href_wins_when_it_is_set() {
+        assert_eq!(
+            referenced_id(Some("#b"), Some("#a")).as_deref(),
+            Some("b")
+        );
+        // An `href` that references nothing is not replaced by the legacy attribute.
+        assert_eq!(referenced_id(Some("sprites.svg#icon"), Some("#icon")), None);
+    }
+
+    #[test]
+    fn a_reference_outside_this_document_yields_nothing() {
+        // The serialised copy has no outside to reach, so such a reference is dropped rather
+        // than expanded into a lookup that cannot find the id here.
+        assert_eq!(referenced_id(Some("sprites.svg#icon"), None), None);
+        assert_eq!(referenced_id(Some("icon"), None), None);
+        assert_eq!(referenced_id(None, None), None);
     }
 }

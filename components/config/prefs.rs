@@ -57,8 +57,16 @@ pub fn set(preferences: Preferences) {
         preferences.layout_css_columns_enabled
     );
     stylo_static_prefs::set_pref!(
+        "layout.css.masking.enabled",
+        preferences.layout_css_masking_enabled
+    );
+    stylo_static_prefs::set_pref!(
         "layout.css.container-queries.enabled",
         preferences.layout_css_container_queries_enabled
+    );
+    stylo_static_prefs::set_pref!(
+        "layout.css.line-clamp.enabled",
+        preferences.layout_css_line_clamp_enabled
     );
     stylo_static_prefs::set_pref!(
         "layout.css.ellipse-corners.enabled",
@@ -208,6 +216,8 @@ pub struct Preferences {
     // feature: Storage API | #43976 | Web/API/Storage_API
     pub dom_storage_manager_api_enabled: bool,
     // feature: ServiceWorker | #36538 | Web/API/Service_Worker_API
+    /// Enabled here, unlike the upstream default: with it off `navigator.serviceWorker` is
+    /// undefined and sites that assign `navigator.serviceWorker.onmessage` throw.
     pub dom_serviceworker_enabled: bool,
     pub dom_serviceworker_timeout_seconds: u64,
     // feature: SharedWorker | #7458 | Web/API/SharedWorker
@@ -322,8 +332,10 @@ pub struct Preferences {
     pub layout_css_backdrop_filter_enabled: bool,
     // feature: CSS Multicol | #22397 | Web/CSS/Guides/Multicol_layout
     pub layout_css_columns_enabled: bool,
+    pub layout_css_masking_enabled: bool,
     pub layout_css_container_queries_enabled: bool,
     pub layout_css_ellipse_corners_enabled: bool,
+    pub layout_css_line_clamp_enabled: bool,
     // feature: Variable fonts | #38800 | Web/CSS/Guides/Fonts/Variable_fonts
     pub layout_css_font_variations_enabled: bool,
     pub layout_css_webkit_text_fill_color_enabled: bool,
@@ -421,6 +433,10 @@ pub struct Preferences {
     /// The user-agent to use for Servo. This can also be set via [`UserAgentPlatform`] in
     /// order to set the value to the default value for the given platform.
     pub user_agent: String,
+    /// What `navigator.platform` answers. Empty means the build target's own default
+    /// (`navigatorinfo::Platform`); an embedder that builds its user-agent from the same
+    /// platform table sets both, so the two never disagree.
+    pub navigator_platform: String,
     /// Whether or not the viewport meta tag is enabled.
     pub viewport_meta_enabled: bool,
     pub log_filter: String,
@@ -484,7 +500,7 @@ impl Preferences {
             dom_sanitizer_enabled: false,
             dom_script_asynch: false,
             dom_storage_manager_api_enabled: false,
-            dom_serviceworker_enabled: false,
+            dom_serviceworker_enabled: true,
             dom_serviceworker_timeout_seconds: 60,
             dom_sharedworker_enabled: true,
             dom_servo_helpers_enabled: false,
@@ -504,8 +520,8 @@ impl Preferences {
             dom_testutils_enabled: false,
             // Following Firefox and Chrome, we are enabling the touch events legacy APIs for android.
             // Additionally, enabling it in ohos for compatibility as well.
-            dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android") |
-                cfg!(target_env = "ohos"),
+            dom_touch_events_legacy_apis_enabled: cfg!(target_os = "android")
+                | cfg!(target_env = "ohos"),
             dom_transient_activation_duration_ms: 5000,
             dom_web_animations_enabled: false,
             dom_webgl2_enabled: false,
@@ -582,8 +598,10 @@ impl Preferences {
             layout_animations_test_enabled: false,
             layout_css_backdrop_filter_enabled: false,
             layout_css_columns_enabled: false,
+            layout_css_masking_enabled: false,
             layout_css_container_queries_enabled: false,
             layout_css_ellipse_corners_enabled: false,
+            layout_css_line_clamp_enabled: false,
             layout_css_font_variations_enabled: false,
             layout_css_webkit_text_fill_color_enabled: false,
             layout_css_writing_mode_enabled: false,
@@ -622,6 +640,7 @@ impl Preferences {
             thread_pool_webrender_workers_max: 4,
             webgl_testing_context_creation_error: false,
             user_agent: String::new(),
+            navigator_platform: String::new(),
             viewport_meta_enabled: false,
             expose_servointernals_globally: false,
         }

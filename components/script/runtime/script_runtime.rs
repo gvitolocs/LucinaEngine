@@ -255,15 +255,18 @@ unsafe extern "C" fn promise_rejection_tracker(
         return;
     }
 
-    // Step 3.
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-
-    let global = GlobalScope::from_current_realm(&mut realm);
-    let cx = &mut realm;
-
+    // LucinaNet (LN-C051): the realm prologue is inside the wrap too. `CurrentRealm::assert`
+    // reports a panic instead of returning on a poisoned context, and this hook runs with C++
+    // frames of the engine underneath it.
     wrap_panic(&mut || {
+        // Step 3.
+        // SAFETY: it is safe to construct a JSContext from engine hook.
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let mut realm = CurrentRealm::assert(&mut cx);
+
+        let global = GlobalScope::from_current_realm(&mut realm);
+        let cx = &mut realm;
+
         match state {
             // Step 4.
             PromiseRejectionHandlingState::Unhandled => {
@@ -342,21 +345,27 @@ unsafe extern "C" fn code_for_eval_gets(
     code: HandleObject,
     code_for_eval: MutableHandleString,
 ) -> bool {
-    // SAFETY: We are in SM hook
-    let (mut cx, code) = unsafe {
-        (
-            JSContext::from_ptr(NonNull::new(cx).unwrap()),
-            RustHandleObject::from_raw(code),
-        )
-    };
-    let cx = &mut cx;
-    if let Ok(trusted_script) = root_from_handleobject::<TrustedScript>(cx, code) {
-        let script_str = trusted_script.data().str();
-        let s = js::conversions::Utf8Chars::from(&*script_str);
-        let new_string = unsafe { JS_NewStringCopyUTF8N(cx, &*s as *const _) };
-        code_for_eval.set(new_string);
-    }
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: We are in SM hook
+            let (mut cx, code) = unsafe {
+                (
+                    JSContext::from_ptr(NonNull::new(cx).unwrap()),
+                    RustHandleObject::from_raw(code),
+                )
+            };
+            let cx = &mut cx;
+            if let Ok(trusted_script) = root_from_handleobject::<TrustedScript>(cx, code) {
+                let script_str = trusted_script.data().str();
+                let s = js::conversions::Utf8Chars::from(&*script_str);
+                let new_string = unsafe { JS_NewStringCopyUTF8N(cx, &*s as *const _) };
+                code_for_eval.set(new_string);
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -372,16 +381,23 @@ unsafe extern "C" fn content_security_policy_allows(
     can_compile_strings: *mut bool,
 ) -> bool {
     let mut allowed = false;
-    // SAFETY: We are in SM hook
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    let mut completed = false;
+    // LucinaNet (LN-C051): the realm prologue is inside the wrap; on a poisoned context
+    // `CurrentRealm::assert` reports a panic and this hook has engine frames underneath it.
+    // A caught panic denies: `allowed` stays false and the hook answers `false` with nothing
+    // pending, the uncatchable failure, so the panic is neither an answer script can observe
+    // ("do not compile", a catchable EvalError) nor a success the engine goes on from.
     wrap_panic(&mut || {
+        // SAFETY: We are in SM hook
+        let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+        let cx = &mut cx;
+
         // SpiderMonkey provides null pointer when executing webassembly.
         let mut realm = CurrentRealm::assert(cx);
         let global = GlobalScope::from_current_realm(&mut realm);
         // If we don't have any CSP checks to run, short-circuit all logic here
-        allowed = global.call_on_csp_list(|csp_list| csp_list.is_none()) ||
-            match runtime_code {
+        allowed = global.call_on_csp_list(|csp_list| csp_list.is_none())
+            || match runtime_code {
                 RuntimeCode::JS => {
                     let parameter_strings = unsafe { Handle::from_raw(parameter_strings) };
                     let parameter_strings_length = parameter_strings.len();
@@ -443,9 +459,10 @@ unsafe extern "C" fn content_security_policy_allows(
                 RuntimeCode::WASM => global
                     .call_on_csp_list(|csp_list| csp_list.is_wasm_evaluation_allowed(cx, &global)),
             };
+        completed = true;
     });
-    unsafe { *can_compile_strings = allowed };
-    true
+    unsafe { *can_compile_strings = allowed && completed };
+    completed
 }
 
 #[expect(unsafe_code)]
@@ -535,6 +552,23 @@ pub(crate) fn notify_about_rejected_promises(cx: &mut JSContext, global: &Global
     );
 }
 
+/// The stack size for every thread that owns a JS runtime, matching the size the main
+/// script thread has always used (and what Firefox and Chrome give their equivalent threads).
+///
+/// Dedicated, shared and service worker threads and worklet threads must be spawned with
+/// `.stack_size(SCRIPT_THREAD_STACK_SIZE)`; see `Runtime::new_with_parent` for why an
+/// undersized thread is not merely a performance problem.
+pub(crate) const SCRIPT_THREAD_STACK_SIZE: usize = 8 * 1024 * 1024; // 8 MiB.
+
+/// The script-side native stack quota, in bytes, that the mozjs glue hands to every JS
+/// context it creates: `STACK_QUOTA - SYSTEM_CODE_BUFFER - TRUSTED_SCRIPT_BUFFER` in
+/// `mozjs/src/rust.rs` (`new_context`), passed to `JS_SetNativeStackQuota`.
+const JS_NATIVE_STACK_QUOTA: usize = 128 * 8 * 1024 - 10 * 1024 - 8 * 12800; // 935_936 bytes.
+
+/// Free stack that must remain below the recursion watermark for the engine's error
+/// reporting path to run comfortably.
+const JS_NATIVE_STACK_QUOTA_HEADROOM: usize = 1024 * 1024; // 1 MiB.
+
 /// Data that is sent to SpiderMonkey runtime callbacks as a pointer, which allows access
 /// to the `Runtime` state.
 #[derive(Default, JSTraceable, MallocSizeOf)]
@@ -594,6 +628,18 @@ impl Runtime {
         parent: Option<ParentRuntime>,
         script_event_loop_sender: Option<ScriptEventLoopSender>,
     ) -> Runtime {
+        // The glue sets the same `JS_NATIVE_STACK_QUOTA`-byte native stack quota on every
+        // context, no matter whose thread it is. That quota is used as an address watermark
+        // (`thread stack top - quota`), so on a thread whose stack is smaller than the quota
+        // the watermark lands below the bottom of the stack and the engine's recursion guard
+        // can never fire. The check below is what keeps every JS-running thread honest:
+        // spawn sites must use `SCRIPT_THREAD_STACK_SIZE`, which leaves headroom over the
+        // quota for the guard to trigger and report a catchable error before the stack runs out.
+        debug_assert!(
+            SCRIPT_THREAD_STACK_SIZE >= JS_NATIVE_STACK_QUOTA + JS_NATIVE_STACK_QUOTA_HEADROOM,
+            "JS threads must be spawned with a stack comfortably larger than the engine's native stack quota"
+        );
+
         let mut runtime = if let Some(parent) = parent {
             unsafe { RustRuntime::create_with_parent(parent) }
         } else {
@@ -654,27 +700,33 @@ impl Runtime {
             data: *mut c_void,
             dispatchable: *mut DispatchablePointer,
         ) -> bool {
-            let runtime_callback_data: &RuntimeCallbackData =
-                unsafe { &*(data as *mut RuntimeCallbackData) };
-            let Some(script_event_loop_sender) =
-                runtime_callback_data.script_event_loop_sender.as_ref()
-            else {
-                return false;
-            };
+            let mut wrap_result = false;
+            js::panic::wrap_panic(&mut || {
+                wrap_result = (|| -> bool {
+                    let runtime_callback_data: &RuntimeCallbackData =
+                        unsafe { &*(data as *mut RuntimeCallbackData) };
+                    let Some(script_event_loop_sender) =
+                        runtime_callback_data.script_event_loop_sender.as_ref()
+                    else {
+                        return false;
+                    };
 
-            let runnable = Runnable(dispatchable);
-            let task = task!(dispatch_to_event_loop_message: move |cx| {
-                runnable.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
+                    let runnable = Runnable(dispatchable);
+                    let task = task!(dispatch_to_event_loop_message: move |cx| {
+                        runnable.run(cx, Dispatchable_MaybeShuttingDown::NotShuttingDown);
+                    });
+
+                    script_event_loop_sender
+                        .send(CommonScriptMsg::Task(
+                            ScriptThreadEventCategory::NetworkEvent,
+                            Box::new(task),
+                            None, /* pipeline_id */
+                            TaskSourceName::Networking,
+                        ))
+                        .is_ok()
+                })()
             });
-
-            script_event_loop_sender
-                .send(CommonScriptMsg::Task(
-                    ScriptThreadEventCategory::NetworkEvent,
-                    Box::new(task),
-                    None, /* pipeline_id */
-                    TaskSourceName::Networking,
-                ))
-                .is_ok()
+            wrap_result
         }
 
         if have_event_loop_sender {
@@ -1269,116 +1321,125 @@ unsafe extern "C" fn consume_stream(
     _mime_type: MimeType,
     consumer: *mut JSStreamConsumer,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let cx = &mut cx;
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe {
+                // SAFETY: We are in SM hook
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext should not be null in SM hook"),
+                )
+            };
+            let cx = &mut cx;
+            let mut realm = CurrentRealm::assert(cx);
+            let global = GlobalScope::from_current_realm(&mut realm);
 
-    // Step 2.1 Upon fulfillment of source, store the Response with value unwrappedSource.
-    if let Ok(unwrapped_source) =
-        unsafe { root_from_handleobject::<Response>(cx, RustHandleObject::from_raw(obj)) }
-    {
-        // Step 2.2 Let mimeType be the result of extracting a MIME type from response’s header list.
-        let mimetype = unwrapped_source.Headers(cx).extract_mime_type();
+            // Step 2.1 Upon fulfillment of source, store the Response with value unwrappedSource.
+            if let Ok(unwrapped_source) =
+                unsafe { root_from_handleobject::<Response>(cx, RustHandleObject::from_raw(obj)) }
+            {
+                // Step 2.2 Let mimeType be the result of extracting a MIME type from response’s header list.
+                let mimetype = unwrapped_source.Headers(cx).extract_mime_type();
 
-        // Step 2.3 If mimeType is not `application/wasm`, return with a TypeError and abort these substeps.
-        if !&mimetype[..].eq_ignore_ascii_case(b"application/wasm") {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response has unsupported MIME type".to_owned()),
-            );
-            return false;
-        }
+                // Step 2.3 If mimeType is not `application/wasm`, return with a TypeError and abort these substeps.
+                if !&mimetype[..].eq_ignore_ascii_case(b"application/wasm") {
+                    throw_dom_exception(
+                        cx,
+                        &global,
+                        Error::Type(c"Response has unsupported MIME type".to_owned()),
+                    );
+                    return false;
+                }
 
-        // Step 2.4 If response is not CORS-same-origin, return with a TypeError and abort these substeps.
-        match unwrapped_source.Type() {
-            DOMResponseType::Basic | DOMResponseType::Cors | DOMResponseType::Default => {},
-            _ => {
+                // Step 2.4 If response is not CORS-same-origin, return with a TypeError and abort these substeps.
+                match unwrapped_source.Type() {
+                    DOMResponseType::Basic | DOMResponseType::Cors | DOMResponseType::Default => {},
+                    _ => {
+                        throw_dom_exception(
+                            cx,
+                            &global,
+                            Error::Type(
+                                c"Response.type must be 'basic', 'cors' or 'default'".to_owned(),
+                            ),
+                        );
+                        return false;
+                    },
+                }
+
+                // Step 2.5 If response’s status is not an ok status, return with a TypeError and abort these substeps.
+                if !unwrapped_source.Ok() {
+                    throw_dom_exception(
+                        cx,
+                        &global,
+                        Error::Type(c"Response does not have ok status".to_owned()),
+                    );
+                    return false;
+                }
+
+                // Step 2.6.1 If response body is locked, return with a TypeError and abort these substeps.
+                if unwrapped_source.is_locked() {
+                    throw_dom_exception(
+                        cx,
+                        &global,
+                        Error::Type(c"There was an error consuming the Response".to_owned()),
+                    );
+                    return false;
+                }
+
+                // Step 2.6.2 If response body is alreaady consumed, return with a TypeError and abort these substeps.
+                if unwrapped_source.is_disturbed() {
+                    throw_dom_exception(
+                        cx,
+                        &global,
+                        Error::Type(c"Response already consumed".to_owned()),
+                    );
+                    return false;
+                }
+                let consumer1 = StreamConsumer(consumer);
+                let Some(body_stream) = unwrapped_source.body() else {
+                    consumer1.stream_end();
+                    return true;
+                };
+                let consumer2 = StreamConsumer(consumer);
+                let aborted = Rc::new(Cell::new(false));
+                let aborted2 = aborted.clone();
+                let reader = match body_stream.acquire_default_reader(cx) {
+                    Ok(reader) => reader,
+                    Err(error) => {
+                        throw_dom_exception(cx, &global, error);
+                        return false;
+                    },
+                };
+
+                reader.read_all_bytes(
+                    cx,
+                    Rc::new(move |_cx, bytes| {
+                        if !consumer1.consume_chunk(&bytes) {
+                            aborted.set(true);
+                        } else {
+                            consumer1.stream_end();
+                        }
+                    }),
+                    Rc::new(move |_cx, _v| {
+                        if aborted2.get() {
+                            return;
+                        }
+                        consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
+                    }),
+                );
+            } else {
+                // Step 3 Upon rejection of source, return with reason.
                 throw_dom_exception(
                     cx,
                     &global,
-                    Error::Type(c"Response.type must be 'basic', 'cors' or 'default'".to_owned()),
+                    Error::Type(c"expected Response or Promise resolving to Response".to_owned()),
                 );
                 return false;
-            },
-        }
-
-        // Step 2.5 If response’s status is not an ok status, return with a TypeError and abort these substeps.
-        if !unwrapped_source.Ok() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response does not have ok status".to_owned()),
-            );
-            return false;
-        }
-
-        // Step 2.6.1 If response body is locked, return with a TypeError and abort these substeps.
-        if unwrapped_source.is_locked() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"There was an error consuming the Response".to_owned()),
-            );
-            return false;
-        }
-
-        // Step 2.6.2 If response body is alreaady consumed, return with a TypeError and abort these substeps.
-        if unwrapped_source.is_disturbed() {
-            throw_dom_exception(
-                cx,
-                &global,
-                Error::Type(c"Response already consumed".to_owned()),
-            );
-            return false;
-        }
-
-        let consumer1 = StreamConsumer(consumer);
-        let Some(body_stream) = unwrapped_source.body() else {
-            consumer1.stream_end();
-            return true;
-        };
-        let consumer2 = StreamConsumer(consumer);
-        let aborted = Rc::new(Cell::new(false));
-        let aborted2 = aborted.clone();
-        let reader = match body_stream.acquire_default_reader(cx) {
-            Ok(reader) => reader,
-            Err(error) => {
-                throw_dom_exception(cx, &global, error);
-                return false;
-            },
-        };
-
-        reader.read_all_bytes(
-            cx,
-            Rc::new(move |_cx, bytes| {
-                if !consumer1.consume_chunk(&bytes) {
-                    aborted.set(true);
-                } else {
-                    consumer1.stream_end();
-                }
-            }),
-            Rc::new(move |_cx, _v| {
-                if aborted2.get() {
-                    return;
-                }
-                consumer2.stream_error(JSErrNum::JSMSG_WASM_ERROR_CONSUMING_RESPONSE);
-            }),
-        );
-    } else {
-        // Step 3 Upon rejection of source, return with reason.
-        throw_dom_exception(
-            cx,
-            &global,
-            Error::Type(c"expected Response or Promise resolving to Response".to_owned()),
-        );
-        return false;
-    }
-    true
+            }
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -1408,16 +1469,18 @@ unsafe extern "C" fn invoke_script_environment_preparer(
     global: HandleObject,
     closure: *mut ScriptEnvironmentPreparer_Closure,
 ) {
-    // SAFETY: always safe from a JS engine hook.
-    let mut cx = unsafe { temp_cx() };
-    let global = unsafe { GlobalScope::from_object(global.get()) };
-    let mut realm = enter_auto_realm(&mut cx, &*global);
-    let cx = &mut realm.current_realm();
+    js::panic::wrap_panic(&mut || {
+        // SAFETY: always safe from a JS engine hook.
+        let mut cx = unsafe { temp_cx() };
+        let global = unsafe { GlobalScope::from_object(global.get()) };
+        let mut realm = enter_auto_realm(&mut cx, &*global);
+        let cx = &mut realm.current_realm();
 
-    run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
-        if unsafe { !RunScriptEnvironmentPreparerClosure(cx.raw_cx(), closure) } {
-            report_pending_exception(cx);
-        };
+        run_a_script::<DomTypeHolder, _, _>(cx, &global, |cx| {
+            if unsafe { !RunScriptEnvironmentPreparerClosure(cx.raw_cx(), closure) } {
+                report_pending_exception(cx);
+            };
+        });
     });
 }
 
@@ -1501,4 +1564,17 @@ impl IntroductionType {
     /// <https://firefox-source-docs.mozilla.org/devtools-user/debugger-api/debugger.source/index.html>
     pub const WORKER: &CStr = c"Worker";
     pub const WORKER_STR: &str = "Worker";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{JS_NATIVE_STACK_QUOTA, JS_NATIVE_STACK_QUOTA_HEADROOM, SCRIPT_THREAD_STACK_SIZE};
+
+    /// The JS contexts the glue creates all get `JS_NATIVE_STACK_QUOTA` bytes of native stack
+    /// quota, so the threads that run them must be sized above that quota plus headroom, or
+    /// the recursion watermark lands below the bottom of the stack.
+    #[test]
+    fn script_thread_stack_size_covers_native_stack_quota() {
+        assert!(SCRIPT_THREAD_STACK_SIZE >= JS_NATIVE_STACK_QUOTA + JS_NATIVE_STACK_QUOTA_HEADROOM);
+    }
 }

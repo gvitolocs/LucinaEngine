@@ -19,6 +19,7 @@ use js::rust::{
     HandleObject as SafeHandleObject, HandleValue as SafeHandleValue,
     MutableHandleValue as SafeMutableHandleValue,
 };
+use js::rust::wrappers2::JS_GetPendingException;
 use js::typedarray::{ArrayBufferViewU8, Uint8};
 use rustc_hash::FxHashMap;
 use servo_base::generic_channel::GenericSharedMemory;
@@ -835,8 +836,8 @@ impl PartialEq for ReaderType {
     fn eq(&self, other: &Self) -> bool {
         matches!(
             (self, other),
-            (ReaderType::BYOB(_), ReaderType::BYOB(_)) |
-                (ReaderType::Default(_), ReaderType::Default(_))
+            (ReaderType::BYOB(_), ReaderType::BYOB(_))
+                | (ReaderType::Default(_), ReaderType::Default(_))
         )
     }
 }
@@ -982,7 +983,7 @@ impl ReadableStream {
             global,
             UnderlyingSourceType::Memory(bytes.len()),
         )?;
-        stream.enqueue_native(cx, bytes);
+        stream.enqueue_native(cx, bytes)?;
         stream.controller_close_native(cx);
         Ok(stream)
     }
@@ -1017,7 +1018,7 @@ impl ReadableStream {
             global,
             UnderlyingSourceType::Memory(bytes.len()),
         )?;
-        stream.enqueue_native(cx, bytes);
+        stream.enqueue_native(cx, bytes)?;
         stream.controller_close_native(cx);
         Ok(stream)
     }
@@ -1156,28 +1157,62 @@ impl ReadableStream {
     }
 
     /// <https://streams.spec.whatwg.org/#readablestream-enqueue>
-    pub(crate) fn enqueue_native(&self, cx: &mut JSContext, bytes: Vec<u8>) {
+    ///
+    /// Returns an error when the chunk could not be enqueued. Callers must not report success
+    /// afterwards, otherwise a stream that lost chunks would still be closed as if it were
+    /// complete.
+    #[expect(unsafe_code)]
+    pub(crate) fn enqueue_native(&self, cx: &mut JSContext, bytes: Vec<u8>) -> Fallible<()> {
         match self.controller.borrow().as_ref() {
-            Some(ControllerType::Default(controller)) => controller
-                .get()
-                .expect("Stream should have controller.")
-                .enqueue_native(cx, bytes),
+            Some(ControllerType::Default(controller)) => {
+                controller
+                    .get()
+                    .expect("Stream should have controller.")
+                    .enqueue_native(cx, bytes);
+                Ok(())
+            },
             Some(ControllerType::Byte(controller)) => {
                 if bytes.is_empty() {
-                    return;
+                    return Ok(());
                 }
 
-                let controller = controller.get().expect("Stream should have controller.");
+                let Some(controller) = controller.get() else {
+                    error!("Native byte chunk could not be enqueued: byte stream has no controller.");
+                    return Err(Error::Type(c"byte stream has no controller".to_owned()));
+                };
+
                 rooted!(&in(cx) let mut chunk_object = ptr::null_mut::<JSObject>());
-                create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut())
-                    .expect("failed to create buffer source for native byte chunk.");
+                // Allocating the buffer source can fail when the engine runs out of memory. Dropping
+                // the chunk silently would turn a truncated stream into a successful one, so report
+                // the failure and let the caller decide how to surface it.
+                if create_buffer_source::<Uint8>(cx, &bytes, chunk_object.handle_mut()).is_err() {
+                    // The failed allocation leaves its exception pending on the context. Consume it
+                    // here so it cannot leak into whatever JS API call the caller makes next, and
+                    // report a plain TypeError: reporting `Error::JSFailed` expects a pending
+                    // exception, which we just cleared.
+                    rooted!(&in(cx) let mut pending = UndefinedValue());
+                    let _ = unsafe { JS_GetPendingException(cx, pending.handle_mut()) };
+                    return Err(Error::Type(
+                        c"failed to create a buffer source for the chunk".to_owned(),
+                    ));
+                }
 
                 let chunk = RootedTraceableBox::new(HeapBufferSource::<ArrayBufferViewU8>::new(
                     chunk_object.handle(),
                 ));
-                controller
-                    .enqueue(cx, chunk)
-                    .expect("Enqueuing a native byte chunk should not fail.");
+                // `enqueue` fails, for example, when the buffer source was detached by a concurrent
+                // transfer. Again, the failure has to be reported rather than swallowed.
+                if let Err(error) = controller.enqueue(cx, chunk) {
+                    // Consume an exception the failure left pending, unless it is a `JSFailed` whose
+                    // own reporting expects that exception to still be there.
+                    if !matches!(error, Error::JSFailed) {
+                        rooted!(&in(cx) let mut pending = UndefinedValue());
+                        let _ = unsafe { JS_GetPendingException(cx, pending.handle_mut()) };
+                    }
+                    error!("Failed to enqueue native byte chunk: {error:?}");
+                    return Err(error);
+                }
+                Ok(())
             },
             _ => {
                 unreachable!("Enqueueing chunk to a stream from Rust without a controller");

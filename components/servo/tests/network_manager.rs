@@ -95,6 +95,35 @@ fn test_clear_cache() {
     assert_eq!(cache_entries.len(), 0);
 }
 
+/// `Moderate` memory pressure asks the networking thread to give the HTTP cache's memory back,
+/// which it does on its own turn rather than at once.
+#[test]
+fn test_evict_idle_cache() {
+    let servo_test = ServoTest::new();
+
+    let (server, url) = make_server(cacheable_response_handler);
+
+    let delegate = Rc::new(WebViewDelegateImpl::default());
+
+    let _webview = WebViewBuilder::new(servo_test.servo(), servo_test.rendering_context.clone())
+        .delegate(delegate.clone())
+        .url(url.as_url().clone())
+        .build();
+
+    servo_test.spin(move || !delegate.url_changed.get());
+
+    let _ = server.close();
+
+    let network_manager = servo_test.servo().network_manager();
+
+    // Wait for the response to reach the cache, before asking for the memory it holds back.
+    servo_test.spin(|| network_manager.cache_entries().is_empty());
+
+    network_manager.evict_idle_cache();
+
+    servo_test.spin(|| !network_manager.cache_entries().is_empty());
+}
+
 #[test]
 fn test_set_network_online() {
     let servo_test = ServoTest::new();

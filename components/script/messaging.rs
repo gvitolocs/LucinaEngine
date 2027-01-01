@@ -104,6 +104,8 @@ impl MixedMessage {
                 ScriptThreadMessage::SetWebGPUPort(..) => None,
                 ScriptThreadMessage::SetScrollStates(id, ..) => Some(*id),
                 ScriptThreadMessage::EvaluateJavaScript(_, id, _, _) => Some(*id),
+                ScriptThreadMessage::RequestPageText(_, id, _, _) => Some(*id),
+                ScriptThreadMessage::ScrollToFindMatch(_, id, _, _, _) => Some(*id),
                 ScriptThreadMessage::SendImageKeysBatch(..) => None,
                 ScriptThreadMessage::PreferencesUpdated(..) => None,
                 ScriptThreadMessage::NoLongerWaitingOnAsychronousImageUpdates(_) => None,
@@ -117,6 +119,7 @@ impl MixedMessage {
                 ScriptThreadMessage::ForwardAccessibilityAction(id, _) => Some(*id),
                 ScriptThreadMessage::TriggerGarbageCollection => None,
                 ScriptThreadMessage::SetNetworkOnlineState(_) => None,
+                ScriptThreadMessage::SetWebDriverActive(_) => None,
             },
             MixedMessage::FromScript(inner_msg) => match inner_msg {
                 MainThreadScriptMsg::Common(CommonScriptMsg::Task(_, _, pipeline_id, _)) => {
@@ -128,6 +131,7 @@ impl MixedMessage {
                     _,
                 )) => Some(*pipeline_id),
                 MainThreadScriptMsg::NavigationResponse { pipeline_id, .. } => Some(*pipeline_id),
+                MainThreadScriptMsg::NavigationBecameDownload { pipeline_id } => Some(*pipeline_id),
                 MainThreadScriptMsg::WorkletLoaded(pipeline_id) => Some(*pipeline_id),
                 MainThreadScriptMsg::RegisterPaintWorklet { pipeline_id, .. } => Some(*pipeline_id),
                 MainThreadScriptMsg::Inactive => None,
@@ -166,6 +170,9 @@ pub(crate) enum MainThreadScriptMsg {
         pipeline_id: PipelineId,
         message: Box<FetchResponseMsg>,
     },
+    /// The response of this pipeline's navigation is being saved as a file, so no document will
+    /// be made for it.
+    NavigationBecameDownload { pipeline_id: PipelineId },
     /// Notifies the script thread that a new paint worklet has been registered.
     RegisterPaintWorklet {
         pipeline_id: PipelineId,

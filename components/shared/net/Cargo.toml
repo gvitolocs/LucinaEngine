@@ -1,5 +1,5 @@
 [package]
-name = "servo-net-traits"
+name = "lucina-net-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

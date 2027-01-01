@@ -1,0 +1,7 @@
+LucinaEngine is based on Servo, https://github.com/servo/servo, MPL-2.0, copyright the Servo project developers.
+
+third_party/webrender            WebRender, https://github.com/servo/webrender, MPL-2.0, with changes.
+third_party/wr-glyph-rasterizer  WebRender's glyph rasterizer, MPL-2.0, with changes: outlines and hinting in Rust, no FreeType.
+third_party/swgl                 swgl, the software GL of WebRender, MPL-2.0, with changes. res/Proggy.ttf is ProggyClean by Tristan Grimmer, MIT.
+third_party/fonts                Font checking and metrics in Rust, MPL-2.0. Parts follow FreeType (FTL) and OTS (BSD-3-Clause);
+                                 their licence texts are in third_party/fonts/LICENSES.

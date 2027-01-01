@@ -111,12 +111,13 @@ use embedder_traits::resources::ResourceBytes;
 use embedder_traits::resources::{self, Resource};
 use embedder_traits::user_contents::{UserContentManagerId, UserContents};
 use embedder_traits::{
-    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FocusSequenceNumber,
-    GenericEmbedderProxy, InputEvent, InputEventAndId, InputEventOutcome, JSValue,
-    JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent, MediaSessionActionType,
-    MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction, MouseButtonEvent,
-    NewWebViewDetails, PaintHitTestResult, Theme, ViewportDetails, WakeLockDelegate, WakeLockType,
-    WebDriverCommandMsg, WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
+    AnimationState, EmbedderControlId, EmbedderControlResponse, EmbedderProxy, FindScrollAck,
+    FindScrollId, FocusSequenceNumber, GenericEmbedderProxy, InputEvent, InputEventAndId,
+    InputEventOutcome, JSValue, JavaScriptEvaluationError, JavaScriptEvaluationId, KeyboardEvent,
+    MediaSessionActionType, MediaSessionEvent, MediaSessionPlaybackState, MouseButtonAction,
+    MouseButtonEvent, NewWebViewDetails, PageText, PageTextId, PaintHitTestResult, TextRunRange,
+    Theme, ViewportDetails, WakeLockDelegate, WakeLockType, WebDriverCommandMsg,
+    WebDriverLoadStatus, WebDriverLoadStatusMessage, WebDriverScriptCommand,
 };
 use euclid::default::Size2D as UntypedSize2D;
 use fonts::SystemFontServiceProxy;
@@ -164,10 +165,11 @@ use servo_config::{opts, pref};
 use servo_constellation_traits::{
     AuxiliaryWebViewCreationRequest, AuxiliaryWebViewCreationResponse, ConstellationInterest,
     EmbedderToConstellationMessage, HistoryTraversalSource, IFrameLoadInfo, IFrameLoadInfoWithData,
-    IFrameSizeMsg, LoadData, LogEntry, MessagePortMsg, NavigationHistoryBehavior, PaintMetricEvent,
-    PortMessageTask, PortTransferInfo, RemoteFocusOperation, SWManagerSenders,
-    ScreenshotReadinessResponse, ScriptToConstellationMessage, ScrollStateUpdate,
-    ServiceWorkerAlgorithm, ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
+    IFrameSizeMsg, LoadData, LogEntry, MemoryPressureLevel, MessagePortMsg,
+    NavigationHistoryBehavior, PaintMetricEvent, PortMessageTask, PortTransferInfo,
+    RemoteFocusOperation, SWManagerSenders, ScreenshotReadinessResponse,
+    ScriptToConstellationMessage, ScrollStateUpdate, ServiceWorkerAlgorithm,
+    ServiceWorkerManagerFactory, ServiceWorkerManagerMsg, ServiceWorkerMsg,
     SessionHistoryTraversalRequest, StructuredSerializedData, TargetSnapshotParams,
     TraversalDirection, UserContentManagerAction, WindowSizeType, WorkerAnimationFrameTick,
 };
@@ -190,9 +192,12 @@ use crate::browsingcontext::{
 };
 use crate::constellation_webview::{ConstellationWebView, OngoingHistoryTraversalRequest};
 use crate::event_loop::EventLoop;
+use crate::pending_requests::PendingRequests;
 use crate::pipeline::Pipeline;
 use crate::serviceworker::ServiceWorkerUnprivilegedContent;
-use crate::session_history::{NeedsToReload, SessionHistoryChange, SessionHistoryDiff};
+use crate::session_history::{
+    NeedsToReload, SessionHistoryChange, SessionHistoryDiff, alive_pipelines_of_diff,
+};
 
 struct PendingApprovalNavigation {
     load_data: LoadData,
@@ -272,8 +277,8 @@ impl Drop for BrowsingContextGroup {
             // avoiding a synchronous wait here in the middle of Constellation operation. If
             // it becomes necessary in the future these receivers could be waited on asynchronously
             // via polling.
-            if let Some((sender, _)) = generic_channel::oneshot() &&
-                let Err(error) = webgpu.exit(sender)
+            if let Some((sender, _)) = generic_channel::oneshot()
+                && let Err(error) = webgpu.exit(sender)
             {
                 warn!("Failed to request WebGPU exit: {error}.");
             }
@@ -499,6 +504,16 @@ pub struct Constellation<STF, SWF> {
     /// Navigation requests from script awaiting approval from the embedder.
     pending_approval_navigations: PendingApprovalNavigations,
 
+    /// Page text requests sent to a pipeline's script thread and not answered yet, with the
+    /// pipeline asked. An answer from a pipeline that is no longer the shown one, or a pipeline
+    /// that exits first, is answered with an empty `PageText` and never with that page's text.
+    pending_page_text: PendingRequests<PageTextId, PipelineId>,
+
+    /// Scroll-to-find-match requests sent to a pipeline's script thread and not answered yet,
+    /// with the pipeline asked. The same rule as `pending_page_text`: the answer of a pipeline
+    /// that is no longer the shown one, or of one that exits first, is `Stale`.
+    pending_find_scroll: PendingRequests<FindScrollId, PipelineId>,
+
     /// Bitmask which indicates which combination of mouse buttons are
     /// currently being pressed.
     pressed_mouse_buttons: MouseButtons,
@@ -552,6 +567,44 @@ pub struct Constellation<STF, SWF> {
 
     /// Whether Servo is online or not. This is controlled by the embedder.
     online: bool,
+
+    /// The
+    /// [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag):
+    /// whether this browser is under remote control, one claim per controller.
+    remote_control: RemoteControl,
+}
+
+/// One of the two controllers that can put this browser under remote control.
+enum RemoteController {
+    /// An embedder, through the public API.
+    Embedder,
+    /// This engine's own WebDriver server, which is in control while it has a session.
+    WebDriverServer,
+}
+
+/// The [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag),
+/// kept as one claim per controller: the flag is true while any of them is in control, so
+/// a WebDriver session ending does not hide an embedder that is still remote controlling
+/// the browser, and an embedder standing down does not hide a live session.
+#[derive(Default)]
+struct RemoteControl {
+    embedder: bool,
+    webdriver_server: bool,
+}
+
+impl RemoteControl {
+    /// Record what one controller says and return the flag as it stands afterwards.
+    fn set(&mut self, controller: RemoteController, controlled: bool) -> bool {
+        match controller {
+            RemoteController::Embedder => self.embedder = controlled,
+            RemoteController::WebDriverServer => self.webdriver_server = controlled,
+        }
+        self.is_active()
+    }
+
+    fn is_active(&self) -> bool {
+        self.embedder || self.webdriver_server
+    }
 }
 
 /// State needed to construct a constellation.
@@ -756,6 +809,8 @@ where
                     webxr_registry: state.webxr_registry,
                     canvas: OnceCell::new(),
                     pending_approval_navigations: Default::default(),
+                    pending_page_text: Default::default(),
+                    pending_find_scroll: Default::default(),
                     pressed_mouse_buttons: MouseButtons::empty(),
                     active_keyboard_modifiers: Modifiers::empty(),
                     hard_fail,
@@ -775,6 +830,8 @@ where
                     user_contents_for_manager_id: Default::default(),
                     // Servo is online by default.
                     online: true,
+                    // Servo is not under remote control by default.
+                    remote_control: RemoteControl::default(),
                 };
 
                 constellation.run();
@@ -785,6 +842,11 @@ where
     /// Whether or not the embedder has put Servo in online mode or offline mode.
     pub(crate) fn online(&self) -> bool {
         self.online
+    }
+
+    /// Whether or not this browser is currently under remote control.
+    pub(crate) fn webdriver_active(&self) -> bool {
+        self.remote_control.is_active()
     }
 
     fn event_loops(&self) -> Vec<Rc<EventLoop>> {
@@ -1160,8 +1222,8 @@ where
             .insert(browsing_context_id, browsing_context);
 
         // If this context is a nested container, attach it to parent pipeline.
-        if let Some(parent_pipeline_id) = parent_pipeline_id &&
-            let Some(parent) = self.pipelines.get_mut(&parent_pipeline_id)
+        if let Some(parent_pipeline_id) = parent_pipeline_id
+            && let Some(parent) = self.pipelines.get_mut(&parent_pipeline_id)
         {
             parent.add_child(browsing_context_id);
         }
@@ -1449,6 +1511,17 @@ where
             ) => {
                 self.handle_evaluate_javascript(webview_id, evaluation_id, script);
             },
+            EmbedderToConstellationMessage::RequestPageText(webview_id, page_text_id, limit) => {
+                self.handle_request_page_text(webview_id, page_text_id, limit);
+            },
+            EmbedderToConstellationMessage::ScrollToFindMatch(
+                webview_id,
+                find_scroll_id,
+                page_text_id,
+                run,
+            ) => {
+                self.handle_scroll_to_find_match(webview_id, find_scroll_id, page_text_id, run);
+            },
             EmbedderToConstellationMessage::CreateMemoryReport(sender) => {
                 self.mem_profiler_chan.send(ProfilerMsg::Report(sender));
             },
@@ -1518,8 +1591,14 @@ where
             EmbedderToConstellationMessage::SetNetworkOnlineState(online) => {
                 self.handle_set_network_online_state(online);
             },
+            EmbedderToConstellationMessage::SetWebDriverActive(active) => {
+                self.handle_set_webdriver_active(RemoteController::Embedder, active);
+            },
             EmbedderToConstellationMessage::StoreCacheToDisk(sender) => {
                 self.public_resource_threads.store_cache_to_disk(sender);
+            },
+            EmbedderToConstellationMessage::NotifyMemoryPressure(level) => {
+                self.handle_notify_memory_pressure(level);
             },
         }
     }
@@ -1604,8 +1683,8 @@ where
         &self,
         message: BackgroundHangMonitorControlMsg,
     ) {
-        if let Some(background_monitor_control_sender) = &self.background_monitor_control_sender &&
-            let Err(error) = background_monitor_control_sender.send(message.clone())
+        if let Some(background_monitor_control_sender) = &self.background_monitor_control_sender
+            && let Err(error) = background_monitor_control_sender.send(message.clone())
         {
             error!("Could not send message ({message:?}) to BHM: {error}");
         }
@@ -1649,6 +1728,158 @@ where
                 Err(JavaScriptEvaluationError::InternalError),
             );
         }
+    }
+
+    /// Ask the script thread of the pipeline shown in `webview_id` for its document's text. The
+    /// embedder always gets exactly one answer: the text, or an empty `PageText` when there is no
+    /// such pipeline, its script thread is gone, or the pipeline is replaced or exits first.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_request_page_text(
+        &mut self,
+        webview_id: WebViewId,
+        page_text_id: PageTextId,
+        limit: usize,
+    ) {
+        let browsing_context_id = BrowsingContextId::from(webview_id);
+        let Some(pipeline) = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
+        else {
+            self.send_page_text(page_text_id, PageText::default());
+            return;
+        };
+        let pipeline_id = pipeline.id;
+        if pipeline
+            .event_loop
+            .send(ScriptThreadMessage::RequestPageText(
+                webview_id,
+                pipeline_id,
+                page_text_id,
+                limit,
+            ))
+            .is_err()
+        {
+            self.send_page_text(page_text_id, PageText::default());
+            return;
+        }
+        self.pending_page_text.request(page_text_id, pipeline_id);
+    }
+
+    /// The answer of a script thread. It is passed on only if the request is still pending and
+    /// the answering pipeline is still the one shown by the webview; otherwise it is dropped and
+    /// the embedder gets an empty `PageText`.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_finish_page_text(
+        &mut self,
+        webview_id: WebViewId,
+        source_pipeline_id: PipelineId,
+        page_text_id: PageTextId,
+        page_text: PageText,
+    ) {
+        let Some(asked) = self.pending_page_text.take(page_text_id) else {
+            // Already answered (the pipeline exited first): nothing more to send.
+            return;
+        };
+        let shown = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .map(|browsing_context| browsing_context.pipeline_id);
+        if PendingRequests::<PageTextId, PipelineId>::is_shown_answer(
+            asked,
+            source_pipeline_id,
+            shown,
+        ) {
+            self.send_page_text(page_text_id, page_text);
+        } else {
+            self.send_page_text(page_text_id, PageText::default());
+        }
+    }
+
+    fn send_page_text(&self, page_text_id: PageTextId, page_text: PageText) {
+        self.constellation_to_embedder_proxy
+            .send(ConstellationToEmbedderMsg::FinishPageText(
+                page_text_id,
+                page_text,
+            ));
+    }
+
+    /// Ask the script thread of the pipeline shown in `webview_id` to scroll a find match into
+    /// view. The embedder always gets exactly one answer: the script thread's, or `NoText` when
+    /// there is no such pipeline or its script thread is gone, or `Stale` when the pipeline is
+    /// replaced or exits first.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_scroll_to_find_match(
+        &mut self,
+        webview_id: WebViewId,
+        find_scroll_id: FindScrollId,
+        page_text_id: PageTextId,
+        run: TextRunRange,
+    ) {
+        let browsing_context_id = BrowsingContextId::from(webview_id);
+        let Some(pipeline) = self
+            .browsing_contexts
+            .get(&browsing_context_id)
+            .and_then(|browsing_context| self.pipelines.get(&browsing_context.pipeline_id))
+        else {
+            self.send_find_scroll(find_scroll_id, FindScrollAck::NoText);
+            return;
+        };
+        let pipeline_id = pipeline.id;
+        if pipeline
+            .event_loop
+            .send(ScriptThreadMessage::ScrollToFindMatch(
+                webview_id,
+                pipeline_id,
+                find_scroll_id,
+                page_text_id,
+                run,
+            ))
+            .is_err()
+        {
+            self.send_find_scroll(find_scroll_id, FindScrollAck::NoText);
+            return;
+        }
+        self.pending_find_scroll
+            .request(find_scroll_id, pipeline_id);
+    }
+
+    /// The answer of a script thread. It is passed on only if the request is still pending and
+    /// the answering pipeline is still the one shown by the webview; otherwise it is dropped and
+    /// the embedder gets `Stale`.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_finish_find_scroll(
+        &mut self,
+        webview_id: WebViewId,
+        source_pipeline_id: PipelineId,
+        find_scroll_id: FindScrollId,
+        ack: FindScrollAck,
+    ) {
+        let Some(asked) = self.pending_find_scroll.take(find_scroll_id) else {
+            // Already answered (the pipeline exited first): nothing more to send.
+            return;
+        };
+        let shown = self
+            .browsing_contexts
+            .get(&BrowsingContextId::from(webview_id))
+            .map(|browsing_context| browsing_context.pipeline_id);
+        if PendingRequests::<FindScrollId, PipelineId>::is_shown_answer(
+            asked,
+            source_pipeline_id,
+            shown,
+        ) {
+            self.send_find_scroll(find_scroll_id, ack);
+        } else {
+            self.send_find_scroll(find_scroll_id, FindScrollAck::Stale);
+        }
+    }
+
+    fn send_find_scroll(&self, find_scroll_id: FindScrollId, ack: FindScrollAck) {
+        self.constellation_to_embedder_proxy
+            .send(ConstellationToEmbedderMsg::FinishFindScroll(
+                find_scroll_id,
+                ack,
+            ));
     }
 
     #[servo_tracing::instrument(skip_all)]
@@ -2028,9 +2259,9 @@ where
                 // The last media session claiming to be in playing state is set to
                 // the active media session.
                 // Events coming from inactive media sessions are discarded.
-                if self.active_media_session.is_some() &&
-                    let MediaSessionEvent::PlaybackStateChange(ref state) = event &&
-                    !matches!(
+                if self.active_media_session.is_some()
+                    && let MediaSessionEvent::PlaybackStateChange(ref state) = event
+                    && !matches!(
                         state,
                         MediaSessionPlaybackState::Playing | MediaSessionPlaybackState::Paused
                     )
@@ -2072,9 +2303,20 @@ where
             ScriptToConstellationMessage::FinishJavaScriptEvaluation(evaluation_id, result) => {
                 self.handle_finish_javascript_evaluation(evaluation_id, result)
             },
+            ScriptToConstellationMessage::FinishPageText(page_text_id, page_text) => {
+                self.handle_finish_page_text(
+                    webview_id,
+                    source_pipeline_id,
+                    page_text_id,
+                    page_text,
+                );
+            },
+            ScriptToConstellationMessage::FinishFindScroll(find_scroll_id, ack) => {
+                self.handle_finish_find_scroll(webview_id, source_pipeline_id, find_scroll_id, ack);
+            },
             ScriptToConstellationMessage::ForwardKeyboardScroll(pipeline_id, scroll) => {
-                if let Some(pipeline) = self.pipelines.get(&pipeline_id) &&
-                    let Err(error) =
+                if let Some(pipeline) = self.pipelines.get(&pipeline_id)
+                    && let Err(error) =
                         pipeline
                             .event_loop
                             .send(ScriptThreadMessage::ForwardKeyboardScroll(
@@ -2102,8 +2344,8 @@ where
             ScriptToConstellationMessage::AcquireWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
                     self.screen_wake_lock_count += 1;
-                    if self.screen_wake_lock_count == 1 &&
-                        let Err(e) = self.wake_lock_provider.acquire(type_)
+                    if self.screen_wake_lock_count == 1
+                        && let Err(e) = self.wake_lock_provider.acquire(type_)
                     {
                         warn!("Failed to acquire screen wake lock: {e}");
                     }
@@ -2112,8 +2354,8 @@ where
             ScriptToConstellationMessage::ReleaseWakeLock(type_) => match type_ {
                 WakeLockType::Screen => {
                     self.screen_wake_lock_count = self.screen_wake_lock_count.saturating_sub(1);
-                    if self.screen_wake_lock_count == 0 &&
-                        let Err(e) = self.wake_lock_provider.release(type_)
+                    if self.screen_wake_lock_count == 0
+                        && let Err(e) = self.wake_lock_provider.release(type_)
                     {
                         warn!("Failed to release screen wake lock: {e}");
                     }
@@ -2406,8 +2648,8 @@ where
                         entangled_with: entry.entangled_with,
                     }
                 },
-                TransferState::CompletionFailed(buffer) |
-                TransferState::CompletionRequested(_, buffer) => {
+                TransferState::CompletionFailed(buffer)
+                | TransferState::CompletionRequested(_, buffer) => {
                     // If the completion had already failed,
                     // this is a request coming from a global to complete a new transfer,
                     // but we're still awaiting the return of the buffer
@@ -2572,8 +2814,8 @@ where
         if let Some(info) = self.message_ports.get_mut(&port2) {
             info.entangled_with = None;
             match &mut info.state {
-                TransferState::Managed(router_id) |
-                TransferState::CompletionInProgress(router_id) => {
+                TransferState::Managed(router_id)
+                | TransferState::CompletionInProgress(router_id) => {
                     // We try to disentangle the other port now,
                     // and if it has been transfered out by the time the message is received,
                     // it will be ignored,
@@ -2645,6 +2887,9 @@ where
             ServiceWorkerAlgorithm::MatchServiceWorkerRegistration { storage_key, .. } => {
                 storage_key.clone()
             },
+            ServiceWorkerAlgorithm::GetMatchingServiceWorkerRegistrations {
+                storage_key, ..
+            } => storage_key.clone(),
         };
 
         if self
@@ -2747,8 +2992,8 @@ where
             // and, if type is "session", whose relevant settings object's associated Document's
             // node navigable's traversable navigable is thisDocument's node navigable's
             // traversable navigable."
-            if storage == WebStorageType::Session &&
-                pipeline.webview_id != source_pipeline.webview_id
+            if storage == WebStorageType::Session
+                && pipeline.webview_id != source_pipeline.webview_id
             {
                 continue;
             }
@@ -2855,8 +3100,8 @@ where
 
         // In single process mode, join on the background hang monitor worker thread.
         drop(self.background_monitor_register.take());
-        if let Some(join_handle) = self.background_monitor_register_join_handle.take() &&
-            join_handle.join().is_err()
+        if let Some(join_handle) = self.background_monitor_register_join_handle.take()
+            && join_handle.join().is_err()
         {
             error!("Failed to join on the bhm background thread.");
         }
@@ -3100,6 +3345,15 @@ where
             return;
         };
 
+        // A page text request waiting on this pipeline is answered now, empty.
+        for page_text_id in self.pending_page_text.take_waiting_for(pipeline_id) {
+            self.send_page_text(page_text_id, PageText::default());
+        }
+        // So is a scroll to a find match: it is `Stale`.
+        for find_scroll_id in self.pending_find_scroll.take_waiting_for(pipeline_id) {
+            self.send_find_scroll(find_scroll_id, FindScrollAck::Stale);
+        }
+
         self.stop_waiting_for_pending_service_worker_state_update(&pipeline_id);
 
         // Let the embedding layer release resources it is holding on this pipeline's behalf.
@@ -3225,12 +3479,13 @@ where
 
         let new_pipeline_id = PipelineId::new();
         let new_load_data = LoadData {
-            crash: Some(
-                backtrace
-                    .clone()
-                    .map(|backtrace| format!("{reason}\n{backtrace}"))
-                    .unwrap_or_else(|| reason.clone()),
-            ),
+            crash: Some(crash_log(
+                reason,
+                backtrace.as_deref(),
+                &old_load_data.url,
+                webview_id,
+                old_pipeline_id,
+            )),
             creation_sandboxing_flag_set: SandboxingFlagSet::all(),
             ..old_load_data.clone()
         };
@@ -3962,8 +4217,8 @@ where
                 self.handle_change_document_animation_frame_provider_state(pipeline_id, false);
             },
             AnimationState::AnimationsPresent | AnimationState::NoAnimationsPresent => {
-                if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id) &&
-                    pipeline.animation_state != animation_state
+                if let Some(pipeline) = self.pipelines.get_mut(&pipeline_id)
+                    && pipeline.animation_state != animation_state
                 {
                     pipeline.animation_state = animation_state;
                     self.paint_proxy
@@ -4419,8 +4674,8 @@ where
             },
             None => {
                 // Make sure no pending page would be overridden.
-                if let Some(webview) = self.webviews.get(&webview_id) &&
-                    webview.pending_changes.iter().any(|pending_change| {
+                if let Some(webview) = self.webviews.get(&webview_id)
+                    && webview.pending_changes.iter().any(|pending_change| {
                         pending_change.browsing_context_id == browsing_context_id
                     })
                 {
@@ -4738,8 +4993,8 @@ where
         let pipelines_awaiting_activation: FxHashSet<_> = browsing_context_changes
             .drain()
             .filter_map(|(browsing_context_id, mut pipeline_reloader)| {
-                if let NeedsToReload::Yes(pipeline_id, ref mut load_data) = pipeline_reloader &&
-                    let Some(url) = url_to_load.get(&pipeline_id)
+                if let NeedsToReload::Yes(pipeline_id, ref mut load_data) = pipeline_reloader
+                    && let Some(url) = url_to_load.get(&pipeline_id)
                 {
                     load_data.url = url.clone();
                 }
@@ -5337,8 +5592,8 @@ where
         for &pipeline in new_focus_chain_pipelines.iter().rev() {
             // Don't send a message to the browsing context that initiated this
             // focus operation. It already knows that it has gotten focus.
-            if Some(pipeline.id) != initiator_pipeline_id &&
-                let Err(error) = pipeline.event_loop.send(
+            if Some(pipeline.id) != initiator_pipeline_id
+                && let Err(error) = pipeline.event_loop.send(
                     ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(
                         pipeline.id,
                         pipeline.focus_sequence,
@@ -5351,15 +5606,16 @@ where
             child_browsing_context_id = Some(pipeline.browsing_context_id);
         }
 
-        if let Some(pipeline) = first_common_pipeline_in_chain &&
-            Some(pipeline.id) != initiator_pipeline_id &&
-            let Err(error) = pipeline.event_loop.send(
-                ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(
-                    pipeline.id,
-                    pipeline.focus_sequence,
-                    child_browsing_context_id,
-                ),
-            )
+        if let Some(pipeline) = first_common_pipeline_in_chain
+            && Some(pipeline.id) != initiator_pipeline_id
+            && let Err(error) =
+                pipeline
+                    .event_loop
+                    .send(ScriptThreadMessage::FocusDocumentAsPartOfFocusingSteps(
+                        pipeline.id,
+                        pipeline.focus_sequence,
+                        child_browsing_context_id,
+                    ))
         {
             send_errors.push((pipeline.id, error));
         }
@@ -5476,18 +5732,21 @@ where
             WebDriverCommandMsg::ScriptCommand(browsing_context_id, cmd) => {
                 self.dispatch_webdriver_script_command(browsing_context_id, cmd);
             },
-            WebDriverCommandMsg::CloseWebView(..) |
-            WebDriverCommandMsg::NewWindow(..) |
-            WebDriverCommandMsg::SelectWebViewForInteraction(..) |
-            WebDriverCommandMsg::IsWebViewOpen(..) |
-            WebDriverCommandMsg::GetWindowRect(..) |
-            WebDriverCommandMsg::GetViewportSize(..) |
-            WebDriverCommandMsg::SetWindowRect(..) |
-            WebDriverCommandMsg::MaximizeWebView(..) |
-            WebDriverCommandMsg::LoadUrl(..) |
-            WebDriverCommandMsg::Refresh(..) |
-            WebDriverCommandMsg::InputEvent(..) |
-            WebDriverCommandMsg::TakeScreenshot(..) => {
+            WebDriverCommandMsg::SetWebDriverActive(active) => {
+                self.handle_set_webdriver_active(RemoteController::WebDriverServer, active);
+            },
+            WebDriverCommandMsg::CloseWebView(..)
+            | WebDriverCommandMsg::NewWindow(..)
+            | WebDriverCommandMsg::SelectWebViewForInteraction(..)
+            | WebDriverCommandMsg::IsWebViewOpen(..)
+            | WebDriverCommandMsg::GetWindowRect(..)
+            | WebDriverCommandMsg::GetViewportSize(..)
+            | WebDriverCommandMsg::SetWindowRect(..)
+            | WebDriverCommandMsg::MaximizeWebView(..)
+            | WebDriverCommandMsg::LoadUrl(..)
+            | WebDriverCommandMsg::Refresh(..)
+            | WebDriverCommandMsg::InputEvent(..)
+            | WebDriverCommandMsg::TakeScreenshot(..) => {
                 unreachable!("This command should be send directly to the embedder.");
             },
             _ => {
@@ -5641,8 +5900,8 @@ where
         // If the currently focused browsing context is a child of the browsing
         // context in which the page is being loaded, then update the focused
         // browsing context to be the one where the page is being loaded.
-        if self.focused_browsing_context_is_descendant_of(&change) &&
-            let Some(webview) = self.webviews.get_mut(&change.webview_id)
+        if self.focused_browsing_context_is_descendant_of(&change)
+            && let Some(webview) = self.webviews.get_mut(&change.webview_id)
         {
             webview.focused_browsing_context_id = change.browsing_context_id;
         }
@@ -5817,8 +6076,9 @@ where
             .get(&change.webview_id)
             .map(|webview| webview.focused_browsing_context_id);
         focused_browsing_context_id.is_some_and(|focused_browsing_context_id| {
-            focused_browsing_context_id == change.browsing_context_id ||
-                self.fully_active_descendant_browsing_contexts_iter(change.browsing_context_id)
+            focused_browsing_context_id == change.browsing_context_id
+                || self
+                    .fully_active_descendant_browsing_contexts_iter(change.browsing_context_id)
                     .any(|nested_ctx| nested_ctx.id == focused_browsing_context_id)
         })
     }
@@ -5876,6 +6136,115 @@ where
         };
     }
 
+    /// Reclaim memory now, because the embedder says it is short of it. LucinaNet's counterpart of
+    /// Chromium's `MemoryPressureListener`: nothing here waits for the next navigation.
+    ///
+    /// What frees the most is the documents behind the session history entries furthest from the one
+    /// a `WebView` shows. They are discarded the way Chromium discards the documents behind its
+    /// back-forward entries: the entries themselves stay in the history, so the user's back and
+    /// forward list survives and traversing to a discarded entry reloads it. Every `ScriptThread`
+    /// collects on the way, which is what returns that memory to the allocator. The HTTP cache is
+    /// the embedder's to shrink, as it holds the threads.
+    #[servo_tracing::instrument(skip_all)]
+    fn handle_notify_memory_pressure(&mut self, level: MemoryPressureLevel) {
+        self.discard_session_history_documents(level.session_history_entries_per_side());
+
+        for event_loop in self.event_loops() {
+            if let Err(error) = event_loop.send(ScriptThreadMessage::TriggerGarbageCollection) {
+                warn!("Could not trigger a garbage collection for memory pressure: {error}");
+            }
+        }
+    }
+
+    /// Discard the documents of the session history entries furthest from the one each `WebView`
+    /// shows, keeping at most `max_live_per_side` of them alive on each side.
+    ///
+    /// The entries are not removed: Chromium's memory pressure discards the documents behind a
+    /// back-forward entry and keeps the entry, so the back and forward list the user sees survives
+    /// and traversing to a discarded entry reloads it. The entries nearest the shown one are the
+    /// ones kept, because a traversal reaches them first.
+    ///
+    /// A pipeline is closed only when nothing else names it: not a browsing context that is showing
+    /// it, not a `WebView` that is on its way to showing it, and not an entry that stays. So no
+    /// frame tree is touched and there is nothing to refresh — what goes is behind a document no
+    /// frame is showing any more.
+    #[servo_tracing::instrument(skip_all)]
+    fn discard_session_history_documents(&mut self, max_live_per_side: usize) {
+        let mut beyond_the_cap: Vec<(WebViewId, Vec<PipelineId>)> = Vec::new();
+        // A pipeline can be named by more than one entry, and the document a browsing context shows
+        // or is on its way to showing is never history's to close. Only what nothing names any more
+        // goes.
+        let mut still_referenced: FxHashSet<PipelineId> = self
+            .browsing_contexts
+            .values()
+            .map(|browsing_context| browsing_context.pipeline_id)
+            .collect();
+
+        for (webview_id, webview) in self.webviews.iter() {
+            let history = &webview.session_history;
+            let mut discarded = history
+                .diffs_beyond(max_live_per_side)
+                .flat_map(alive_pipelines_of_diff)
+                .collect::<Vec<_>>();
+            if discarded.is_empty() {
+                continue;
+            }
+            still_referenced.extend(
+                history
+                    .diffs_within(max_live_per_side)
+                    .flat_map(alive_pipelines_of_diff),
+            );
+            for change in &webview.pending_changes {
+                still_referenced.insert(change.new_pipeline_id);
+                if let Some(NeedsToReload::No(pipeline_id)) = &change.replace {
+                    still_referenced.insert(*pipeline_id);
+                }
+            }
+            if let Some(traversal) = &webview.ongoing_history_traversal_request {
+                still_referenced.extend(traversal.pipelines_awaiting_activation.iter().copied());
+            }
+            discarded.retain(|pipeline_id| !still_referenced.contains(pipeline_id));
+            if !discarded.is_empty() {
+                beyond_the_cap.push((*webview_id, discarded));
+            }
+        }
+
+        if beyond_the_cap.is_empty() {
+            return;
+        }
+
+        // One entry can name a pipeline another entry also names, and a pipeline that is already on
+        // its way out must not be closed twice.
+        let mut closed: FxHashSet<PipelineId> = FxHashSet::default();
+        let mut reloaders: FxHashMap<PipelineId, NeedsToReload> = FxHashMap::default();
+        for (_, pipelines) in &beyond_the_cap {
+            for pipeline_id in pipelines {
+                if !closed.insert(*pipeline_id) {
+                    continue;
+                }
+                let Some(load_data) = self.refresh_load_data(*pipeline_id) else {
+                    continue;
+                };
+                reloaders.insert(*pipeline_id, NeedsToReload::Yes(*pipeline_id, load_data));
+                self.close_pipeline(*pipeline_id, DiscardBrowsingContext::No);
+            }
+        }
+
+        for (webview_id, pipelines) in &beyond_the_cap {
+            let Some(webview) = self.webviews.get_mut(webview_id) else {
+                continue;
+            };
+            for pipeline_id in pipelines {
+                if let Some(reloader) = reloaders.get(pipeline_id) {
+                    webview.session_history.replace_reloader(
+                        NeedsToReload::No(*pipeline_id),
+                        reloader.clone(),
+                    );
+                }
+            }
+        }
+    }
+
     #[servo_tracing::instrument(skip_all)]
     fn handle_activate_document_msg(&mut self, webview_id: WebViewId, pipeline_id: PipelineId) {
         debug!("{}: Document ready to activate", pipeline_id);
@@ -5905,8 +6274,8 @@ where
                 },
             },
         };
-        if let Some(parent_pipeline_id) = parent_pipeline_id &&
-            let Some(parent_pipeline) = self.pipelines.get(&parent_pipeline_id)
+        if let Some(parent_pipeline_id) = parent_pipeline_id
+            && let Some(parent_pipeline) = self.pipelines.get(&parent_pipeline_id)
         {
             let msg = ScriptThreadMessage::UpdatePipelineId(
                 parent_pipeline_id,
@@ -5962,10 +6331,10 @@ where
     fn get_activity(&self, pipeline_id: PipelineId) -> DocumentActivity {
         let mut ancestor_id = pipeline_id;
         loop {
-            if let Some(ancestor) = self.pipelines.get(&ancestor_id) &&
-                let Some(browsing_context) =
-                    self.browsing_contexts.get(&ancestor.browsing_context_id) &&
-                browsing_context.pipeline_id == ancestor_id
+            if let Some(ancestor) = self.pipelines.get(&ancestor_id)
+                && let Some(browsing_context) =
+                    self.browsing_contexts.get(&ancestor.browsing_context_id)
+                && browsing_context.pipeline_id == ancestor_id
             {
                 if let Some(parent_pipeline_id) = browsing_context.parent_pipeline_id {
                     ancestor_id = parent_pipeline_id;
@@ -6320,15 +6689,15 @@ where
         // In order to get repeatability, we sort the pipeline ids.
         let mut pipeline_ids: Vec<&PipelineId> = self.pipelines.keys().collect();
         pipeline_ids.sort_unstable();
-        if let Some((ref mut rng, probability)) = self.random_pipeline_closure &&
-            let Some(pipeline_id) = pipeline_ids.choose(rng) &&
-            let Some(pipeline) = self.pipelines.get(pipeline_id)
+        if let Some((ref mut rng, probability)) = self.random_pipeline_closure
+            && let Some(pipeline_id) = pipeline_ids.choose(rng)
+            && let Some(pipeline) = self.pipelines.get(pipeline_id)
         {
             if self
                 .webviews
                 .values()
-                .any(|webview| webview.pipeline_is_pending(pipeline.id)) &&
-                probability <= rng.random::<f32>()
+                .any(|webview| webview.pipeline_is_pending(pipeline.id))
+                && probability <= rng.random::<f32>()
             {
                 // We tend not to close pending pipelines, as that almost always
                 // results in pipelines being closed early in their lifecycle,
@@ -6579,4 +6948,98 @@ where
             }
         }
     }
+
+    fn handle_set_webdriver_active(&mut self, controller: RemoteController, active: bool) {
+        let previously_active = self.remote_control.is_active();
+        let webdriver_active = self.remote_control.set(controller, active);
+        if webdriver_active == previously_active {
+            return;
+        }
+
+        for event_loop in self.event_loops() {
+            if let Err(error) =
+                event_loop.send(ScriptThreadMessage::SetWebDriverActive(webdriver_active))
+            {
+                error!("Could not send webdriver state to event loop: {error}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RemoteControl, RemoteController};
+
+    #[test]
+    fn a_webdriver_session_ending_does_not_hide_the_embedder() {
+        let mut remote_control = RemoteControl::default();
+        assert!(!remote_control.is_active());
+
+        assert!(remote_control.set(RemoteController::Embedder, true));
+        assert!(remote_control.set(RemoteController::WebDriverServer, true));
+        // The session is over, but the embedder still controls this browser.
+        assert!(remote_control.set(RemoteController::WebDriverServer, false));
+        // Only the last controller going away takes the flag with it.
+        assert!(!remote_control.set(RemoteController::Embedder, false));
+        // A controller repeating what it already said changes nothing.
+        assert!(!remote_control.set(RemoteController::Embedder, false));
+    }
+
+    #[test]
+    fn an_embedder_standing_down_does_not_hide_a_webdriver_session() {
+        let mut remote_control = RemoteControl::default();
+
+        assert!(remote_control.set(RemoteController::WebDriverServer, true));
+        assert!(remote_control.set(RemoteController::Embedder, true));
+        // The embedder lets go, while this engine's WebDriver server has a session.
+        assert!(remote_control.set(RemoteController::Embedder, false));
+        assert!(!remote_control.set(RemoteController::WebDriverServer, false));
+    }
+}
+
+/// The text of a crash page: what failed, where, when, and the backtrace if the failing thread
+/// gave one. A failure that arrives as a closed channel (Send failed) has no backtrace of
+/// its own, and the log says so instead of leaving the page with one line.
+fn crash_log(
+    reason: &str,
+    backtrace: Option<&str>,
+    url: &ServoUrl,
+    webview_id: WebViewId,
+    pipeline_id: PipelineId,
+) -> String {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    let backtrace = backtrace
+        .filter(|backtrace| !backtrace.trim().is_empty())
+        .unwrap_or("none: the failure was reported without one (for example a closed channel)");
+    format!(
+        "{reason}\n\nURL: {url}\nWebView: {webview_id:?}\nPipeline: {pipeline_id:?}\nTime: {}\n\nBacktrace:\n{backtrace}",
+        utc_timestamp(seconds),
+    )
+}
+
+/// Seconds since the Unix epoch as "YYYY-MM-DD HH:MM:SS UTC" (days to civil date, proleptic Gregorian).
+fn utc_timestamp(seconds: u64) -> String {
+    let (days, rest) = ((seconds / 86_400) as i64, seconds % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let day_of_era = z.rem_euclid(146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 {
+        month_index + 3
+    } else {
+        month_index - 9
+    };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
+        rest / 3_600,
+        rest % 3_600 / 60,
+        rest % 60
+    )
 }

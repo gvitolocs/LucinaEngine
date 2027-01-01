@@ -6,6 +6,7 @@
 //! microtask queues. It is up to implementations of event loops to store a queue and
 //! perform checkpoints at appropriate times, as well as enqueue microtasks as required.
 
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -20,7 +21,7 @@ use js::jsval::{JSVal, PrivateValue};
 use js::panic::wrap_panic;
 use js::realm::AutoRealm;
 use js::rust::wrappers2::{
-    EnqueueMicroTask, GetJobQueue, HasAnyMicroTasks, JS_DequeueNextMicroTask, JobQueueIsEmpty,
+    EnqueueMicroTask, HasAnyMicroTasks, JS_DequeueNextMicroTask, JobQueueIsEmpty,
     JobQueueMayNotBeEmpty, MaybeGetHostDefinedDataFromJSMicroTask, RunJSMicroTask, SetJobQueue,
 };
 use malloc_size_of::MallocSizeOf;
@@ -46,6 +47,16 @@ pub(crate) static JOB_QUEUE_TRAPS: JobQueueTraps = JobQueueTraps {
 };
 
 pub(crate) struct JobQueue(*mut RustJobQueue);
+
+// LucinaNet (LN-C051, EMBED-11): the glue's numbers: its allocation was 32 bytes while Servo read
+// offset 40. Servo no longer reads `draining` (own thread-local); this stops the structs drifting.
+const _: () = {
+    assert!(std::mem::size_of::<RustJobQueue>() == 48);
+    assert!(std::mem::align_of::<RustJobQueue>() == 8);
+    assert!(std::mem::offset_of!(RustJobQueue, vtable_) == 0);
+    assert!(std::mem::offset_of!(RustJobQueue, mTraps) == 8);
+    assert!(std::mem::offset_of!(RustJobQueue, draining) == 40);
+};
 
 #[expect(unsafe_code)]
 unsafe impl JSTraceable for JobQueue {
@@ -110,24 +121,32 @@ unsafe extern "C" fn get_host_defined_global(
     _cx: *mut RawJSContext,
     out: MutableHandleObject,
 ) -> bool {
+    // LucinaNet (LN-C051): a caught panic answers the hook's failure, `false` with nothing
+    // pending (the uncatchable exception), not `true`: the glue enqueues the job on `true`.
+    let mut wrap_result = false;
     wrap_panic(&mut || {
-        let Some(incumbent_global) = GlobalScope::incumbent() else {
-            return;
-        };
+        wrap_result = (|| -> bool {
+            let Some(incumbent_global) = GlobalScope::incumbent() else {
+                return true;
+            };
 
-        out.set(incumbent_global.reflector().get_jsobject().get());
+            out.set(incumbent_global.reflector().get_jsobject().get());
+            true
+        })()
     });
 
-    true
+    wrap_result
 }
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn run_jobs(cx: *mut RawJSContext) {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
+    // LucinaNet (LN-C051): the whole hook body is under the wrap, including the context
+    // construction, which used to be able to panic outside of it.
     wrap_panic(&mut || {
+        let mut cx = unsafe {
+            // SAFETY: We are in SM hook
+            JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
+        };
         // TODO: run Promise- and User-variant Microtasks, and do #notify-about-rejected-promises.
         // Those will require real `globalscopes` values.
         job_queue_microtask_checkpoint(&mut cx, vec![]);
@@ -198,7 +217,12 @@ pub(crate) fn enqueue(cx: &JSContext, task: Box<dyn MicrotaskRunnable>) {
     let task = Box::new(task);
     let raw = Box::into_raw(task);
     unsafe { JobQueueMayNotBeEmpty(cx) };
-    assert!(unsafe { EnqueueMicroTask(cx, &PrivateValue(raw as *const c_void)) });
+    // LucinaNet (LN-C051): a poisoned or terminated engine refuses the task and answers false
+    // without taking it, so the box is still ours. Reclaiming it is the whole of the failure: the
+    // caller's checkpoint finds the queue empty, and the resume point ends this thread.
+    if !unsafe { EnqueueMicroTask(cx, &PrivateValue(raw as *const c_void)) } {
+        unsafe { drop(Box::from_raw(raw)) };
+    }
 }
 
 /// <https://html.spec.whatwg.org/multipage/#perform-a-microtask-checkpoint>
@@ -208,16 +232,22 @@ pub(crate) fn job_queue_microtask_checkpoint(
     cx: &mut JSContext,
     globalscopes: Vec<DomRoot<GlobalScope>>,
 ) {
-    let job_queue: *mut RustJobQueue = unsafe { GetJobQueue(cx) } as _;
+    // LucinaNet (LN-C051): the flag is this thread's, not `(*GetJobQueue(cx)).draining`. The
+    // glue's job queue is only its traps table (glue `mozjs-sys/src/engine/jobs.rs`, `JobQueue`),
+    // so `RustJobQueue::draining` (offset 40) was a read and write past that 32-byte allocation:
+    // whether microtasks ran depended on the heap layout. On a poisoned context `GetJobQueue`
+    // also answered null, which was dereferenced. One context per thread, so a thread-local is
+    // the event loop's flag.
     // Step 1. If the event loop's performing a microtask checkpoint is true, then return.
-    if unsafe { (*job_queue).draining } {
+    if DrainingFlag::is_set() {
         return;
     }
 
     // Step 2. Set the event loop's performing a microtask checkpoint to true.
-    unsafe {
-        (*job_queue).draining = true;
-    }
+    // LucinaNet (LN-C051): through a guard, so step 7 also runs when the checkpoint unwinds (a
+    // re-raised panic in a job, or `run_jobs`' wrap catching one): a flag left true would make
+    // every later checkpoint return at step 1 and run nothing.
+    let draining = DrainingFlag::set();
 
     debug!("Now performing a microtask checkpoint");
 
@@ -316,10 +346,66 @@ pub(crate) fn job_queue_microtask_checkpoint(
     unsafe { js::rust::wrappers2::ClearKeptObjects(cx) };
 
     // Step 7. Set the event loop's performing a microtask checkpoint to false.
-    unsafe {
-        (*job_queue).draining = false;
-    }
+    drop(draining);
     // TODO: Step 8. Record timing info for microtask checkpoint.
+}
+
+thread_local! {
+    /// LucinaNet (LN-C051): this thread's "performing a microtask checkpoint" flag (one context
+    /// per thread). See `job_queue_microtask_checkpoint` for why it is not the glue's.
+    static DRAINING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// LucinaNet (LN-C051): the microtask checkpoint's "performing a microtask checkpoint" flag, set
+/// for the guard's life and cleared when it drops, on return and on unwind alike.
+struct DrainingFlag(());
+
+impl DrainingFlag {
+    /// Whether a checkpoint is running on this thread.
+    fn is_set() -> bool {
+        DRAINING.with(Cell::get)
+    }
+
+    /// Sets the flag until the guard drops.
+    fn set() -> Self {
+        DRAINING.with(|draining| draining.set(true));
+        DrainingFlag(())
+    }
+}
+
+impl Drop for DrainingFlag {
+    fn drop(&mut self) {
+        // `try_with`: a guard dropped during thread teardown must not panic in `Drop`.
+        let _ = DRAINING.try_with(|draining| draining.set(false));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DrainingFlag;
+
+    #[test]
+    fn draining_flag_is_cleared_when_the_checkpoint_unwinds() {
+        let unwound = std::panic::catch_unwind(|| {
+            let _draining = DrainingFlag::set();
+            assert!(DrainingFlag::is_set());
+            panic!("a job panicked inside the checkpoint");
+        });
+        assert!(unwound.is_err());
+        assert!(
+            !DrainingFlag::is_set(),
+            "the flag stayed set after the unwind"
+        );
+    }
+
+    #[test]
+    fn draining_flag_is_cleared_on_return() {
+        {
+            let _draining = DrainingFlag::set();
+            assert!(DrainingFlag::is_set());
+        }
+        assert!(!DrainingFlag::is_set());
+    }
 }
 
 #[expect(unsafe_code)]
@@ -336,8 +422,11 @@ pub(crate) fn job_queue_clear(cx: &JSContext) {
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn trace_non_gc_things_micro_task(trc: *mut JSTracer, val: *mut JSVal) {
-    wrap_panic(&mut || {
-        let task = microtask_from_jsval(unsafe { *val });
-        unsafe { (**task).trace(trc) };
-    })
+    // LucinaNet (LN-C051): a tracer, so deliberately NOT under `wrap_panic` (glue
+    // `docs/edge-wrap.md` section d): a caught panic would return as if the microtask had been
+    // traced and the collection would free what it holds. A panic here cannot unwind out of this
+    // `extern "C"` function, so it aborts the process, which is the designed answer for a
+    // GC-time failure, the same as Servo's other tracers and finalizers.
+    let task = microtask_from_jsval(unsafe { *val });
+    unsafe { (**task).trace(trc) };
 }

@@ -193,8 +193,8 @@ impl Selection {
         let (mut end_node, mut end_offset) = self.end_boundary(cx).first_equivalent_point(cx);
 
         // Step 6. If (end node, end offset) is not after (start node, start offset):
-        if bp_position(cx.no_gc(), &end_node, end_offset, &start_node, start_offset) !=
-            Ordering::Greater
+        if bp_position(cx.no_gc(), &end_node, end_offset, &start_node, start_offset)
+            != Ordering::Greater
         {
             // Step 6.1. If direction is "forward", call collapseToStart() on the context object's selection.
             if direction == SelectionDeleteDirection::Forward {
@@ -256,8 +256,8 @@ impl Selection {
             !is_allowed_child(
                 NodeOrString::String("span".to_owned()),
                 NodeOrString::from_node(&start_block, cx.no_gc()),
-            ) ||
-            start_block.is::<HTMLTableCellElement>()
+            )
+            || start_block.is::<HTMLTableCellElement>()
         {
             None
         } else {
@@ -285,8 +285,8 @@ impl Selection {
             !is_allowed_child(
                 NodeOrString::String("span".to_owned()),
                 NodeOrString::from_node(&end_block, cx.no_gc()),
-            ) ||
-            end_block.is::<HTMLTableCellElement>()
+            )
+            || end_block.is::<HTMLTableCellElement>()
         {
             None
         } else {
@@ -404,8 +404,8 @@ impl Selection {
             // Step 25.4. If strip wrappers is true or parent is not an inclusive ancestor of start node,
             // while parent is an editable inline node with length 0, let grandparent be the parent of parent,
             // then remove parent from grandparent, then set parent to grandparent.
-            if strip_wrappers == SelectionDeletionStripWrappers::Strip ||
-                !parent.is_inclusive_ancestor_of(&start_node)
+            if strip_wrappers == SelectionDeletionStripWrappers::Strip
+                || !parent.is_inclusive_ancestor_of(&start_node)
             {
                 let mut parent = parent;
                 loop {
@@ -447,8 +447,8 @@ impl Selection {
 
         // Step 30. If block merging is false, or start block or end block is null, or start block is not
         // in the same editing host as end block, or start block and end block are the same:
-        if block_merging == SelectionDeletionBlockMerging::Skip ||
-            start_block.as_ref().zip(end_block.as_ref()).is_none_or(
+        if block_merging == SelectionDeletionBlockMerging::Skip
+            || start_block.as_ref().zip(end_block.as_ref()).is_none_or(
                 |(start_block, end_block)| {
                     start_block == end_block || !start_block.same_editing_host(end_block)
                 },
@@ -635,8 +635,8 @@ impl Selection {
             let mut reference_node = start_block.clone();
             // Step 33.3. While reference node is not a child of end block, set reference node to its parent.
             loop {
-                if end_block.children().all(|child| child != reference_node) &&
-                    let Some(parent) = reference_node.GetParentNode()
+                if end_block.children().all(|child| child != reference_node)
+                    && let Some(parent) = reference_node.GetParentNode()
                 {
                     reference_node = parent;
                     continue;
@@ -723,8 +723,8 @@ impl Selection {
             // then set end block to parent.
             let mut end_block = end_block;
             loop {
-                if end_block.children_count() == 0 &&
-                    let Some(parent) = end_block.GetParentNode()
+                if end_block.children_count() == 0
+                    && let Some(parent) = end_block.GetParentNode()
                 {
                     assert!(end_block.has_parent());
                     end_block.remove_self(cx);

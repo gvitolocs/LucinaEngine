@@ -14,7 +14,7 @@ use log::warn;
 use malloc_size_of_derive::MallocSizeOf;
 use paint_api::{
     ExternalImageSource, WebRenderExternalImageApi, WebRenderExternalImageHandlers,
-    WebRenderImageHandlerType,
+    WebRenderExternalImageIdManager, WebRenderImageHandlerType,
 };
 use serde::{Deserialize, Serialize};
 use servo_base::generic_channel::{self, GenericCallback, GenericReceiver, GenericSender};
@@ -22,6 +22,22 @@ use servo_config::pref;
 pub use servo_media::player::context::{GlApi, GlContext, NativeDisplay, PlayerGLContext};
 
 use crate::media_thread::GLPlayerThread;
+
+/// LucinaNet: makes the `Media` external image handler of a painter, given the id manager the
+/// embedder's backend allocates its frames' ids from.
+pub type EmbedderImageHandlerFactory = Box<
+    dyn Fn(WebRenderExternalImageIdManager) -> Box<dyn WebRenderExternalImageApi> + Send + Sync,
+>;
+
+static EMBEDDER_IMAGE_HANDLER: std::sync::OnceLock<EmbedderImageHandlerFactory> =
+    std::sync::OnceLock::new();
+
+/// LucinaNet: an external image handler of the embedder's own for media frames
+/// (`VideoFrameData::ExternalYuv`), used in place of the GL player's. Call it before the first
+/// painter is made; it returns `false` if one was set already.
+pub fn set_embedder_image_handler(factory: EmbedderImageHandlerFactory) -> bool {
+    EMBEDDER_IMAGE_HANDLER.set(factory).is_ok()
+}
 
 /// A global version of the [`WindowGLContext`] to be shared between the embedder and the
 /// constellation. This is only okay to do because OpenGL contexts cannot be used across processes
@@ -144,6 +160,13 @@ impl WindowGLContext {
     }
 
     pub fn initialize_image_handler(external_image_handlers: &mut WebRenderExternalImageHandlers) {
+        // LucinaNet: the embedder's media backend hands its pictures to WebRender itself.
+        if let Some(factory) = EMBEDDER_IMAGE_HANDLER.get() {
+            let handler = factory(external_image_handlers.id_manager());
+            external_image_handlers.set_handler(handler, WebRenderImageHandlerType::Media);
+            return;
+        }
+
         if !pref!(media_glvideo_enabled) {
             return;
         }
@@ -154,8 +177,8 @@ impl WindowGLContext {
             return;
         }
 
-        if matches!(window_gl_context.display, NativeDisplay::Unknown) ||
-            matches!(window_gl_context.context, GlContext::Unknown)
+        if matches!(window_gl_context.display, NativeDisplay::Unknown)
+            || matches!(window_gl_context.context, GlContext::Unknown)
         {
             return;
         }

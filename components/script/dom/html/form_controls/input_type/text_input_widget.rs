@@ -263,8 +263,8 @@ impl<Element: TextControlElement> SpecificShadowTree<Element, TextInputWidget>
             value
         };
 
-        if let Some(character_data) = self.value_character_data() &&
-            character_data.Data() != value_text
+        if let Some(character_data) = self.value_character_data()
+            && character_data.Data() != value_text
         {
             character_data.SetData(cx, value_text);
         }

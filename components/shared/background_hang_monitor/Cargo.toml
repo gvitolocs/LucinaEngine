@@ -1,5 +1,5 @@
 [package]
-name = "servo-background-hang-monitor-api"
+name = "lucina-background-hang-monitor-api"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

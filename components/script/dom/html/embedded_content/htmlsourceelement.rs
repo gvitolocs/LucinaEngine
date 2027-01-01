@@ -97,15 +97,15 @@ impl VirtualMethods for HTMLSourceElement {
             .attribute_mutated(cx, attr, mutation);
 
         match attr.local_name() {
-            &local_name!("srcset") |
-            &local_name!("sizes") |
-            &local_name!("media") |
-            &local_name!("type") => {
+            &local_name!("srcset")
+            | &local_name!("sizes")
+            | &local_name!("media")
+            | &local_name!("type") => {
                 // <https://html.spec.whatwg.org/multipage/#reacting-to-dom-mutations>
                 // The element's parent is a picture element and a source element that is a previous
                 // sibling has its srcset, sizes, media, type attributes set, changed, or removed.
-                if let Some(parent) = self.upcast::<Node>().GetParentElement() &&
-                    parent.is::<HTMLPictureElement>()
+                if let Some(parent) = self.upcast::<Node>().GetParentElement()
+                    && parent.is::<HTMLPictureElement>()
                 {
                     let next_sibling_iterator = self.upcast::<Node>().following_siblings();
                     HTMLSourceElement::iterate_next_html_image_element_siblings_with_cx(
@@ -120,8 +120,8 @@ impl VirtualMethods for HTMLSourceElement {
                 // height attributes changes (set, changed, removed) of the source element should be
                 // counted as relevant mutation for the sibling image element, these attributes
                 // affect only the style presentational hints of the image element.
-                if let Some(parent) = self.upcast::<Node>().GetParentElement() &&
-                    parent.is::<HTMLPictureElement>()
+                if let Some(parent) = self.upcast::<Node>().GetParentElement()
+                    && parent.is::<HTMLPictureElement>()
                 {
                     let next_sibling_iterator = self.upcast::<Node>().following_siblings();
                     HTMLSourceElement::iterate_next_html_image_element_siblings(
@@ -212,8 +212,8 @@ impl VirtualMethods for HTMLSourceElement {
 
         // Step 1. If oldParent is a picture element, then for each child of oldParent's children,
         // if child is an img element, then count this as a relevant mutation for child.
-        if context.parent.is::<HTMLPictureElement>() &&
-            let Some(next_sibling) = context.next_sibling
+        if context.parent.is::<HTMLPictureElement>()
+            && let Some(next_sibling) = context.next_sibling
         {
             let next_sibling_iterator = next_sibling.inclusively_following_siblings();
             HTMLSourceElement::iterate_next_html_image_element_siblings_with_cx(

@@ -15,24 +15,38 @@ use log::warn;
 use servo_constellation_traits::EmbedderToConstellationMessage;
 use timers::{BoxedTimerCallback, TimerEventRequest, TimerScheduler};
 
+use servo_base::id::WebViewId;
+
 use crate::painter::Painter;
 use crate::webview_renderer::WebViewRenderer;
 
-/// The [`BaseRefreshDriver`] is a "base class" for [`RefreshDriver`] trait
-/// implementations. It encapsulates shared behavior so that it does not have to be
-/// implemented by all trait implementations. It is responsible for providing
-/// [`RefreshDriver`] implementations with a callback that is used to wake up the event
-/// loop and trigger frame readiness.
+/// LucinaEngine's refresh driver: the one place a frame starts, as Chromium's `cc::Scheduler` on a
+/// `viz::BeginFrameSource` and Firefox's `nsRefreshDriver` on its `VsyncSource` are.
+///
+/// Observers (animation and rAF ticks, script's rendering-update requests, a fling) are what keep
+/// frames coming: while there is at least one, the next frame start is requested from the
+/// [`RefreshDriver`] - the embedder's vsync source, or the monitor-rate timer below when it has none
+/// - and every frame start ticks every observer **whether or not the last frame painted anything**.
+/// A requestAnimationFrame callback that changed nothing visible still gets the next vsync, the way
+/// Chromium keeps sending `BeginMainFrame` while `needs_begin_main_frame` is set with no damage
+/// (`cc/scheduler/scheduler_state_machine.cc`), and Firefox ticks its refresh observers on every
+/// vsync while any are registered (`layout/base/nsRefreshDriver.cpp`). When the last observer goes,
+/// no more frames are requested and the vsync source can stop.
+///
+/// Paints are folded into frames: while observers are registered, one paint may happen per frame
+/// start (the first one asked for after it); a later one waits for the next frame start.
 pub(crate) struct BaseRefreshDriver {
-    /// Whether or not the [`BaseRefreshDriver`] is waiting for a frame. Once the [`RefreshDriver`]
-    /// informs the base that a frame start happened, this becomes false.
-    waiting_for_frame: Arc<AtomicBool>,
-    /// An [`EventLooperWaker`] which alerts the main UI event loop when a frame start occurs.
+    /// A frame start was asked of the [`RefreshDriver`] and has not come yet.
+    frame_requested: Arc<AtomicBool>,
+    /// A frame start came and its observers have not been ticked yet ([`Self::begin_frame`]).
+    frame_started: Arc<AtomicBool>,
+    /// Whether this frame may still paint: given at each frame start, taken by a paint.
+    may_paint_this_frame: Cell<bool>,
+    /// An [`EventLoopWaker`] which alerts the main UI event loop when a frame start occurs.
     event_loop_waker: Box<dyn EventLoopWaker>,
     /// A list of internal observers that watch for frame starts.
     observers: RefCell<Vec<Rc<dyn RefreshDriverObserver>>>,
-    /// The implementation of the [`RefreshDriver`]. By default this is a simple timer, but the
-    /// embedder can install a custom driver, such as one that is run via the hardware vsync signal.
+    /// The implementation of the [`RefreshDriver`]: the embedder's (vsync) one, or the timer.
     refresh_driver: Rc<dyn RefreshDriver>,
 }
 
@@ -44,64 +58,82 @@ impl BaseRefreshDriver {
     ) -> Self {
         let refresh_driver = refresh_driver.unwrap_or_else(|| (**timer_refresh_driver).clone());
         Self {
-            waiting_for_frame: Arc::new(AtomicBool::new(false)),
+            frame_requested: Arc::new(AtomicBool::new(false)),
+            frame_started: Arc::new(AtomicBool::new(false)),
+            may_paint_this_frame: Cell::new(true),
             event_loop_waker,
             observers: Default::default(),
             refresh_driver,
         }
     }
 
-    pub(crate) fn add_observer(&self, observer: Rc<dyn RefreshDriverObserver>) {
-        let mut observers = self.observers.borrow_mut();
-        observers.push(observer);
-
-        // If this is the first observer, make sure to observe the next frame.
-        if observers.len() == 1 {
-            self.observe_next_frame();
-        }
+    pub(crate) fn should_tick_animations(&self) -> bool {
+        self.refresh_driver.should_tick_animations()
     }
 
-    /// Notify the observers that a frame is about to be painted. Returns whether they were
-    /// notified, which they are not while waiting for the next frame to start. When they
-    /// are not notified, it is the caller's responsibility to ensure that a paint happens
-    /// once the next frame starts, so that the observers are notified then.
-    pub(crate) fn notify_will_paint(&self, painter: &mut Painter) -> bool {
-        // If we are still waiting for the frame to timeout this paint was caused for some
-        // non-animation related reason and we should wait until the frame start to notify the
-        // observers.
-        if self.wait_to_paint() {
+    /// Adds `observer` (once) and makes sure a frame start is coming for it.
+    pub(crate) fn add_observer(&self, observer: Rc<dyn RefreshDriverObserver>) {
+        {
+            let mut observers = self.observers.borrow_mut();
+            let new = Rc::as_ptr(&observer) as *const ();
+            if !observers
+                .iter()
+                .any(|existing| Rc::as_ptr(existing) as *const () == new)
+            {
+                observers.push(observer);
+            }
+        }
+        self.observe_next_frame();
+    }
+
+    /// Runs a frame start that has come: ticks every observer, keeps those that want the next frame,
+    /// and asks for the next frame start while any remain. Called every turn of the engine loop; does
+    /// nothing until the [`RefreshDriver`] has signalled. Returns whether a frame started.
+    pub(crate) fn begin_frame(&self, painter: &mut Painter) -> bool {
+        if !self.frame_started.swap(false, Ordering::AcqRel) {
             return false;
         }
-
-        // Limit the borrow of `self.observers` to the minimum here.
-        let still_has_observers = {
+        // Taken out so that an observer may add another while it is being ticked.
+        let observers = std::mem::take(&mut *self.observers.borrow_mut());
+        let mut kept: Vec<Rc<dyn RefreshDriverObserver>> = observers
+            .into_iter()
+            .filter(|observer| observer.frame_started(painter))
+            .collect();
+        {
             let mut observers = self.observers.borrow_mut();
-            observers.retain(|observer| observer.frame_started(painter));
-            !observers.is_empty()
-        };
-
-        if still_has_observers {
+            kept.append(&mut observers);
+            *observers = kept;
+        }
+        self.may_paint_this_frame.set(true);
+        if !self.observers.borrow().is_empty() {
             self.observe_next_frame();
         }
         true
     }
 
     fn observe_next_frame(&self) {
-        self.waiting_for_frame.store(true, Ordering::Relaxed);
-
-        let waiting_for_frame = self.waiting_for_frame.clone();
+        if self.frame_requested.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let frame_requested = self.frame_requested.clone();
+        let frame_started = self.frame_started.clone();
         let event_loop_waker = self.event_loop_waker.clone_box();
         self.refresh_driver.observe_next_frame(Box::new(move || {
-            waiting_for_frame.store(false, Ordering::Relaxed);
+            frame_requested.store(false, Ordering::Release);
+            frame_started.store(true, Ordering::Release);
             event_loop_waker.wake();
         }));
     }
 
-    /// Whether or not the renderer should trigger a message to the embedder to request a
-    /// repaint. This might be true if we are animating and we are still waiting for a new
-    /// frame from the `RefreshDriver`.
+    /// Whether a paint must wait for the next frame start: frames are running (there are observers)
+    /// and this frame has painted already.
     pub(crate) fn wait_to_paint(&self) -> bool {
-        !self.observers.borrow().is_empty() && self.waiting_for_frame.load(Ordering::Relaxed)
+        !self.observers.borrow().is_empty() && !self.may_paint_this_frame.get()
+    }
+
+    /// A paint happened: the next one waits for the next frame start while frames are running.
+    pub(crate) fn did_paint(&self) {
+        self.may_paint_this_frame.set(false);
     }
 }
 
@@ -146,6 +178,13 @@ impl AnimationRefreshDriverObserver {
             return false;
         }
 
+        // LucinaNet: while animating, ticks come only from the refresh driver. Ticking on every report as
+        // well ran script and WebRender at their own pace, faster than a software renderer can draw, and
+        // `Renderer::update` then has to draw each queued frame.
+        if self.animating.get() {
+            return false;
+        }
+
         if let Err(error) =
             self.constellation_sender
                 .send(EmbedderToConstellationMessage::TickAnimation(vec![
@@ -153,10 +192,6 @@ impl AnimationRefreshDriverObserver {
                 ]))
         {
             warn!("Sending tick to constellation failed ({error:?}).");
-        }
-
-        if self.animating.get() {
-            return false;
         }
 
         self.animating.set(true);
@@ -176,6 +211,11 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
             return false;
         }
 
+        if !painter.should_tick_animations() {
+            self.animating.set(true);
+            return true;
+        }
+
         // Request new animation frames from all animating WebViews.
         if let Err(error) =
             self.constellation_sender
@@ -189,6 +229,54 @@ impl RefreshDriverObserver for AnimationRefreshDriverObserver {
 
         self.animating.set(true);
         true
+    }
+}
+
+/// Script's requests for one rendering update ("update the rendering") of a webview whose document
+/// changed while nothing animates: Chromium's `SetNeedsBeginMainFrame`
+/// (`cc/trees/layer_tree_host.cc`), Firefox's `nsRefreshDriver::ScheduleViewManagerFlush`. The next
+/// frame start sends each requested webview one tick and this observer is done until the next
+/// request - a single vsync-aligned frame instead of a fixed script-side timer.
+pub(crate) struct RenderingUpdateRequestObserver {
+    constellation_sender: Sender<EmbedderToConstellationMessage>,
+    requested: RefCell<Vec<WebViewId>>,
+}
+
+impl RenderingUpdateRequestObserver {
+    pub(crate) fn new(constellation_sender: Sender<EmbedderToConstellationMessage>) -> Self {
+        Self {
+            constellation_sender,
+            requested: Default::default(),
+        }
+    }
+
+    /// Notes a request. Returns true when it is the first since the last frame start, that is when
+    /// the observer has to be (re)added to the refresh driver.
+    pub(crate) fn request(&self, webview_id: WebViewId) -> bool {
+        let mut requested = self.requested.borrow_mut();
+        let first = requested.is_empty();
+        if !requested.contains(&webview_id) {
+            requested.push(webview_id);
+        }
+        first
+    }
+}
+
+impl RefreshDriverObserver for RenderingUpdateRequestObserver {
+    fn frame_started(&self, painter: &mut Painter) -> bool {
+        let mut requested = std::mem::take(&mut *self.requested.borrow_mut());
+        // An animating webview is ticked this frame by the animation observer anyway.
+        let animating = painter.animating_webviews();
+        requested.retain(|webview_id| !animating.contains(webview_id));
+        if !requested.is_empty() {
+            if let Err(error) = self
+                .constellation_sender
+                .send(EmbedderToConstellationMessage::TickAnimation(requested))
+            {
+                warn!("Sending a rendering-update tick to constellation failed ({error:?}).");
+            }
+        }
+        false
     }
 }
 
@@ -256,7 +344,9 @@ impl TimerRefreshDriver {
 
 impl RefreshDriver for TimerRefreshDriver {
     fn observe_next_frame(&self, new_start_frame_callback: Box<dyn Fn() + Send + 'static>) {
-        const FRAME_DURATION: Duration = Duration::from_millis(1000 / 120);
+        // LucinaEngine: only used when the embedder has no vsync source of its own; one frame per
+        // refresh of a 60 Hz monitor, the rate Chromium's `DelayBasedBeginFrameSource` defaults to.
+        const FRAME_DURATION: Duration = Duration::from_micros(16_667);
         self.queue_timer(FRAME_DURATION, new_start_frame_callback);
     }
 }

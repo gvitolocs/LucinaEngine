@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-dummy"
+name = "lucina-media-dummy"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

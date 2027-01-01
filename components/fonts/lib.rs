@@ -6,10 +6,10 @@
 
 mod font;
 mod font_context;
+pub mod advance_extent;
 pub mod font_feature_values;
 mod font_store;
 mod glyph;
-#[expect(unsafe_code)]
 pub mod platform; // Public because integration tests need this
 mod shapers;
 mod system_font_service;
@@ -76,10 +76,10 @@ impl FallbackFontSelectionOptions {
             // of the emoji presentation selectors above).
             _ if matches!(
                 character.emoji_status(),
-                EmojiStatus::EmojiPresentation |
-                    EmojiStatus::EmojiPresentationAndModifierBase |
-                    EmojiStatus::EmojiPresentationAndEmojiComponent |
-                    EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+                EmojiStatus::EmojiPresentation
+                    | EmojiStatus::EmojiPresentationAndModifierBase
+                    | EmojiStatus::EmojiPresentationAndEmojiComponent
+                    | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
             ) =>
             {
                 EmojiPresentationPreference::Emoji

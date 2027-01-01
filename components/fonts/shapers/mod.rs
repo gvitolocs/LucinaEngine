@@ -2,12 +2,12 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-mod harfbuzz;
+mod harfrust;
 
 use app_units::Au;
 use euclid::default::Point2D;
 use fonts_traits::FontFaceRuleInfo;
-pub(crate) use harfbuzz::Shaper;
+pub(crate) use harfrust::Shaper;
 use read_fonts::types::Tag;
 use rustc_hash::FxHashMap;
 use style::computed_values::font_variant_position::T as FontVariantPosition;

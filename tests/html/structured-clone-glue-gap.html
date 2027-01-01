@@ -1,0 +1,114 @@
+<!doctype html>
+<!--
+  Minimal repro for the structured-clone glue gap (spec 08, item 2).
+
+  HTML's StructuredSerializeWithTarget algorithm serializes an ordinary object as a record of its
+  own enumerable string-keyed properties whatever its prototype is, and Chrome clones the four
+  values below as plain records. mozjs-sys/src/engine/clone.rs `is_plain_object` accepts only a
+  prototype that is the *current realm's* Object.prototype (or null), so `write_object` falls
+  through to `data_clone_error` for a class instance, Object.create(x) and an object from another
+  realm. Each case prints what the value is, which prototype it has and what this engine does, for
+  both structuredClone and history.replaceState.
+
+  Observed here at rev e1c87d4d3 (binary sha256
+  1252b85e55a9dcb4ca167e822bd8b543159e7988ba79d11cf1f41643682677e0): a, b and c throw DataCloneError
+  (a DOMException, legacy code 25) with the glue's own message "The object could not be cloned."
+  through structuredClone and through history.replaceState alike; d and e clone and history.state
+  reads the record back. Chrome clones all five.
+-->
+<meta charset="utf-8">
+<title>structured clone glue gap</title>
+<body>
+<script>
+"use strict";
+
+var frame = document.createElement("iframe");
+document.body.appendChild(frame);
+var other = null;
+try { other = frame.contentWindow && frame.contentWindow.Object ? frame.contentWindow : null; } catch (e) { other = null; }
+
+// Which prototype a value actually has, named so the refusal reason is unambiguous.
+function classifyProto(v) {
+  if (v === null || typeof v !== "object") return "not-an-object";
+  var p;
+  try { p = Object.getPrototypeOf(v); } catch (e) { return "getPrototypeOf-throws:" + e.name; }
+  if (p === null) return "null-prototype";
+  if (p === Object.prototype) return "same-realm-Object.prototype";
+  if (other && p === other.Object.prototype) return "another-realm-Object.prototype";
+  var name = "(no constructor)";
+  try { name = p.constructor ? p.constructor.name : "(no constructor)"; } catch (e) { name = "ctor-read-throws"; }
+  return "class-prototype(" + name + ")";
+}
+
+function describe(e) {
+  return "name=" + String(e && e.name) +
+    " code=" + (e && e.code === undefined ? "none" : e && e.code) +
+    " isDOMException=" + (e instanceof DOMException) +
+    " msg=" + String(e && e.message);
+}
+
+function own(out) {
+  var keys;
+  try { keys = Object.keys(out); } catch (e) { return "keys-throws:" + e.name; }
+  var json;
+  try { json = JSON.stringify(out); } catch (e) { json = "stringify-throws:" + e.name; }
+  return "ownKeys=" + JSON.stringify(keys) + " json=" + json;
+}
+
+// One case: how the value clones through structuredClone and through history.replaceState,
+// and what history.state reads back when the write is accepted.
+function runCase(label, make) {
+  var value;
+  try { value = make(); } catch (e) {
+    console.log("GLUEREPRO case=" + label + " SETUP-FAILED " + describe(e));
+    return;
+  }
+  var proto = classifyProto(value);
+
+  var clone;
+  try { clone = "CLONES " + own(structuredClone(value)); }
+  catch (e) { clone = "THROWS " + describe(e); }
+
+  var write;
+  try {
+    history.replaceState(value, "", "?case=" + label);
+    write = "ACCEPTED readBack=" + JSON.stringify(history.state);
+  } catch (e) { write = "THROWS " + describe(e); }
+
+  console.log("GLUEREPRO case=" + label + " proto=" + proto + " structuredClone=" + clone);
+  console.log("GLUEREPRO case=" + label + " replaceState=" + write);
+}
+
+function runAllCases() {
+  class Point {
+    constructor(x) { this.x = x; }
+  }
+  var base = { a: 1 };
+
+  runCase("a_class_instance", function () { return new Point(7); });
+  runCase("b_object_create_of_object", function () { return Object.create(base); });
+  runCase("c_foreign_realm_object", function () {
+    if (!other) { throw new Error("iframe realm not reachable"); }
+    var value = new other.Object();
+    value.fromOtherRealm = true;
+    return value;
+  });
+  runCase("d_object_create_null", function () {
+    var value = Object.create(null);
+    value.z = 3;
+    return value;
+  });
+  runCase("e_plain_object_control", function () { return { plain: true }; });
+
+  console.log("GLUEREPRO iframe_realm=" + (other ? "reachable" : "NOT-reachable"));
+  console.log("GLUEREPRO DONE");
+}
+
+try {
+  if (other) { runAllCases(); }
+  else { frame.addEventListener("load", function () { try { other = frame.contentWindow; } catch (e) {} runAllCases(); }); }
+} catch (e) {
+  console.log("GLUEREPRO ABORT " + describe(e));
+}
+</script>
+</body>

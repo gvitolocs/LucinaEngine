@@ -1,5 +1,5 @@
 [package]
-name = "servo-profile"
+name = "lucina-profile"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

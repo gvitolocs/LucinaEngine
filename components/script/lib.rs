@@ -31,6 +31,7 @@ mod css;
 mod fetch;
 #[macro_use]
 mod dom;
+mod download;
 pub(crate) use dom::canvas_context;
 mod drag;
 mod engine;

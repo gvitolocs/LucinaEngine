@@ -1,5 +1,5 @@
 [package]
-name = "servo-deny-public-fields"
+name = "lucina-deny-public-fields"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 description.workspace = true
 
 [lib]
+name = "servo_deny_public_fields"
 path = "lib.rs"
 proc-macro = true
 

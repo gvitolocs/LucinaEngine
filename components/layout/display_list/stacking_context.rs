@@ -14,11 +14,13 @@ use paint_api::display_list::{
     AxesScrollSensitivity, PaintDisplayListInfo, ReferenceFrameNodeInfo, ScrollType,
     ScrollableNodeInfo, SpatialTreeNodeInfo, StickyNodeInfo, TouchAction,
 };
+use rustc_hash::FxHashMap;
 use servo_base::id::ScrollTreeNodeId;
 use servo_base::print_tree::PrintTree;
 use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption};
 use servo_geometry::MaxRect;
 use style::Zero;
+use style::animation::AnimationSetKey;
 use style::color::AbsoluteColor;
 use style::computed_values::overflow_x::T as ComputedOverflow;
 use style::computed_values::position::T as ComputedPosition;
@@ -39,6 +41,7 @@ use wr::units::{LayoutPixel, LayoutSize};
 
 use super::ClipId;
 use super::clip::StackingContextTreeClipStore;
+use crate::compositor_animation::{AnimatedBinding, CompositorAnimated, binding_id};
 use crate::display_list::conversions::ToWebRender;
 use crate::display_list::{
     BuilderForBoxFragment, ContainerTimingRootChain, ContainerTimingRoots, offset_radii,
@@ -147,8 +150,8 @@ impl StackingContextParentInfo {
         // > Note that text decorations are not propagated to floating and absolutely
         // > positioned descendants, nor to the contents of atomic inline-level descendants
         // > such as inline blocks and inline tables.
-        let inherited_text_decorations = if fragment.is_atomic_inline_level() ||
-            fragment
+        let inherited_text_decorations = if fragment.is_atomic_inline_level()
+            || fragment
                 .base
                 .flags
                 .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER)
@@ -186,9 +189,9 @@ impl StackingContextParentInfo {
         // the perspective gets baked into the spatial node hierarchy.
         let perspective_node = perspective_node.or_else(|| {
             self.perspective_node.filter(|_| {
-                fragment.base.is_anonymous() ||
-                    (participates_in_a_3d_rendering_context &&
-                        !style.has_effective_transform(fragment.base.flags))
+                fragment.base.is_anonymous()
+                    || (participates_in_a_3d_rendering_context
+                        && !style.has_effective_transform(fragment.base.flags))
             })
         });
 
@@ -219,6 +222,15 @@ pub(crate) struct StackingContextTree {
     /// for things like `overflow`. More clips may be created later during WebRender
     /// display list construction, but they are never added here.
     pub clip_store: StackingContextTreeClipStore,
+
+    /// LucinaNet: the elements whose animations run through property bindings, as decided
+    /// when this tree was built.
+    #[ignore_malloc_size_of = "small, rebuilt with the tree"]
+    pub(crate) compositor_animated: FxHashMap<AnimationSetKey, CompositorAnimated>,
+
+    /// LucinaNet: the bound elements of this tree, to update their values without a new tree.
+    #[ignore_malloc_size_of = "small, rebuilt with the tree"]
+    pub(crate) animated_bindings: Vec<AnimatedBinding>,
 }
 
 impl StackingContextTree {
@@ -230,6 +242,7 @@ impl StackingContextTree {
         pipeline_id: wr::PipelineId,
         first_reflow: bool,
         debug: &DiagnosticsLogging,
+        compositor_animated: FxHashMap<AnimationSetKey, CompositorAnimated>,
     ) -> Self {
         let scrollable_overflow = fragment_tree.scrollable_overflow();
         let scroll_area = scrollable_overflow.union(&fragment_tree.initial_containing_block);
@@ -285,6 +298,8 @@ impl StackingContextTree {
             root_stacking_context: StackingContext::root(root_scroll_node_id),
             paint_info,
             clip_store: Default::default(),
+            compositor_animated,
+            animated_bindings: Vec::new(),
         };
 
         let mut root_stacking_context = StackingContext::root(root_scroll_node_id);
@@ -317,6 +332,7 @@ impl StackingContextTree {
         transform_style: wr::TransformStyle,
         transform: LayoutTransform,
         kind: wr::ReferenceFrameKind,
+        animation_binding: Option<u64>,
     ) -> ScrollTreeNodeId {
         self.paint_info.scroll_tree.add_scroll_tree_node(
             Some(parent_scroll_node_id),
@@ -326,6 +342,7 @@ impl StackingContextTree {
                 transform_style,
                 transform: transform.into(),
                 kind,
+                animation_binding,
             }),
         )
     }
@@ -405,8 +422,8 @@ impl StackingContextTree {
             .cumulative_content_box_rect(
                 CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
             )
-            .origin -
-            reference_frame_origin.cast_unit();
+            .origin
+            - reference_frame_origin.cast_unit();
 
         // Use that to find the offset from the fragment origin.
         Some(transformed_point - fragment_origin)
@@ -505,6 +522,9 @@ pub struct StackingContext {
     /// Whether or not this [`StackingContext`] participates in a 3D rendering context.
     /// See <https://www.w3.org/TR/css-transforms-2/#3d-rendering-contexts>
     pub(crate) participates_in_a_3d_rendering_context: bool,
+
+    /// LucinaNet: the property binding this stacking context's opacity is animated through.
+    pub(crate) compositor_opacity_binding: Option<u64>,
 }
 
 impl StackingContext {
@@ -521,6 +541,7 @@ impl StackingContext {
             container_timing_roots: None,
             reference_frame_info: None,
             participates_in_a_3d_rendering_context: false,
+            compositor_opacity_binding: None,
         }
     }
 
@@ -551,6 +572,7 @@ impl StackingContext {
             reference_frame_info,
             participates_in_a_3d_rendering_context: parent_info
                 .participates_in_a_3d_rendering_context,
+            compositor_opacity_binding: None,
         }
     }
 
@@ -719,10 +741,32 @@ impl BoxFragment {
         parent_stacking_context: &mut StackingContext,
         parent_info: &StackingContextParentInfo,
     ) {
+        // LucinaNet: an element whose animations run through bindings gets them here, and keeps
+        // its reference frame and stacking context while a keyframe makes it invisible.
+        let compositor = self.base.tag.as_ref().and_then(|tag| {
+            let key = AnimationSetKey::new(tag.node, tag.pseudo_element_chain.primary);
+            let which = *stacking_context_tree.compositor_animated.get(&key)?;
+            Some((key, which))
+        });
         let reference_frame_data =
             match self.transform_reference_frame_data_if_necessary(&containing_block.rect) {
                 Some(reference_frame_data) => reference_frame_data,
                 None => {
+                    let opacity_binding = compositor
+                        .as_ref()
+                        .and_then(|(key, which)| which.opacity.then(|| binding_id(key, true)));
+                    if let (Some((key, _)), Some(_)) = (compositor.as_ref(), opacity_binding) {
+                        stacking_context_tree
+                            .animated_bindings
+                            .push(AnimatedBinding {
+                                key: key.clone(),
+                                fragment: self.clone(),
+                                containing_block_rect: containing_block.rect,
+                                style: self.style().clone(),
+                                transform: None,
+                                opacity: opacity_binding,
+                            });
+                    }
                     return self.build_stacking_context_tree_maybe_creating_stacking_context(
                         stacking_context_tree,
                         containing_block,
@@ -730,16 +774,39 @@ impl BoxFragment {
                         parent_stacking_context,
                         None, /* reference_frame_info */
                         parent_info,
+                        opacity_binding,
                     );
                 },
             };
 
+        let transform_binding = compositor
+            .as_ref()
+            .and_then(|(key, which)| which.transform.then(|| binding_id(key, false)));
+        let opacity_binding = compositor
+            .as_ref()
+            .and_then(|(key, which)| which.opacity.then(|| binding_id(key, true)));
+
         // <https://drafts.csswg.org/css-transforms/#transform-function-lists>
         // > If a transform function causes the current transformation matrix of an object
         // > to be non-invertible, the object and its content do not get displayed.
-        if !reference_frame_data.transform.is_invertible() {
+        // A bound transform is left to WebRender, which does not draw it either.
+        if transform_binding.is_none() && !reference_frame_data.transform.is_invertible() {
             self.clear_stacking_context_tree_traversal_data_recursively();
             return;
+        }
+        if let Some((key, _)) = compositor.as_ref()
+            && (transform_binding.is_some() || opacity_binding.is_some())
+        {
+            stacking_context_tree
+                .animated_bindings
+                .push(AnimatedBinding {
+                    key: key.clone(),
+                    fragment: self.clone(),
+                    containing_block_rect: containing_block.rect,
+                    style: self.style().clone(),
+                    transform: transform_binding,
+                    opacity: opacity_binding,
+                });
         }
 
         let style = self.style();
@@ -758,6 +825,7 @@ impl BoxFragment {
             style.used_transform_style(self.base.flags).to_webrender(),
             reference_frame_data.transform,
             reference_frame_data.kind,
+            transform_binding,
         );
 
         // WebRender reference frames establish a new coordinate system at their
@@ -794,6 +862,7 @@ impl BoxFragment {
             parent_stacking_context,
             Some(reference_frame_info),
             parent_info,
+            opacity_binding,
         );
     }
 
@@ -805,10 +874,15 @@ impl BoxFragment {
         parent_stacking_context: &mut StackingContext,
         reference_frame_info: Option<StackingContextReferenceFrameInfo>,
         parent_info: &StackingContextParentInfo,
+        opacity_binding: Option<u64>,
     ) {
         let with_style = &self.with_style();
         let style = with_style.style();
-        let Some(stacking_context_type) = self.stacking_context_type() else {
+        let stacking_context_type = self.stacking_context_type().or(
+            // A bound opacity needs a WebRender stacking context to apply to, also at 1.
+            opacity_binding.map(|_| StackingContextType::StackingContext),
+        );
+        let Some(stacking_context_type) = stacking_context_type else {
             with_style.build_stacking_context_tree_for_children(
                 stacking_context_tree,
                 containing_block,
@@ -874,6 +948,7 @@ impl BoxFragment {
             reference_frame_info,
             parent_info,
         );
+        child_stacking_context.compositor_opacity_binding = opacity_binding;
         with_style.build_stacking_context_tree_for_children(
             stacking_context_tree,
             containing_block,
@@ -1018,8 +1093,8 @@ impl BoxFragmentWithStyle<'_> {
             .cumulative_border_box_rect(
                 CumulativeContentRectCalculation::AlreadyDoneWithStackingContextTree,
             )
-            .origin -
-            border_rect.origin.to_vector();
+            .origin
+            - border_rect.origin.to_vector();
         let scrolling_relative_to = if established_scroll_frame {
             Some(
                 stacking_context_tree
@@ -1039,6 +1114,7 @@ impl BoxFragmentWithStyle<'_> {
             wr::ReferenceFrameKind::Perspective {
                 scrolling_relative_to,
             },
+            None,
         ))
     }
 
@@ -1255,10 +1331,10 @@ impl BoxFragment {
             return None;
         }
 
-        if offsets.top.is_auto() &&
-            offsets.right.is_auto() &&
-            offsets.bottom.is_auto() &&
-            offsets.left.is_auto()
+        if offsets.top.is_auto()
+            && offsets.right.is_auto()
+            && offsets.bottom.is_auto()
+            && offsets.left.is_auto()
         {
             return None;
         }
@@ -1377,6 +1453,17 @@ impl BoxFragment {
 
     /// Optionally returns the data for building a transform reference frame, without yet
     /// building it.
+    /// LucinaNet: the transform an animation tick gives this fragment's bound reference frame.
+    pub(crate) fn animated_transform(
+        &self,
+        containing_block_rect: &PhysicalRect<Au>,
+    ) -> Option<LayoutTransform> {
+        Some(
+            self.transform_reference_frame_data_if_necessary(containing_block_rect)?
+                .transform,
+        )
+    }
+
     fn transform_reference_frame_data_if_necessary(
         &self,
         containing_block_rect: &PhysicalRect<Au>,

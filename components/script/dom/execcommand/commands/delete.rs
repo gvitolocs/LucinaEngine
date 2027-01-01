@@ -123,9 +123,9 @@ pub(crate) fn execute_delete_command(
             node.children_unrooted(cx.no_gc())
                 .nth(offset as usize - 1)
                 .is_some_and(|child| {
-                    child.is::<HTMLBRElement>() ||
-                        child.is::<HTMLHRElement>() ||
-                        child.is::<HTMLImageElement>()
+                    child.is::<HTMLBRElement>()
+                        || child.is::<HTMLHRElement>()
+                        || child.is::<HTMLImageElement>()
                 }))
     {
         // Step 5.1. Call collapse(node, offset) on the context object's selection.
@@ -156,8 +156,8 @@ pub(crate) fn execute_delete_command(
     ) && node
         .GetParentNode()
         .and_then(|parent| parent.children_unrooted(cx.no_gc()).next())
-        .is_some_and(|first| **first == *node) &&
-        offset == 0
+        .is_some_and(|first| **first == *node)
+        && offset == 0
     {
         // Step 7.1. Let items be a list of all lis that are ancestors of node.
         let items = node
@@ -177,8 +177,8 @@ pub(crate) fn execute_delete_command(
         // any of its ancestors in the same editing host,
         // set the tag name of node to the default single-line container name
         // and let node be the result.
-        if node_matches_local_name!(node, local_name!("dd") | local_name!("dt")) &&
-            node.is_no_allowed_child_in_same_editing_host(cx.no_gc())
+        if node_matches_local_name!(node, local_name!("dd") | local_name!("dt"))
+            && node.is_no_allowed_child_in_same_editing_host(cx.no_gc())
         {
             node = node
                 .downcast::<Element>()
@@ -246,8 +246,8 @@ pub(crate) fn execute_delete_command(
     }
 
     // Step 12. If start node has a child with index start offset − 1, and that child is a table:
-    if start_offset > 0 &&
-        start_node
+    if start_offset > 0
+        && start_node
             .children_unrooted(cx.no_gc())
             .nth((start_offset - 1) as usize)
             .is_some_and(|child| child.is::<HTMLTableElement>())

@@ -65,7 +65,7 @@ use crate::dom::workerglobalscope::{
 };
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopReceiver, ScriptEventLoopSender};
 use crate::runtime::script_runtime::ScriptThreadEventCategory::WorkerEvent;
-use crate::runtime::script_runtime::{IntroductionType, Runtime};
+use crate::runtime::script_runtime::{IntroductionType, Runtime, SCRIPT_THREAD_STACK_SIZE};
 use crate::scripting::script_module::fetch_a_module_script_graph;
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
 use crate::tasks::task_source::TaskSourceName;
@@ -403,6 +403,7 @@ impl SharedWorkerGlobalScope {
 
         thread::Builder::new()
             .name(format!("SWW:{}", worker_url.debug_compact()))
+            .stack_size(SCRIPT_THREAD_STACK_SIZE)
             .spawn(move || {
                 // Step 4. Let agent be the result of obtaining a dedicated/shared worker agent
                 // given outside settings and is shared. Run the rest of these steps in that

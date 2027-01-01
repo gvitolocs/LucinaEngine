@@ -1,5 +1,5 @@
 [package]
-name = "servo-script"
+name = "lucina-script"
 build = "build.rs"
 version.workspace = true
 authors.workspace = true
@@ -34,6 +34,8 @@ profilemozjs = ['js/profilemozjs']
 testbinding = ["script_bindings/testbinding"]
 tracing = ["dep:tracing", "script_bindings/tracing"]
 
+# Lucinet: the JS engine is Brimstone; the script thread gives back retained parse trees at idle.
+brimstone = ["dep:mozjs_sys"]
 # Enable SubtleCrypto.
 subtlecrypto = ["script_webcrypto/subtlecrypto"]
 webgl_backtrace = ["servo-canvas-traits/webgl_backtrace"]
@@ -59,6 +61,7 @@ accesskit = { workspace = true }
 app_units = { workspace = true }
 arrayvec = { workspace = true }
 atomic_refcell = { workspace = true }
+background_hang_monitor_api = { workspace = true }
 backtrace = { workspace = true }
 base64 = { workspace = true }
 bitflags = { workspace = true }
@@ -93,6 +96,8 @@ indexmap = { workspace = true }
 ipc-channel = { workspace = true }
 itertools = { workspace = true }
 js = { workspace = true }
+# Lucinet: the Rust engine (Brimstone) behind the mozjs API, for its idle parse-tree trim (feature brimstone only).
+mozjs_sys = { version = "=153.6.0-1", optional = true, default-features = false }
 jstraceable_derive = { workspace = true }
 keyboard-types = { workspace = true }
 layout_api = { workspace = true }
@@ -127,7 +132,6 @@ script_traits = { workspace = true }
 selectors = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["preserve_order"] }
-servo-background-hang-monitor-api = { workspace = true }
 servo-base = { workspace = true }
 servo-bluetooth-traits = { workspace = true, optional = true }
 servo-canvas-traits = { workspace = true }

@@ -210,10 +210,10 @@ impl VirtualMethods for HTMLObjectElement {
 
     fn parse_plain_attribute(&self, name: &LocalName, value: DOMString) -> AttrValue {
         match *name {
-            local_name!("width") |
-            local_name!("height") |
-            local_name!("hspace") |
-            local_name!("vspace") => AttrValue::from_dimension(value.into()),
+            local_name!("width")
+            | local_name!("height")
+            | local_name!("hspace")
+            | local_name!("vspace") => AttrValue::from_dimension(value.into()),
             _ => self
                 .super_type()
                 .unwrap()
@@ -223,10 +223,10 @@ impl VirtualMethods for HTMLObjectElement {
 
     fn attribute_affects_presentational_hints(&self, attr: AttrRef<'_>) -> bool {
         match attr.local_name() {
-            &local_name!("width") |
-            &local_name!("height") |
-            &local_name!("hspace") |
-            &local_name!("vspace") => true,
+            &local_name!("width")
+            | &local_name!("height")
+            | &local_name!("hspace")
+            | &local_name!("vspace") => true,
             _ => self
                 .super_type()
                 .unwrap()

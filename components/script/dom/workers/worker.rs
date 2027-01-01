@@ -7,6 +7,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
 
 use crossbeam_channel::{Sender, unbounded};
 #[cfg(feature = "devtools")]
@@ -37,7 +38,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::bindings::structuredclone;
 use crate::dom::bindings::trace::CustomTraceable;
 use crate::dom::dedicatedworkerglobalscope::{
-    DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
+    DedicatedWorkerControlMsg, DedicatedWorkerGlobalScope, DedicatedWorkerScriptMsg,
 };
 use crate::dom::eventtarget::EventTarget;
 use crate::dom::globalscope::GlobalScope;
@@ -52,6 +53,39 @@ use crate::tasks::task::TaskOnce;
 use crate::url::ensure_blob_referenced_by_url_is_kept_alive;
 
 pub(crate) type TrustedWorkerAddress = Trusted<Worker>;
+
+/// LN-C183: Close a dedicated worker that the constructor spawned but never tracked.
+///
+/// Failing between spawning the worker thread and [`GlobalScope::track_worker`] would otherwise
+/// leak that thread, and leave its child `Runtime` alive underneath the parent `Runtime`, which
+/// panics with "This runtime still has live children." when the parent is dropped.
+struct UntrackedWorker {
+    closing: Arc<AtomicBool>,
+    control_sender: Sender<DedicatedWorkerControlMsg>,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for UntrackedWorker {
+    fn drop(&mut self) {
+        // Once the handle has been handed to `GlobalScope::track_worker`, the worker is owned by
+        // the global scope and this guard has nothing left to close.
+        let Some(join_handle) = self.join_handle.take() else {
+            return;
+        };
+
+        self.closing.store(true, Ordering::SeqCst);
+        if self
+            .control_sender
+            .send(DedicatedWorkerControlMsg::Exit)
+            .is_err()
+        {
+            warn!("Couldn't send an exit message to an untracked dedicated worker.");
+        }
+        if join_handle.join().is_err() {
+            warn!("Failed to join on an untracked dedicated worker thread.");
+        }
+    }
+}
 
 /// <https://html.spec.whatwg.org/multipage/#worker>
 #[dom_struct]
@@ -295,11 +329,23 @@ impl WorkerMethods<crate::DomTypeHolder> for Worker {
             global.font_context(),
         );
 
+        // LN-C183: guard the spawned worker until it is tracked, so that a failure below cannot
+        // leak its thread or its child `Runtime`.
+        let mut untracked_worker = UntrackedWorker {
+            closing: closing.clone(),
+            control_sender: control_sender.clone(),
+            join_handle: Some(join_handle),
+        };
+
         let context = context_receiver
             .recv()
             .expect("Couldn't receive a context for worker.");
 
         worker.set_context_for_interrupt(context.clone());
+        let join_handle = untracked_worker
+            .join_handle
+            .take()
+            .expect("The spawned worker's join handle must still be untracked.");
         global.track_worker(
             closing,
             animation_frame_provider_supported,

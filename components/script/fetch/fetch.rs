@@ -18,8 +18,8 @@ use js::rust::HandleValue;
 use net_traits::blob_url_store::UrlWithBlobClaim;
 use net_traits::fetch::fetch_controller::FetchController;
 use net_traits::request::{
-    CorsSettings, CredentialsMode, Destination, Referrer, Request as NetTraitsRequest,
-    RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
+    CorsSettings, CredentialsMode, Destination, InternalRequest, Referrer,
+    Request as NetTraitsRequest, RequestBuilder, RequestId, RequestMode, ServiceWorkersMode,
 };
 use net_traits::{
     CoreResourceMsg, CoreResourceThread, ExposedMetadata, FetchChannels, FetchMetadata,
@@ -312,8 +312,8 @@ fn abort_fetch_call(
     // Step 1. Reject promise with error.
     promise.reject(cx, abort_reason);
     // Step 2. If request’s body is non-null and is readable, then cancel request’s body with error.
-    if let Some(body) = request.body() &&
-        body.is_readable()
+    if let Some(body) = request.body()
+        && body.is_readable()
     {
         body.cancel(cx, global, abort_reason);
     }
@@ -323,8 +323,8 @@ fn abort_fetch_call(
         return;
     };
     // Step 5. If response’s body is non-null and is readable, then error response’s body with error.
-    if let Some(body) = response.body() &&
-        body.is_readable()
+    if let Some(body) = response.body()
+        && body.is_readable()
     {
         body.error(cx, abort_reason);
     }
@@ -502,8 +502,14 @@ pub(crate) fn FetchLater(
     if signal.aborted() {
         rooted!(&in(cx) let mut abort_reason = UndefinedValue());
         signal.Reason(abort_reason.handle_mut());
-        assert!(!JS_IsExceptionPending(cx));
-        JS_SetPendingException(cx, abort_reason.handle(), ExceptionStackBehavior::Capture);
+        // LucinaNet: an exception can already be pending here, which the assert used to turn into a
+        // crash of the whole browser. Whatever left it behind, it is the more specific failure of
+        // the two, and overwriting it would hide it, so keep it and just report the JS failure. Same
+        // guard as `dom::stream::transformstreamdefaultcontroller` and
+        // `script_bindings::proxyhandler::report_cross_origin_denial`.
+        if !JS_IsExceptionPending(cx) {
+            JS_SetPendingException(cx, abort_reason.handle(), ExceptionStackBehavior::Capture);
+        }
         return Err(Error::JSFailed);
     }
     // Step 3. Let request be requestObject’s request.
@@ -897,8 +903,8 @@ pub(crate) fn load_whole_resource(
                 }
                 return Ok((metadata, buf, muted_errors));
             },
-            FetchResponseMsg::ProcessResponse(_, Err(e)) |
-            FetchResponseMsg::ProcessResponseEOF(_, Err(e), _) => return Err(e),
+            FetchResponseMsg::ProcessResponse(_, Err(e))
+            | FetchResponseMsg::ProcessResponseEOF(_, Err(e), _) => return Err(e),
             FetchResponseMsg::ProcessCspViolations(_, violations) => {
                 csp_violations_processor.process_csp_violations(cx, violations);
             },
@@ -915,8 +921,25 @@ pub(crate) trait RequestWithGlobalScope {
 
 impl RequestWithGlobalScope for RequestBuilder {
     fn with_global_scope(self, global: &GlobalScope) -> Self {
+        // An internal request is one the engine made for itself. Only a document the engine wrote
+        // itself - a certificate error page - may make one, and only to an internal address, so that
+        // web content in any mode, in any frame or worker, reaches `chrome:allowcert` as ordinary web
+        // content and is refused there.
+        let internal = global
+            .downcast::<Window>()
+            .is_some_and(|window| window.Document().is_internal_document())
+            && self.url.scheme() == "chrome";
+        // The flag is only raised, never lowered: a chain that already said the engine made this
+        // request keeps saying so, because a request that stops being internal is put under the
+        // content policy of the page it is on, and an engine-made image load has none of its own.
+        let already_internal = matches!(self.is_internal_request, InternalRequest::Yes);
         self.client(global.request_client(None))
             .pipeline_id(Some(global.pipeline_id()))
+            .is_internal_request(if internal || already_internal {
+                InternalRequest::Yes
+            } else {
+                InternalRequest::No
+            })
     }
 }
 

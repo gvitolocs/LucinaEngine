@@ -33,6 +33,9 @@ impl ServoTest {
     where
         F: FnOnce(ServoBuilder) -> ServoBuilder,
     {
+        // This fork builds rustls without a default crypto provider (no aws-lc); install the
+        // one LucinaNet installs, once per process.
+        let _ = rustls_graviola::default_provider().install_default();
         let rendering_context = Rc::new(
             SoftwareRenderingContext::new(PhysicalSize {
                 width: 500,

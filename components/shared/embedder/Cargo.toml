@@ -1,5 +1,5 @@
 [package]
-name = "servo-embedder-traits"
+name = "lucina-embedder-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

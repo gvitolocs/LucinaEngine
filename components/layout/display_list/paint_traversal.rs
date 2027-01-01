@@ -11,7 +11,7 @@ use style::values::computed::TextDecorationLine;
 
 use crate::display_list::{
     ClipId, ContainerTimingRootChain, ContainerTimingRoots, FragmentTextDecoration,
-    StackingContext, StackingContextFragments, resolve_underline_offset,
+    StackingContext, StackingContextFragments, ToWebRender, background, resolve_underline_offset,
 };
 use crate::fragment_tree::{
     BoxFragment, BoxFragmentWithStyle, Fragment, FragmentFlags, IFrameFragment, ImageFragment,
@@ -65,8 +65,8 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
         let root_fragment = root_fragment
             .as_ref()
             .map(|root_fragment| root_fragment.with_style());
-        if let Some(root_fragment) = &root_fragment &&
-            !root_fragment.is_inline_box()
+        if let Some(root_fragment) = &root_fragment
+            && !root_fragment.is_inline_box()
         {
             self.handle_box(&state, root_fragment);
         }
@@ -296,10 +296,10 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     }
                 }
             },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(..) |
-            Fragment::Text(..) |
-            Fragment::Image(..) |
-            Fragment::IFrame(..) => {},
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(..)
+            | Fragment::Text(..)
+            | Fragment::Image(..)
+            | Fragment::IFrame(..) => {},
         }
 
         saw_inline_level_or_replaced
@@ -390,11 +390,11 @@ impl<'a, Handler: PaintTraversalHandler> PaintTraversal<'a, Handler> {
                     }
                 }
             },
-            Fragment::AbsoluteOrFixedPositionedPlaceholder(_) |
-            Fragment::Float(..) |
-            Fragment::IFrame(_) |
-            Fragment::Image(_) |
-            Fragment::Text(..) => {},
+            Fragment::AbsoluteOrFixedPositionedPlaceholder(_)
+            | Fragment::Float(..)
+            | Fragment::IFrame(_)
+            | Fragment::Image(_)
+            | Fragment::Text(..) => {},
         }
     }
 
@@ -587,6 +587,10 @@ pub(crate) struct TraversalState {
     /// Note that this does not include the box currently being visited, see
     /// [`Self::container_timing_roots_including`].
     pub container_timing_roots: ContainerTimingRoots,
+    /// The `background-clip: text` background of the nearest box that has one, sampled into the
+    /// glyphs of the text painted with this state instead of being painted as a box. Cleared when
+    /// entering a stacking context, because a background only clips to the text of its own one.
+    pub text_background_clip: Option<Rc<background::TextBackgroundClip>>,
 }
 
 impl Default for TraversalState {
@@ -599,6 +603,7 @@ impl Default for TraversalState {
             accumulated_opacity: 1.0,
             containing_element_tag: Default::default(),
             container_timing_roots: Default::default(),
+            text_background_clip: Default::default(),
         }
     }
 }
@@ -616,10 +621,11 @@ impl TraversalState {
         //
         // Also do not propagate text decorations to floats or replaced content.
         let mut propagated_text_decorations = self.text_decorations.clone();
-        if box_fragment.is_atomic_inline_level() ||
-            box_fragment.base.flags.contains(
-                FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED,
-            )
+        if box_fragment.is_atomic_inline_level()
+            || box_fragment
+                .base
+                .flags
+                .contains(FragmentFlags::IS_OUTSIDE_LIST_ITEM_MARKER | FragmentFlags::IS_REPLACED)
         {
             propagated_text_decorations = Default::default();
         }
@@ -656,14 +662,25 @@ impl TraversalState {
             // so use its tag:
             // - Non-inline box
             // - Style establishes a containing block
-            containing_element_tag: if !box_fragment.is_inline_box() ||
-                style.establishes_containing_block_for_absolute_descendants(
-                    box_fragment.base.flags,
-                ) {
+            containing_element_tag: if !box_fragment.is_inline_box()
+                || style
+                    .establishes_containing_block_for_absolute_descendants(box_fragment.base.flags)
+            {
                 box_fragment.base.tag.or(self.containing_element_tag)
             } else {
                 self.containing_element_tag
             },
+            // This box's own `background-clip: text` background applies to its text, and to the
+            // text of descendants which do not have one of their own.
+            text_background_clip: background::text_background_clip(
+                style,
+                box_fragment
+                    .border_rect()
+                    .translate(self.origin.to_vector())
+                    .to_webrender(),
+            )
+            .map(Rc::new)
+            .or_else(|| self.text_background_clip.clone()),
         }
     }
 
@@ -680,6 +697,7 @@ impl TraversalState {
         Self {
             text_decorations: Default::default(),
             container_timing_roots: self.container_timing_roots.clone(),
+            text_background_clip: self.text_background_clip.clone(),
             ..*self
         }
     }
@@ -693,10 +711,11 @@ impl TraversalState {
             spatial_id: self.spatial_id,
             clip_id: self.clip_id,
             text_decorations: self.text_decorations.clone(),
-            accumulated_opacity: self.accumulated_opacity *
-                positioning_fragment.style.borrow().slow_clone_opacity(),
+            accumulated_opacity: self.accumulated_opacity
+                * positioning_fragment.style.borrow().slow_clone_opacity(),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: self.container_timing_roots.clone(),
+            text_background_clip: self.text_background_clip.clone(),
         }
     }
 
@@ -706,12 +725,18 @@ impl TraversalState {
             spatial_id: stacking_context.scroll_tree_node_id,
             clip_id: stacking_context.clip_id,
             text_decorations: stacking_context.text_decorations.clone(),
-            accumulated_opacity: self.accumulated_opacity *
-                stacking_context
+            accumulated_opacity: self.accumulated_opacity
+                * stacking_context
                     .fragment()
                     .map_or(1.0, |fragment| fragment.style().slow_clone_opacity()),
             containing_element_tag: self.containing_element_tag,
             container_timing_roots: stacking_context.container_timing_roots.clone(),
+            // > If the element has background-clip: text, the background is painted within the
+            // > text of the element and its descendants, as if it was all rendered into a single
+            // > mask.
+            // A descendant which starts a new stacking context is painted on its own, so its text
+            // does not receive the enclosing background.
+            text_background_clip: None,
         }
     }
 }

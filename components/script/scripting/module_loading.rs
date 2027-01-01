@@ -15,6 +15,7 @@ use js::jsapi::{
     JSObject, JSScript, ModuleType, SetFunctionNativeReserved,
 };
 use js::jsval::{JSVal, ObjectValue, PrivateValue, UndefinedValue};
+use js::panic::wrap_panic;
 use js::realm::CurrentRealm;
 use js::rust::Handle;
 use js::rust::wrappers2::{
@@ -97,36 +98,45 @@ unsafe extern "C" fn on_load_requested_modules_resolved(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let cx = &mut realm;
+    // LucinaNet (LN-C051): Servo's `extern "C"` fulfillment handler for the loading promise: it
+    // unwraps, takes borrowed state and links the record. Caught here, `false` is the failure the
+    // engine expects from a native, and the payload waits for the event loop's resume point.
+    let mut result = false;
+    wrap_panic(&mut || {
+        result = (|| {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut realm = CurrentRealm::assert(&mut cx);
+            let cx = &mut realm;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
+            let args = unsafe { CallArgs::from_vp(vp, argc) };
 
-    let state = take_state_from_reserved_slot(cx, &args);
+            let state = take_state_from_reserved_slot(cx, &args);
 
-    let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
-    let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
+            let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
+            let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
 
-    let record = module_script.record().unwrap();
+            let record = module_script.record().unwrap();
 
-    // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
-    // Step 6. Upon fulfillment of loadingPromise, run the following steps:
+            // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
+            // Step 6. Upon fulfillment of loadingPromise, run the following steps:
 
-    // Step 6.1. Perform record.Link().
-    let link = unsafe { ModuleLink(cx, record.handle()) };
+            // Step 6.1. Perform record.Link().
+            let link = unsafe { ModuleLink(cx, record.handle()) };
 
-    // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
-    if !link {
-        let exception = RethrowError::from_pending_exception(cx);
-        module_script.set_rethrow_error(exception.handle());
-    }
+            // If this throws an exception, catch it, and set moduleScript's error to rethrow to that exception.
+            if !link {
+                let exception = RethrowError::from_pending_exception(cx);
+                module_script.set_rethrow_error(exception.handle());
+            }
 
-    // Step 6.2. Run onComplete given moduleScript.
-    on_complete(cx, Some(module_script));
+            // Step 6.2. Run onComplete given moduleScript.
+            on_complete(cx, Some(module_script));
 
-    true
+            true
+        })()
+    });
+    result
 }
 
 unsafe extern "C" fn on_load_requested_modules_rejected(
@@ -134,34 +144,42 @@ unsafe extern "C" fn on_load_requested_modules_rejected(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let cx = &mut realm;
+    // LucinaNet (LN-C051): the rejection handler of the same pair; see
+    // on_load_requested_modules_resolved.
+    let mut result = false;
+    wrap_panic(&mut || {
+        result = (|| {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut realm = CurrentRealm::assert(&mut cx);
+            let cx = &mut realm;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
+            let args = unsafe { CallArgs::from_vp(vp, argc) };
 
-    let state = take_state_from_reserved_slot(cx, &args);
+            let state = take_state_from_reserved_slot(cx, &args);
 
-    let error = unsafe { Handle::from_raw(args.get(0)) };
+            let error = unsafe { Handle::from_raw(args.get(0)) };
 
-    let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
-    let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
+            let on_complete = state.on_complete.safe_borrow_mut(cx).take().unwrap();
+            let module_script = state.module_script.safe_borrow_mut(cx).take().unwrap();
 
-    // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
-    // Step 7. Upon rejection of loadingPromise, run the following steps:
+            // https://html.spec.whatwg.org/multipage/#fetch-the-descendants-of-and-link-a-module-script
+            // Step 7. Upon rejection of loadingPromise, run the following steps:
 
-    // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
-    // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
-    if !error.is_undefined() {
-        module_script.set_rethrow_error(error);
-        on_complete(cx, Some(module_script));
-    } else {
-        // Step 7.2. Otherwise, run onComplete given null.
-        on_complete(cx, None);
-    }
+            // Step 7.1. If state.[[ErrorToRethrow]] is not null, set moduleScript's error to rethrow to
+            // state.[[ErrorToRethrow]] and run onComplete given moduleScript.
+            if !error.is_undefined() {
+                module_script.set_rethrow_error(error);
+                on_complete(cx, Some(module_script));
+            } else {
+                // Step 7.2. Otherwise, run onComplete given null.
+                on_complete(cx, None);
+            }
 
-    true
+            true
+        })()
+    });
+    result
 }
 
 struct ImportRequest {
@@ -215,12 +233,13 @@ pub(crate) fn load_requested_modules(
         );
 
         rooted!(&in(cx) let mut promise_obj = ptr::null_mut::<JSObject>());
-        assert!(LoadRequestedModules1(
-            cx,
-            module,
-            host_defined.handle(),
-            promise_obj.handle_mut(),
-        ));
+        // LucinaNet (LN-C051): a poisoned or terminated engine refuses the load and answers false
+        // with no promise to attach the reactions to. Asserting here would be a second panic on
+        // top of the one the wrap is already reporting; the `LoadState` box stays with the
+        // host-defined value it was put in, and the caller's resume point ends this thread.
+        if !LoadRequestedModules1(cx, module, host_defined.handle(), promise_obj.handle_mut()) {
+            return;
+        }
 
         AddPromiseReactions(
             cx,
@@ -250,9 +269,14 @@ fn finish_loading_imported_module(
         return continue_dynamic_import(cx, promise, ModuleObject::new(module_record));
     }
 
-    assert!(unsafe {
+    // LucinaNet (LN-C051): refused, so this finished-loading step did not run. The caller is the
+    // module loading reaction, whose own failure answer is the import never resolving; asserting
+    // here would be a second panic on a thread that is already ending.
+    if !unsafe {
         FinishLoadingImportedModule(cx, referrer, module_request, payload, module_record, true)
-    });
+    } {
+        return;
+    }
 }
 
 /// <https://tc39.es/ecma262/#sec-ContinueDynamicImport>
@@ -314,7 +338,14 @@ fn continue_dynamic_import(realm: &mut CurrentRealm, promise: RootedPromise, mod
             rooted!(&in(cx) let mut rval = UndefinedValue());
 
             // c. Let evaluatePromise be module.Evaluate().
-            assert!(unsafe { ModuleEvaluate(cx, module.handle(), rval.handle_mut()) });
+            // LucinaNet (LN-C051): with the engine edge wrap a poisoned or terminated evaluation
+            // returns false and leaves `rval` untouched. The `assert!` that used to sit here made
+            // that a panic inside the `extern "C"` callback driving this task: the process abort
+            // the wrap exists to prevent. This is the rejection branch `rval` below leads to.
+            if !unsafe { ModuleEvaluate(cx, module.handle(), rval.handle_mut()) } {
+                let error = RethrowError::from_pending_exception(cx);
+                return inner_promise.reject(cx, error.handle());
+            }
 
             if !rval.is_object() {
                 let error = RethrowError::from_pending_exception(cx);

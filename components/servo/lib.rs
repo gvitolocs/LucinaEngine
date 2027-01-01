@@ -50,7 +50,9 @@ mod geolocation_delegate;
     not(any(target_os = "android", target_env = "ohos"))
 ))]
 mod gstreamer_plugins;
+mod find_scroll;
 mod javascript_evaluator;
+mod page_text;
 mod network_manager;
 mod proxies;
 mod responders;
@@ -64,7 +66,7 @@ mod webview_delegate;
 // These are Servo's public exports. Everything (apart from a couple exceptions below)
 // should be exported at the root. See <https://github.com/servo/servo/issues/18475>.
 pub use accesskit;
-pub use embedder_traits::user_contents::UserScript;
+pub use embedder_traits::user_contents::{UserScript, UserStyleSheet};
 pub use embedder_traits::{submit_resource_reader, *};
 pub use image::RgbaImage;
 pub use keyboard_types::{
@@ -73,6 +75,15 @@ pub use keyboard_types::{
 pub use media::{
     GlApi as MediaGlApi, GlContext as MediaGlContext, NativeDisplay as MediaNativeDisplay,
 };
+/// LucinaNet: what an embedder's media backend needs to hand its frames to WebRender as external
+/// images (`VideoFrameData::ExternalYuv`).
+pub mod media_images {
+    pub use media::{EmbedderImageHandlerFactory, set_embedder_image_handler};
+    pub use paint_api::{
+        ExternalImageSource, WebRenderExternalImageApi, WebRenderExternalImageIdManager,
+        WebRenderImageHandlerType,
+    };
+}
 pub use net::image_cache::should_panic_hook_suppress_termination;
 pub use net_traits::CookieSource;
 // This API should probably not be exposed in this way. Instead there should be a fully
@@ -94,6 +105,7 @@ pub use servo_base::id::WebViewId;
 pub use servo_config::opts::{DiagnosticsLogging, DiagnosticsLoggingOption, Opts, OutputOptions};
 pub use servo_config::prefs::{PrefValue, Preferences, UserAgentPlatform};
 pub use servo_config::{opts, pref, prefs};
+pub use servo_constellation_traits::MemoryPressureLevel;
 pub use servo_geometry::{
     DeviceIndependentIntRect, DeviceIndependentPixel, convert_rect_to_css_pixel,
 };
@@ -115,7 +127,7 @@ pub use crate::geolocation_delegate::{GeolocationDelegate, PositionRequest, Posi
 pub use crate::network_manager::{CacheEntry, NetworkManager};
 #[cfg(feature = "multiprocess")]
 pub use crate::servo::run_content_process;
-pub use crate::servo::{Servo, ServoBuilder};
+pub use crate::servo::{Servo, ServoBuilder, set_media_backend};
 pub use crate::servo_delegate::{ServoDelegate, ServoError};
 pub use crate::site_data_manager::{SiteData, SiteDataManager, StorageType};
 pub use crate::user_content_manager::UserContentManager;

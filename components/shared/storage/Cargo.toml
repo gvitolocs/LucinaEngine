@@ -1,5 +1,5 @@
 [package]
-name = "servo-storage-traits"
+name = "lucina-storage-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

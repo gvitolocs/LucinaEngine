@@ -1,5 +1,5 @@
 [package]
-name = "servo-svg"
+name = "lucina-svg"
 version.workspace = true
 authors.workspace = true
 repository.workspace = true

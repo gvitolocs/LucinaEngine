@@ -17,6 +17,7 @@ use fonts::FontContext;
 use js::context::{JSContext, RawJSContext};
 use js::jsapi::JS_AddInterruptCallback;
 use js::jsval::UndefinedValue;
+use js::panic::wrap_panic;
 use js::realm::CurrentRealm;
 use net_traits::CustomResponseMediator;
 use net_traits::blob_url_store::UrlWithBlobClaim;
@@ -66,7 +67,9 @@ use crate::dom::workerglobalscope::{
 use crate::fetch::fetch::{CspViolationsProcessor, load_whole_resource};
 use crate::messaging::{CommonScriptMsg, ScriptEventLoopSender};
 use crate::realms::enter_auto_realm;
-use crate::runtime::script_runtime::{IntroductionType, Runtime, ThreadSafeJSContext};
+use crate::runtime::script_runtime::{
+    IntroductionType, Runtime, SCRIPT_THREAD_STACK_SIZE, ThreadSafeJSContext,
+};
 use crate::scripting::fetching_options::ScriptFetchOptions;
 use crate::scripting::script_execution::{RethrowErrors, ScriptOptions};
 use crate::tasks::task_queue::{QueuedTask, QueuedTaskConversion, TaskQueue};
@@ -344,6 +347,7 @@ impl ServiceWorkerGlobalScope {
         let origin = scope_url.origin();
         thread::Builder::new()
             .name(format!("SW:{}", script_url.debug_compact()))
+            .stack_size(SCRIPT_THREAD_STACK_SIZE)
             .spawn(move || {
                 thread_state::initialize(ThreadState::SCRIPT | ThreadState::IN_WORKER);
                 let runtime = Runtime::new(None);
@@ -499,8 +503,8 @@ impl ServiceWorkerGlobalScope {
                         // until the event loop is destroyed,
                         // which happens after the closing flag is set to true,
                         // or until the worker has run beyond its allocated time.
-                        while !worker_global_scope.is_closing() &&
-                            !service_worker_global_scope.has_timed_out()
+                        while !worker_global_scope.is_closing()
+                            && !service_worker_global_scope.has_timed_out()
                         {
                             run_worker_event_loop(&*service_worker_global_scope, None, cx);
                         }
@@ -604,17 +608,27 @@ impl ServiceWorkerGlobalScope {
 
 #[expect(unsafe_code)]
 unsafe extern "C" fn interrupt_callback(cx: *mut RawJSContext) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
+    // LucinaNet (LN-C051): the service worker's interrupt hook, with an unwrap, an expect and an
+    // assert over the realm and the global (mozjs `CurrentRealm::assert`, JS-R121). Caught here;
+    // `false` is this hook's failure and terminates the script, which is what a poisoned context
+    // calls for.
+    let mut wrap_result = false;
+    wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(std::ptr::NonNull::new(cx).unwrap()) };
+            let mut realm = CurrentRealm::assert(&mut cx);
 
-    let global = GlobalScope::from_current_realm(&mut realm);
-    let worker =
-        DomRoot::downcast::<WorkerGlobalScope>(global).expect("global is not a worker scope");
-    assert!(worker.is::<ServiceWorkerGlobalScope>());
+            let global = GlobalScope::from_current_realm(&mut realm);
+            let worker = DomRoot::downcast::<WorkerGlobalScope>(global)
+                .expect("global is not a worker scope");
+            assert!(worker.is::<ServiceWorkerGlobalScope>());
 
-    // A false response causes the script to terminate
-    !worker.is_closing()
+            // A false response causes the script to terminate
+            !worker.is_closing()
+        })()
+    });
+    wrap_result
 }
 
 impl ServiceWorkerGlobalScopeMethods<crate::DomTypeHolder> for ServiceWorkerGlobalScope {

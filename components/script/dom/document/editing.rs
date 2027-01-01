@@ -28,6 +28,7 @@ use servo_base::generic_channel::GenericCallback;
 use crate::dom::clipboardevent::ClipboardEventType;
 use crate::dom::event::{EventBubbles, EventCancelable};
 use crate::dom::execcommand::execcommands::DocumentExecCommandSupport;
+use crate::dom::execcommand::execute_insert_text_command;
 use crate::dom::inputevent::HitTestResult;
 use crate::dom::selection_range::{RootedSelectionBoundary, SelectionRange};
 use crate::dom::text_control::TextControlElement;
@@ -157,8 +158,8 @@ impl Document {
                     event.mark_as_handled();
                 },
                 ClipboardEventType::Cut => {
-                    if let Some(selection) = editing_context.selection_content(cx) &&
-                        editing_context.cutting_enabled()
+                    if let Some(selection) = editing_context.selection_content(cx)
+                        && editing_context.cutting_enabled(cx)
                     {
                         let canceled = editing_context.fire_cut_beforeinput_event(cx);
                         if canceled {
@@ -192,9 +193,9 @@ impl Document {
                     }
                 },
                 ClipboardEventType::Paste => {
-                    if editing_context.has_selection_or_cursor() &&
-                        editing_context.pasting_enabled() &&
-                        let Some(text_content) = clipboard_event.text_content()
+                    if editing_context.has_selection_or_cursor()
+                        && editing_context.pasting_enabled(cx)
+                        && let Some(text_content) = clipboard_event.text_content()
                     {
                         let canceled =
                             editing_context.fire_paste_beforeinput_event(cx, &text_content);
@@ -395,9 +396,9 @@ impl Document {
         // editing host, since those checks are performed by exec_command_for_command_id either way.
         let (command, argument) = match editing_action {
             // TODO: composition should be supported once editing hosts have selection support
-            EditingAction::MoveCursor(..) |
-            EditingAction::StartComposition |
-            EditingAction::EndComposition(..) => return false,
+            EditingAction::MoveCursor(..)
+            | EditingAction::StartComposition
+            | EditingAction::EndComposition(..) => return false,
             EditingAction::SelectAll | EditingAction::Clipboard(_) => {
                 unreachable!("Should have been handled before this point.")
             },
@@ -557,8 +558,8 @@ impl TryFrom<&Node> for EditingContext {
                 TextControlElementEditingContext::TextArea(DomRoot::from_ref(text_area)),
             ));
         }
-        if let Some(input) = node.downcast::<HTMLInputElement>() &&
-            input.is_textual_or_password()
+        if let Some(input) = node.downcast::<HTMLInputElement>()
+            && input.is_textual_or_password()
         {
             return Ok(EditingContext::TextControl(
                 TextControlElementEditingContext::Input(DomRoot::from_ref(input)),
@@ -644,21 +645,23 @@ impl EditingContext {
         }
     }
 
-    pub(crate) fn cutting_enabled(&self) -> bool {
+    pub(crate) fn cutting_enabled(&self, cx: &mut JSContext) -> bool {
         // `pasting_enabled` ensures that the editable content can be modified, which is necessary
         // for cutting text.
-        self.copying_enabled() && self.pasting_enabled()
+        self.copying_enabled() && self.pasting_enabled(cx)
     }
 
-    pub(crate) fn pasting_enabled(&self) -> bool {
+    pub(crate) fn pasting_enabled(&self, cx: &mut JSContext) -> bool {
         match self {
             EditingContext::TextControl(element) => {
                 !element.text_control_element().read_only_or_disabled()
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
-                false
-            },
+            // Paste applies to an editing host. A document in `designMode` is not an editing host
+            // here, so it gets no paste; a paste applies where the caret actually is inside one.
+            EditingContext::Document(document) => document
+                .selection()
+                .and_then(|selection| selection.active_range(cx))
+                .is_some_and(|range| range.start_container().editing_host_of().is_some()),
         }
     }
 
@@ -669,8 +672,17 @@ impl EditingContext {
                     .text_control_element()
                     .remove_the_contents_of_the_selection(cx);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                let Some(selection) = document.GetSelection(cx) else {
+                    return;
+                };
+                selection.delete_the_selection(
+                    cx,
+                    document,
+                    Default::default(),
+                    Default::default(),
+                    Default::default(),
+                );
             },
         }
     }
@@ -713,8 +725,18 @@ impl EditingContext {
                     .text_control_element()
                     .insert_content(cx, text_content);
             },
-            EditingContext::Document(..) => {
-                // TODO(mrobinson): Add support for integration with contenteditable.
+            EditingContext::Document(document) => {
+                let Some(selection) = document.GetSelection(cx) else {
+                    return;
+                };
+                // The insert-text command is the editing-host aware way to put plain text at the
+                // caret: it does nothing when the active range starts outside an editing host.
+                execute_insert_text_command(
+                    cx,
+                    document,
+                    &selection,
+                    DOMString::from(text_content),
+                );
             },
         }
     }
@@ -990,5 +1012,57 @@ pub(crate) fn editing_action_from_composition_event(event: &CompositionEvent) ->
         CompositionState::Start => EditingAction::StartComposition,
         CompositionState::Update => EditingAction::InsertCompositionText(event.data.to_string()),
         CompositionState::End => EditingAction::EndComposition(event.data.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use keyboard_types::{Code, Location};
+
+    use super::*;
+
+    /// A V key press as the shell delivers it. `CMD_OR_CONTROL` is the modifier that `Cmd` (macOS)
+    /// and `Control` (elsewhere) both map to, and the character keeps whatever case the layout
+    /// produced: a command combination does not shift it, so Cmd+V arrives as "v".
+    fn press_v(character: char, modifiers: Modifiers) -> KeyboardTypesEvent {
+        KeyboardTypesEvent {
+            state: KeyState::Down,
+            key: Key::Character(String::from(character)),
+            code: Code::KeyV,
+            location: Location::Standard,
+            modifiers,
+            repeat: false,
+            is_composing: false,
+        }
+    }
+
+    /// The shortcut is written with a capital `'V'` in `editing_action_from_keyboard_event`, so
+    /// this is what decides CO-R079 3: a lowercase key has to match it too.
+    #[test]
+    fn the_command_key_with_a_lowercase_v_pastes() {
+        assert_eq!(
+            editing_action_from_keyboard_event(&press_v('v', CMD_OR_CONTROL)),
+            Some(EditingAction::Clipboard(ClipboardAction::Paste)),
+            "Cmd/Ctrl+v must be a paste"
+        );
+    }
+
+    #[test]
+    fn the_command_key_with_a_capital_v_pastes() {
+        assert_eq!(
+            editing_action_from_keyboard_event(&press_v('V', CMD_OR_CONTROL)),
+            Some(EditingAction::Clipboard(ClipboardAction::Paste)),
+            "the letter case must not decide whether it pastes"
+        );
+    }
+
+    /// A plain V is text to insert. If the matcher were too generous about modifiers, typing into
+    /// a control would silently become a paste.
+    #[test]
+    fn v_without_a_command_key_inserts_text_instead() {
+        assert_eq!(
+            editing_action_from_keyboard_event(&press_v('v', Modifiers::empty())),
+            Some(EditingAction::InsertText(String::from("v"))),
+        );
     }
 }

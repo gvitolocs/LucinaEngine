@@ -156,6 +156,11 @@ pub enum WebDriverCommandMsg {
     FocusBrowsingContext(BrowsingContextId),
     Shutdown,
     ResetAllCookies(Sender<()>),
+    /// This engine's WebDriver server reporting that it took or dropped remote control. The
+    /// [webdriver-active flag](https://w3c.github.io/webdriver/#dfn-webdriver-active-flag) stays
+    /// on while this or an embedder's own claim is on, so that `navigator.webdriver` tells pages
+    /// the truth about remote control.
+    SetWebDriverActive(bool),
 }
 
 #[derive(Debug, Deserialize, Serialize)]

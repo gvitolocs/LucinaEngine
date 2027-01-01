@@ -19,9 +19,10 @@ use embedder_traits::user_contents::{
     UserContentManagerId, UserScript, UserScriptId, UserStyleSheet, UserStyleSheetId,
 };
 use embedder_traits::{
-    EmbedderControlId, EmbedderControlResponse, InputEventAndId, JavaScriptEvaluationId,
-    MediaSessionActionType, NewWebViewDetails, PaintHitTestResult, Theme, TraversalId, UrlRequest,
-    ViewportDetails, WebDriverCommandMsg,
+    EmbedderControlId, EmbedderControlResponse, FindScrollId, InputEventAndId,
+    JavaScriptEvaluationId, MediaSessionActionType, NewWebViewDetails, PageTextId,
+    PaintHitTestResult, TextRunRange, Theme, TraversalId, UrlRequest, ViewportDetails,
+    WebDriverCommandMsg,
 };
 pub use from_script_message::*;
 use malloc_size_of_derive::MallocSizeOf;
@@ -102,6 +103,15 @@ pub enum EmbedderToConstellationMessage {
     /// Evaluate a JavaScript string in the context of a `WebView`. When execution is complete or an
     /// error is encountered, a correpsonding message will be sent to the embedding layer.
     EvaluateJavaScript(WebViewId, JavaScriptEvaluationId, String),
+    /// Ask for the text of the document shown in a `WebView`, as blocks, at most the given
+    /// number of bytes of text (LucinaNet find bar). The answer is a `FinishPageText` to the
+    /// embedder; the page text is never logged.
+    RequestPageText(WebViewId, PageTextId, usize),
+    /// Scroll the document shown in a `WebView` so that a find match is visible (LucinaNet find
+    /// bar): the match is a byte range of one run of the page text the given `PageTextId`
+    /// answered. The answer is a `FinishFindScroll` to the embedder. Ids and offsets only; no
+    /// text is carried or logged.
+    ScrollToFindMatch(WebViewId, FindScrollId, PageTextId, TextRunRange),
     /// Create a memory report and return it via the [`GenericCallback`]
     CreateMemoryReport(GenericCallback<MemoryReportResult>),
     /// Sends the generated image key to the image cache associated with this pipeline.
@@ -127,8 +137,39 @@ pub enum EmbedderToConstellationMessage {
     /// Inform the `Constellation` that the embedder has changed the network
     /// online state.
     SetNetworkOnlineState(bool),
+    /// Inform the `Constellation` that the browser entered or left remote control, which is
+    /// the state `navigator.webdriver` reports.
+    SetWebDriverActive(bool),
     /// Stores the http cache to disk and sends a message back when it is done.
     StoreCacheToDisk(GenericSender<()>),
+    /// The embedder is short on memory and wants it back now, instead of at the next navigation
+    /// or by killing the process. The Constellation reclaims across every live `WebView` and
+    /// `ScriptThread`, according to how severe the pressure is.
+    NotifyMemoryPressure(MemoryPressureLevel),
+}
+
+/// How short on memory the embedder says the process is, mirroring Chromium's
+/// `base::MemoryPressureListener::MemoryPressureLevel`.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum MemoryPressureLevel {
+    /// Reclaim what is expensive to hold on to, but keep enough history that navigating back or
+    /// forward stays cheap.
+    Moderate,
+    /// Reclaim everything the engine can afford to lose: the user may lose their place in a page,
+    /// but the process survives.
+    Critical,
+}
+
+impl MemoryPressureLevel {
+    /// The greatest number of entries to keep *live* on each side of the current entry of a
+    /// `WebView`'s session history under this pressure. The entries further out stay in the
+    /// history, but their documents are discarded and reload when they are traversed to.
+    pub fn session_history_entries_per_side(self) -> usize {
+        match self {
+            MemoryPressureLevel::Moderate => 1,
+            MemoryPressureLevel::Critical => 0,
+        }
+    }
 }
 
 pub enum UserContentManagerAction {

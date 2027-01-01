@@ -70,6 +70,8 @@ mod from_embedder {
                 Self::SetScrollStates(..) => target!("SetScrollStates"),
                 Self::PaintMetric(..) => target!("PaintMetric"),
                 Self::EvaluateJavaScript(..) => target!("EvaluateJavaScript"),
+                Self::RequestPageText(..) => target!("RequestPageText"),
+                Self::ScrollToFindMatch(..) => target!("ScrollToFindMatch"),
                 Self::CreateMemoryReport(..) => target!("CreateMemoryReport"),
                 Self::SendImageKeysForPipeline(..) => target!("SendImageKeysForPipeline"),
                 Self::PreferencesUpdated(..) => target!("PreferencesUpdated"),
@@ -84,7 +86,9 @@ mod from_embedder {
                 Self::ForwardAccessibilityAction(..) => target!("ForwardAccessibilityAction"),
                 Self::ClearSessionHistory(..) => target!("ClearHistory"),
                 Self::SetNetworkOnlineState(..) => target!("SetNetworkOnlineState"),
+                Self::SetWebDriverActive(..) => target!("SetWebDriverActive"),
                 Self::StoreCacheToDisk(..) => target!("StoreCacheToDisk"),
+                Self::NotifyMemoryPressure(..) => target!("NotifyMemoryPressure"),
             }
         }
     }
@@ -200,6 +204,8 @@ mod from_script {
                 Self::IFrameSizes(..) => target!("IFrameSizes"),
                 Self::ReportMemory(..) => target!("ReportMemory"),
                 Self::FinishJavaScriptEvaluation(..) => target!("FinishJavaScriptEvaluation"),
+                Self::FinishPageText(..) => target!("FinishPageText"),
+                Self::FinishFindScroll(..) => target!("FinishFindScroll"),
                 Self::ForwardKeyboardScroll(..) => target!("ForwardKeyboardScroll"),
                 Self::RespondToScreenshotReadinessRequest(..) => {
                     target!("RespondToScreenshotReadinessRequest")

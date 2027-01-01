@@ -84,21 +84,33 @@ unsafe extern "C" fn instance_class_has_proto_at_depth(
     proto_id: u32,
     depth: u32,
 ) -> bool {
-    let domclass: *const DOMJSClass = clasp as *const _;
-    let domclass = unsafe { &*domclass };
-    domclass.dom_class.interface_chain[depth as usize] as u32 == proto_id
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let domclass: *const DOMJSClass = clasp as *const _;
+            let domclass = unsafe { &*domclass };
+            domclass.dom_class.interface_chain[depth as usize] as u32 == proto_id
+        })()
+    });
+    wrap_result
 }
 
 /// <https://searchfox.org/mozilla-central/rev/c18faaae88b30182e487fa3341bc7d923e22f23a/xpcom/base/CycleCollectedJSRuntime.cpp#792>
 unsafe extern "C" fn instance_class_is_error(clasp: *const js::jsapi::JSClass) -> bool {
-    if !is_dom_class(unsafe { &*clasp }) {
-        return false;
-    }
-    let domclass: *const DOMJSClass = clasp as *const _;
-    let domclass = unsafe { &*domclass };
-    let root_interface = domclass.dom_class.interface_chain[0] as u32;
-    // TODO: support checking bare Exception prototype as well.
-    root_interface == PrototypeList::ID::DOMException as u32
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            if !is_dom_class(unsafe { &*clasp }) {
+                return false;
+            }
+            let domclass: *const DOMJSClass = clasp as *const _;
+            let domclass = unsafe { &*domclass };
+            let root_interface = domclass.dom_class.interface_chain[0] as u32;
+            // TODO: support checking bare Exception prototype as well.
+            root_interface == PrototypeList::ID::DOMException as u32
+        })()
+    });
+    wrap_result
 }
 
 unsafe extern "C" fn extract_exception_info(

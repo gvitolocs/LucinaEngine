@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-derive"
+name = "lucina-media-derive"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

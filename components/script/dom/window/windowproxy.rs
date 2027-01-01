@@ -1019,14 +1019,17 @@ impl WindowProxy {
             }
             Some((
                 parent_document.origin().snapshot(),
+                // LucinaNet: a fully active parent can still be parsing, and the list is only
+                // filled in once its parser gets there. As for the cross-origin case below, an
+                // absent list is reported as no parent, which the caller takes as "no ancestor".
                 parent_document
                     .internal_ancestor_origin_objects_list()
-                    .clone()
-                    .expect("Must always be fully active"),
+                    .clone()?,
             ))
         } else if let Some(parent_proxy) = self.parent() {
             // Step 4. Assert: parentDoc is fully active.
-            assert!(parent_proxy.currently_active().is_some());
+            // LucinaNet: a page leaving history can have its parent go first. As for the local case above.
+            parent_proxy.currently_active()?;
             parent_proxy.document_origin_and_internal_ancestor_origin_objects_list()
         } else {
             None
@@ -1102,8 +1105,8 @@ impl WindowProxy {
     }
 
     pub(crate) fn set_currently_active(&self, cx: &mut JSContext, window: &Window) {
-        if let Some(pipeline_id) = self.currently_active() &&
-            pipeline_id == window.pipeline_id()
+        if let Some(pipeline_id) = self.currently_active()
+            && pipeline_id == window.pipeline_id()
         {
             return debug!(
                 "Attempt to set the currently active window to the currently active window."
@@ -1300,113 +1303,122 @@ unsafe extern "C" fn get_own_property_descriptor(
     property_descriptor: RawMutableHandle<PropertyDescriptor>,
     is_none: *mut bool,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in a SpiderMonkey hook, so it is always safe to convert a raw context into
-        // a mozjs context.
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
-    let mut property_descriptor = unsafe { MutableHandle::from_raw(property_descriptor) };
-    let is_none = unsafe { &mut *is_none };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe {
+                // SAFETY: We are in a SpiderMonkey hook, so it is always safe to convert a raw context into
+                // a mozjs context.
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext should not be null in SM hook"),
+                )
+            };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
+            let mut property_descriptor = unsafe { MutableHandle::from_raw(property_descriptor) };
+            let is_none = unsafe { &mut *is_none };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    rooted!(&in(cx) let target = window_proxy_target(proxy));
-    let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            rooted!(&in(cx) let target = window_proxy_target(proxy));
+            let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
-    // Step 2. If P is an array index property name:
-    // Step 2.1. Let index be ! ToUint32(P).
-    if let Some(index) = get_array_index_from_id(id) {
-        // Step 2.2. Let children be the document-tree child navigables of W's associated Document.
-        // Step 2.3. Let value be undefined.
-        // Step 2.4. If index is less than children's size:
-        if let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index) {
-            // Step 2.4.1. Sort children in ascending order, with navigableA being less than
-            // navigableB if navigableA's container was inserted into W's
-            // associated Document earlier than navigableB's container was.
-            // Step 2.4.2. Set value to children[index]'s active WindowProxy.
-            //
-            // Note: These are handled by `window_proxy_for_child_navigable_at_index`.
-            rooted!(&in(cx) let mut window_proxy_jsval = UndefinedValue());
-            window_proxy.to_jsval(cx, window_proxy_jsval.handle_mut());
+            // Step 2. If P is an array index property name:
+            // Step 2.1. Let index be ! ToUint32(P).
+            if let Some(index) = get_array_index_from_id(id) {
+                // Step 2.2. Let children be the document-tree child navigables of W's associated Document.
+                // Step 2.3. Let value be undefined.
+                // Step 2.4. If index is less than children's size:
+                if let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index)
+                {
+                    // Step 2.4.1. Sort children in ascending order, with navigableA being less than
+                    // navigableB if navigableA's container was inserted into W's
+                    // associated Document earlier than navigableB's container was.
+                    // Step 2.4.2. Set value to children[index]'s active WindowProxy.
+                    //
+                    // Note: These are handled by `window_proxy_for_child_navigable_at_index`.
+                    rooted!(&in(cx) let mut window_proxy_jsval = UndefinedValue());
+                    window_proxy.to_jsval(cx, window_proxy_jsval.handle_mut());
 
-            // 2.6. Return PropertyDescriptor { [[Value]]: value, [[Writable]]:
-            // false, [[Enumerable]]: true, [[Configurable]]: true }.
-            set_property_descriptor(
-                property_descriptor,
-                window_proxy_jsval.handle(),
-                (JSPROP_ENUMERATE | JSPROP_READONLY) as u32,
-                is_none,
-            );
-            return true;
-        } else {
-            // Step 2.5. If value is undefined:
-            *is_none = true;
-            // Step 2.5.1 If IsPlatformObjectSameOrigin(W) is true, then return
-            // undefined.
+                    // 2.6. Return PropertyDescriptor { [[Value]]: value, [[Writable]]:
+                    // false, [[Enumerable]]: true, [[Configurable]]: true }.
+                    set_property_descriptor(
+                        property_descriptor,
+                        window_proxy_jsval.handle(),
+                        (JSPROP_ENUMERATE | JSPROP_READONLY) as u32,
+                        is_none,
+                    );
+                    return true;
+                } else {
+                    // Step 2.5. If value is undefined:
+                    *is_none = true;
+                    // Step 2.5.1 If IsPlatformObjectSameOrigin(W) is true, then return
+                    // undefined.
+                    if is_platform_object_same_origin(cx, proxy) {
+                        return true;
+                    }
+                    // Step 2.5.2 Throw a "SecurityError" DOMException.
+                    return report_cross_origin_denial::<DomTypeHolder>(cx, id, "get");
+                }
+            }
+
+            // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetOwnProperty(W, P).
             if is_platform_object_same_origin(cx, proxy) {
+                return JS_GetOwnPropertyDescriptorById(
+                    cx,
+                    target.handle(),
+                    id,
+                    property_descriptor,
+                    is_none,
+                );
+            }
+
+            // Step 4. Let property be CrossOriginGetOwnPropertyHelper(W, P).
+            if !cross_origin_get_own_property_helper(
+                cx,
+                proxy,
+                window.cross_origin_properties(),
+                id,
+                property_descriptor.reborrow(),
+                is_none,
+            ) {
+                return false;
+            }
+
+            // Step 5. If property is not undefined, then return property.
+            if !*is_none {
                 return true;
             }
-            // Step 2.5.2 Throw a "SecurityError" DOMException.
-            return report_cross_origin_denial::<DomTypeHolder>(cx, id, "get");
-        }
-    }
 
-    // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ! OrdinaryGetOwnProperty(W, P).
-    if is_platform_object_same_origin(cx, proxy) {
-        return JS_GetOwnPropertyDescriptorById(
-            cx,
-            target.handle(),
-            id,
-            property_descriptor,
-            is_none,
-        );
-    }
+            // Step 6. If property is undefined and P is in W's document-tree child navigable target name
+            // property set:
+            if let Some(named_child_navigable) = window.named_child_navigable(cx, id) {
+                // Step 6.1. Let value be the active WindowProxy of the named object of W with the name P.
+                rooted!(&in(cx) let mut window_proxy_value = UndefinedValue());
+                named_child_navigable.to_jsval(cx, window_proxy_value.handle_mut());
+                // Step 6.2 Return PropertyDescriptor { [[Value]]: value, [[Enumerable]]: false,
+                // [[Writable]]: false, [[Configurable]]: true }.
+                set_property_descriptor(
+                    property_descriptor.reborrow(),
+                    window_proxy_value.handle(),
+                    JSPROP_READONLY as u32,
+                    is_none,
+                );
+                return true;
+            }
 
-    // Step 4. Let property be CrossOriginGetOwnPropertyHelper(W, P).
-    if !cross_origin_get_own_property_helper(
-        cx,
-        proxy,
-        window.cross_origin_properties(),
-        id,
-        property_descriptor.reborrow(),
-        is_none,
-    ) {
-        return false;
-    }
-
-    // Step 5. If property is not undefined, then return property.
-    if !*is_none {
-        return true;
-    }
-
-    // Step 6. If property is undefined and P is in W's document-tree child navigable target name
-    // property set:
-    if let Some(named_child_navigable) = window.named_child_navigable(cx, id) {
-        // Step 6.1. Let value be the active WindowProxy of the named object of W with the name P.
-        rooted!(&in(cx) let mut window_proxy_value = UndefinedValue());
-        named_child_navigable.to_jsval(cx, window_proxy_value.handle_mut());
-        // Step 6.2 Return PropertyDescriptor { [[Value]]: value, [[Enumerable]]: false,
-        // [[Writable]]: false, [[Configurable]]: true }.
-        set_property_descriptor(
-            property_descriptor.reborrow(),
-            window_proxy_value.handle(),
-            JSPROP_READONLY as u32,
-            is_none,
-        );
-        return true;
-    }
-
-    // Step 7. Return ? CrossOriginPropertyFallback(P).
-    cross_origin_property_fallback::<DomTypeHolder>(
-        cx,
-        proxy,
-        id,
-        property_descriptor.reborrow(),
-        is_none,
-    )
+            // Step 7. Return ? CrossOriginPropertyFallback(P).
+            cross_origin_property_fallback::<DomTypeHolder>(
+                cx,
+                proxy,
+                id,
+                property_descriptor.reborrow(),
+                is_none,
+            )
+        })()
+    });
+    wrap_result
 }
 
 /// <https://html.spec.whatwg.org/multipage/#windowproxy-defineownproperty>
@@ -1418,42 +1430,50 @@ unsafe extern "C" fn define_property(
     desc: RawHandle<PropertyDescriptor>,
     res: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in a SpiderMonkey hook, so it is always safe to convert a raw context into
-        // a mozjs context.
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let id = unsafe { Handle::from_raw(id) };
-    let proxy = unsafe { Handle::from_raw(proxy) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe {
+                // SAFETY: We are in a SpiderMonkey hook, so it is always safe to convert a raw context into
+                // a mozjs context.
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext should not be null in SM hook"),
+                )
+            };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let id = unsafe { Handle::from_raw(id) };
+            let proxy = unsafe { Handle::from_raw(proxy) };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    // Note: This is the `proxy` argument.
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            // Note: This is the `proxy` argument.
 
-    // Step 2. If IsPlatformObjectSameOrigin(W) is true:
-    if is_platform_object_same_origin(cx, proxy) {
-        // Step 2.1. If P is an array index property name, return false.
-        if get_array_index_from_id(id).is_some() {
-            // Spec says to Reject whether this is a supported index or not,
-            // since we have no indexed setter or indexed creator.  That means
-            // throwing in strict mode (FIXME: Bug 828137), doing nothing in
-            // non-strict mode.
-            unsafe {
-                (*res).code_ = JSErrNum::JSMSG_CANT_DEFINE_WINDOW_ELEMENT as usize;
+            // Step 2. If IsPlatformObjectSameOrigin(W) is true:
+            if is_platform_object_same_origin(cx, proxy) {
+                // Step 2.1. If P is an array index property name, return false.
+                if get_array_index_from_id(id).is_some() {
+                    // Spec says to Reject whether this is a supported index or not,
+                    // since we have no indexed setter or indexed creator.  That means
+                    // throwing in strict mode (FIXME: Bug 828137), doing nothing in
+                    // non-strict mode.
+                    unsafe {
+                        (*res).code_ = JSErrNum::JSMSG_CANT_DEFINE_WINDOW_ELEMENT as usize;
+                    }
+                    return true;
+                }
+
+                // Step 2.2. Return ? OrdinaryDefineOwnProperty(W, P, Desc).
+                rooted!(&in(cx) let target = window_proxy_target(proxy));
+                return unsafe {
+                    JS_DefinePropertyById(cx.raw_cx(), target.handle().into(), id.into(), desc, res)
+                };
             }
-            return true;
-        }
 
-        // Step 2.2. Return ? OrdinaryDefineOwnProperty(W, P, Desc).
-        rooted!(&in(cx) let target = window_proxy_target(proxy));
-        return unsafe {
-            JS_DefinePropertyById(cx.raw_cx(), target.handle().into(), id.into(), desc, res)
-        };
-    }
-
-    // Step 3. Throw a "SecurityError" DOMException.
-    report_cross_origin_denial::<DomTypeHolder>(cx, id, "define")
+            // Step 3. Throw a "SecurityError" DOMException.
+            report_cross_origin_denial::<DomTypeHolder>(cx, id, "define")
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -1463,7 +1483,12 @@ unsafe extern "C" fn has(
     id: RawHandleId,
     bp: *mut bool,
 ) -> bool {
-    unsafe { has_or_has_own(cx, proxy, id, bp, IncludePrototypes::Yes) }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result =
+            (|| -> bool { unsafe { has_or_has_own(cx, proxy, id, bp, IncludePrototypes::Yes) } })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -1473,7 +1498,12 @@ unsafe extern "C" fn has_own(
     id: RawHandleId,
     bp: *mut bool,
 ) -> bool {
-    unsafe { has_or_has_own(cx, proxy, id, bp, IncludePrototypes::No) }
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result =
+            (|| -> bool { unsafe { has_or_has_own(cx, proxy, id, bp, IncludePrototypes::No) } })()
+    });
+    wrap_result
 }
 
 enum IncludePrototypes {
@@ -1499,8 +1529,8 @@ unsafe fn has_or_has_own(
     let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
     let (success, found) = if is_platform_object_same_origin(cx, proxy) {
-        if let Some(array_index) = get_array_index_from_id(id) &&
-            window
+        if let Some(array_index) = get_array_index_from_id(id)
+            && window
                 .window_proxy_for_child_navigable_at_index(array_index)
                 .is_some()
         {
@@ -1549,40 +1579,51 @@ unsafe extern "C" fn get(
     id: RawHandleId,
     return_value: RawMutableHandleValue,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let receiver = unsafe { Handle::from_raw(receiver) };
-    let id = unsafe { Handle::from_raw(id) };
-    let return_value = unsafe { MutableHandle::from_raw(return_value) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe {
+                // SAFETY: We are in SM hook
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext should not be null in SM hook"),
+                )
+            };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let receiver = unsafe { Handle::from_raw(receiver) };
+            let id = unsafe { Handle::from_raw(id) };
+            let return_value = unsafe { MutableHandle::from_raw(return_value) };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    rooted!(&in(cx) let target = window_proxy_target(proxy));
-    let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            rooted!(&in(cx) let target = window_proxy_target(proxy));
+            let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
-    // Step 2. Check if an access between two browsing contexts should be reported, given the
-    // current global object's browsing context, W's browsing context, P, and the current settings
-    // object.
-    // TODO: Implement this.
+            // Step 2. Check if an access between two browsing contexts should be reported, given the
+            // current global object's browsing context, W's browsing context, P, and the current settings
+            // object.
+            // TODO: Implement this.
 
-    // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ? OrdinaryGet(this, P, Receiver).
-    if is_platform_object_same_origin(cx, proxy) {
-        if let Some(index) = get_array_index_from_id(id) &&
-            let Some(window_proxy) = window.window_proxy_for_child_navigable_at_index(index)
-        {
-            window_proxy.to_jsval(cx, return_value);
-            return true;
-        }
+            // Step 3. If IsPlatformObjectSameOrigin(W) is true, then return ? OrdinaryGet(this, P, Receiver).
+            if is_platform_object_same_origin(cx, proxy) {
+                if let Some(index) = get_array_index_from_id(id)
+                    && let Some(window_proxy) =
+                        window.window_proxy_for_child_navigable_at_index(index)
+                {
+                    window_proxy.to_jsval(cx, return_value);
+                    return true;
+                }
 
-        return unsafe { JS_ForwardGetPropertyTo(cx, target.handle(), id, receiver, return_value) };
-    }
+                return unsafe {
+                    JS_ForwardGetPropertyTo(cx, target.handle(), id, receiver, return_value)
+                };
+            }
 
-    // Step 4. Return ? CrossOriginGet(this, P, Receiver).
-    proxyhandler::cross_origin_get::<DomTypeHolder>(cx, proxy, receiver, id, return_value)
+            // Step 4. Return ? CrossOriginGet(this, P, Receiver).
+            proxyhandler::cross_origin_get::<DomTypeHolder>(cx, proxy, receiver, id, return_value)
+        })()
+    });
+    wrap_result
 }
 
 /// <https://html.spec.whatwg.org/multipage/#windowproxy-set>
@@ -1595,50 +1636,58 @@ unsafe extern "C" fn set(
     receiver: RawHandleValue,
     res: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe {
-        // SAFETY: We are in SM hook
-        JSContext::from_ptr(NonNull::new(cx).expect("JSContext should not be null in SM hook"))
-    };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe {
+                // SAFETY: We are in SM hook
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext should not be null in SM hook"),
+                )
+            };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    // Note: This is the `proxy` argument.
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            // Note: This is the `proxy` argument.
 
-    // Step 2. Check if an access between two browsing contexts should be reported, given the
-    // current global object's browsing context, W's browsing context, P, and the current settings
-    // object.
-    // TODO: Implement this.
+            // Step 2. Check if an access between two browsing contexts should be reported, given the
+            // current global object's browsing context, W's browsing context, P, and the current settings
+            // object.
+            // TODO: Implement this.
 
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
 
-    // Step 3. If IsPlatformObjectSameOrigin(W) is true:
-    if is_platform_object_same_origin(cx, proxy) {
-        // Step 3.1. If P is an array index property name, then return false.
-        if get_array_index_from_id(id).is_some() {
-            // Reject (which means throw if and only if strict) the set.
-            unsafe { (*res).code_ = JSErrNum::JSMSG_READ_ONLY as usize };
-            return true;
-        }
+            // Step 3. If IsPlatformObjectSameOrigin(W) is true:
+            if is_platform_object_same_origin(cx, proxy) {
+                // Step 3.1. If P is an array index property name, then return false.
+                if get_array_index_from_id(id).is_some() {
+                    // Reject (which means throw if and only if strict) the set.
+                    unsafe { (*res).code_ = JSErrNum::JSMSG_READ_ONLY as usize };
+                    return true;
+                }
 
-        // Step 3.2. Return ? OrdinarySet(W, P, V, Receiver).
-        rooted!(&in(cx) let target = window_proxy_target(proxy));
-        return unsafe {
-            JS_ForwardSetPropertyTo(
-                cx.raw_cx(),
-                target.handle().into(),
-                id.into(),
-                v,
-                receiver,
-                res,
-            )
-        };
-    }
+                // Step 3.2. Return ? OrdinarySet(W, P, V, Receiver).
+                rooted!(&in(cx) let target = window_proxy_target(proxy));
+                return unsafe {
+                    JS_ForwardSetPropertyTo(
+                        cx.raw_cx(),
+                        target.handle().into(),
+                        id.into(),
+                        v,
+                        receiver,
+                        res,
+                    )
+                };
+            }
 
-    // Step 4. Return ? CrossOriginSet(this, P, V, Receiver).
-    let receiver = unsafe { HandleValue::from_raw(receiver) };
-    unsafe { cross_origin_set::<DomTypeHolder>(cx, proxy, id, v, receiver, res) }
+            // Step 4. Return ? CrossOriginSet(this, P, V, Receiver).
+            let receiver = unsafe { HandleValue::from_raw(receiver) };
+            unsafe { cross_origin_set::<DomTypeHolder>(cx, proxy, id, v, receiver, res) }
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -1648,20 +1697,26 @@ unsafe extern "C" fn get_prototype_if_ordinary(
     is_ordinary: *mut bool,
     _: RawMutableHandleObject,
 ) -> bool {
-    // Window's [[GetPrototypeOf]] trap isn't the ordinary definition:
-    //
-    //   https://html.spec.whatwg.org/multipage/#windowproxy-getprototypeof
-    //
-    // We nonetheless can implement it with a static [[Prototype]], because
-    // wrapper-class handlers (particularly, XOW in FilteringWrapper.cpp) supply
-    // all non-ordinary behavior.
-    //
-    // But from a spec point of view, it's the exact same object in both cases --
-    // only the observer's changed.  So this getPrototypeIfOrdinary trap on the
-    // non-wrapper object *must* report non-ordinary, even if static [[Prototype]]
-    // usually means ordinary.
-    unsafe { *is_ordinary = false };
-    true
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // Window's [[GetPrototypeOf]] trap isn't the ordinary definition:
+            //
+            //   https://html.spec.whatwg.org/multipage/#windowproxy-getprototypeof
+            //
+            // We nonetheless can implement it with a static [[Prototype]], because
+            // wrapper-class handlers (particularly, XOW in FilteringWrapper.cpp) supply
+            // all non-ordinary behavior.
+            //
+            // But from a spec point of view, it's the exact same object in both cases --
+            // only the observer's changed.  So this getPrototypeIfOrdinary trap on the
+            // non-wrapper object *must* report non-ordinary, even if static [[Prototype]]
+            // usually means ordinary.
+            unsafe { *is_ordinary = false };
+            true
+        })()
+    });
+    wrap_result
 }
 
 /// <https://html.spec.whatwg.org/multipage/#windowproxy-getprototypeof>
@@ -1671,16 +1726,22 @@ unsafe extern "C" fn get_prototype(
     proxy: RawHandleObject,
     result: RawMutableHandleObject,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let result = unsafe { MutableHandleObject::from_raw(result) };
-    maybe_cross_origin_get_prototype::<DomTypeHolder>(
-        &mut realm,
-        proxy,
-        GetProtoObject::<DomTypeHolder>,
-        result,
-    )
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut realm = CurrentRealm::assert(&mut cx);
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let result = unsafe { MutableHandleObject::from_raw(result) };
+            maybe_cross_origin_get_prototype::<DomTypeHolder>(
+                &mut realm,
+                proxy,
+                GetProtoObject::<DomTypeHolder>,
+                result,
+            )
+        })()
+    });
+    wrap_result
 }
 
 /// <https://html.spec.whatwg.org/multipage/#windowproxy-delete>
@@ -1691,43 +1752,49 @@ unsafe extern "C" fn delete(
     id: RawHandleId,
     result: *mut ObjectOpResult,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
-    let id = unsafe { Handle::from_raw(id) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
+            let id = unsafe { Handle::from_raw(id) };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    rooted!(&in(cx) let target = window_proxy_target(proxy));
-    let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            rooted!(&in(cx) let target = window_proxy_target(proxy));
+            let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
-    // Step 2. If IsPlatformObjectSameOrigin(W) is true:
-    if is_platform_object_same_origin(cx, proxy) {
-        // Step 2.1 If P is an array index property name:
-        if let Some(array_index) = get_array_index_from_id(id) {
-            // Step 2.1.1. Let desc be ! this.[[GetOwnProperty]](P).
-            let code = if window
-                .window_proxy_for_child_navigable_at_index(array_index)
-                .is_none()
-            {
-                // Step 2.1.2. If desc is undefined, then return true.
-                0 /* OkCode */
-            } else {
-                // Step 2.1.3. Return false.
-                JSErrNum::JSMSG_CANT_DELETE_WINDOW_ELEMENT as usize
-            };
-            unsafe { (*result).code_ = code };
-            return true;
-        }
-        // Step 2.2. Return ? OrdinaryDelete(W, P).
-        rooted!(&in(cx) let target = window_proxy_target(proxy));
-        return unsafe {
-            JS_DeletePropertyById(cx.raw_cx(), target.handle().into(), id.into(), result)
-        };
-    }
+            // Step 2. If IsPlatformObjectSameOrigin(W) is true:
+            if is_platform_object_same_origin(cx, proxy) {
+                // Step 2.1 If P is an array index property name:
+                if let Some(array_index) = get_array_index_from_id(id) {
+                    // Step 2.1.1. Let desc be ! this.[[GetOwnProperty]](P).
+                    let code = if window
+                        .window_proxy_for_child_navigable_at_index(array_index)
+                        .is_none()
+                    {
+                        // Step 2.1.2. If desc is undefined, then return true.
+                        0 /* OkCode */
+                    } else {
+                        // Step 2.1.3. Return false.
+                        JSErrNum::JSMSG_CANT_DELETE_WINDOW_ELEMENT as usize
+                    };
+                    unsafe { (*result).code_ = code };
+                    return true;
+                }
+                // Step 2.2. Return ? OrdinaryDelete(W, P).
+                rooted!(&in(cx) let target = window_proxy_target(proxy));
+                return unsafe {
+                    JS_DeletePropertyById(cx.raw_cx(), target.handle().into(), id.into(), result)
+                };
+            }
 
-    // Step 3. Throw a "SecurityError" DOMException.
-    report_cross_origin_denial::<DomTypeHolder>(cx, id, "delete")
+            // Step 3. Throw a "SecurityError" DOMException.
+            report_cross_origin_denial::<DomTypeHolder>(cx, id, "delete")
+        })()
+    });
+    wrap_result
 }
 
 /// <https://html.spec.whatwg.org/multipage#windowproxy-ownpropertykeys>
@@ -1737,38 +1804,49 @@ unsafe extern "C" fn own_property_keys(
     proxy: RawHandleObject,
     property_keys: RawMutableHandleIdVector,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    rooted!(&in(cx) let target = window_proxy_target(proxy));
-    let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            rooted!(&in(cx) let target = window_proxy_target(proxy));
+            let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
-    // Step 2. Let maxProperties be W's associated Document's document-tree child navigables's size.
-    let max_properties = window.iframe_count();
+            // Step 2. Let maxProperties be W's associated Document's document-tree child navigables's size.
+            let max_properties = window.iframe_count();
 
-    // Step 3. Let keys be the range 0 to maxProperties, exclusive.
-    rooted!(&in(cx) let mut rooted_index_jsid: jsid);
-    for index in 0..max_properties {
-        unsafe { int_to_jsid(index as i32, rooted_index_jsid.handle_mut()) };
-        unsafe { AppendToIdVector(property_keys, rooted_index_jsid.handle()) };
-    }
+            // Step 3. Let keys be the range 0 to maxProperties, exclusive.
+            rooted!(&in(cx) let mut rooted_index_jsid: jsid);
+            for index in 0..max_properties {
+                unsafe { int_to_jsid(index as i32, rooted_index_jsid.handle_mut()) };
+                unsafe { AppendToIdVector(property_keys, rooted_index_jsid.handle()) };
+            }
 
-    if is_platform_object_same_origin(cx, proxy) {
-        // Step 4. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and
-        // OrdinaryOwnPropertyKeys(W).
-        return GetPropertyKeys(
-            cx,
-            target.handle(),
-            JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
-            property_keys,
-        );
-    }
+            if is_platform_object_same_origin(cx, proxy) {
+                // Step 4. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and
+                // OrdinaryOwnPropertyKeys(W).
+                return GetPropertyKeys(
+                    cx,
+                    target.handle(),
+                    JSITER_OWNONLY | JSITER_HIDDEN | JSITER_SYMBOLS,
+                    property_keys,
+                );
+            }
 
-    // Step 5. Return the concatenation of keys and ! CrossOriginOwnPropertyKeys(W).
-    cross_origin_own_property_keys(cx, proxy, window.cross_origin_properties(), property_keys)
+            // Step 5. Return the concatenation of keys and ! CrossOriginOwnPropertyKeys(W).
+            cross_origin_own_property_keys(
+                cx,
+                proxy,
+                window.cross_origin_properties(),
+                property_keys,
+            )
+        })()
+    });
+    wrap_result
 }
 
 /// A version of <https://html.spec.whatwg.org/multipage#windowproxy-ownpropertykeys>
@@ -1781,34 +1859,40 @@ unsafe extern "C" fn get_own_enumerable_property_keys(
     proxy: RawHandleObject,
     property_keys: RawMutableHandleIdVector,
 ) -> bool {
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
 
-    // Step 1. Let W be the value of the [[Window]] internal slot of this.
-    rooted!(&in(cx) let target = window_proxy_target(proxy));
-    let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
+            // Step 1. Let W be the value of the [[Window]] internal slot of this.
+            rooted!(&in(cx) let target = window_proxy_target(proxy));
+            let window = WindowOrDissimilarOriginWindow::new(cx, target.handle());
 
-    // Step 2. Let maxProperties be W's associated Document's document-tree child navigables's size.
-    let max_properties = window.iframe_count();
+            // Step 2. Let maxProperties be W's associated Document's document-tree child navigables's size.
+            let max_properties = window.iframe_count();
 
-    // Step 3. Let keys be the range 0 to maxProperties, exclusive.
-    rooted!(&in(cx) let mut rooted_index_jsid: jsid);
-    for index in 0..max_properties {
-        unsafe { int_to_jsid(index as i32, rooted_index_jsid.handle_mut()) };
-        unsafe { AppendToIdVector(property_keys, rooted_index_jsid.handle()) };
-    }
+            // Step 3. Let keys be the range 0 to maxProperties, exclusive.
+            rooted!(&in(cx) let mut rooted_index_jsid: jsid);
+            for index in 0..max_properties {
+                unsafe { int_to_jsid(index as i32, rooted_index_jsid.handle_mut()) };
+                unsafe { AppendToIdVector(property_keys, rooted_index_jsid.handle()) };
+            }
 
-    if is_platform_object_same_origin(cx, proxy) {
-        // Step 4. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and
-        // OrdinaryOwnPropertyKeys(W).
-        return GetPropertyKeys(cx, target.handle(), JSITER_OWNONLY, property_keys);
-    }
+            if is_platform_object_same_origin(cx, proxy) {
+                // Step 4. If IsPlatformObjectSameOrigin(W) is true, then return the concatenation of keys and
+                // OrdinaryOwnPropertyKeys(W).
+                return GetPropertyKeys(cx, target.handle(), JSITER_OWNONLY, property_keys);
+            }
 
-    // There are no other enumerable property keys for cross-origin WindowProxy other than
-    // the child navigable indices.
-    true
+            // There are no other enumerable property keys for cross-origin WindowProxy other than
+            // the child navigable indices.
+            true
+        })()
+    });
+    wrap_result
 }
 
 #[expect(unsafe_code)]
@@ -1817,14 +1901,20 @@ unsafe extern "C" fn enumerate(
     proxy: RawHandleObject,
     property_keys: RawMutableHandleIdVector,
 ) -> bool {
-    // Just get the property keys from ourselves, in whatever Realm we happen to
-    // be in. It's important to not enter the Realm of "proxy" here, because that
-    // would affect the list of keys we claim to have.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
-    let proxy = unsafe { Handle::from_raw(proxy) };
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // Just get the property keys from ourselves, in whatever Realm we happen to
+            // be in. It's important to not enter the Realm of "proxy" here, because that
+            // would affect the list of keys we claim to have.
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
+            let proxy = unsafe { Handle::from_raw(proxy) };
 
-    GetPropertyKeys(cx, proxy, 0, property_keys)
+            GetPropertyKeys(cx, proxy, 0, property_keys)
+        })()
+    });
+    wrap_result
 }
 
 static PROXY_TRAPS: ProxyTraps = ProxyTraps {

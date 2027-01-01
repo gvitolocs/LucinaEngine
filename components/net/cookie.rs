@@ -6,13 +6,13 @@
 //! <http://tools.ietf.org/html/rfc6265>
 
 use std::borrow::ToOwned;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::SystemTime;
 
-use cookie::Cookie;
+use cookie::{Cookie, SameSite};
 use log::{Level, debug, log_enabled};
 use malloc_size_of_derive::MallocSizeOf;
-use net_traits::pub_domains::is_pub_domain;
+use net_traits::pub_domains::{is_pub_domain, reg_suffix};
 use net_traits::{CookieSource, ends_with_ignore_ascii_case};
 use nom::branch::alt;
 use nom::bytes::complete::{tag, tag_no_case, take, take_while_m_n};
@@ -36,9 +36,54 @@ pub struct ServoCookie {
     pub cookie: Cookie<'static>,
     pub host_only: bool,
     pub persistent: bool,
+    /// Whether the cookie was set with the CHIPS `Partitioned` attribute.
+    ///
+    /// Stored separately from the wrapped cookie so that cookie jars written before partitioning
+    /// was introduced keep deserializing.
+    #[serde(default)]
+    pub partitioned: bool,
+    /// The top-level site a partitioned cookie is scoped to, or `None` when the cookie is not
+    /// partitioned or was stored without a known partition.
+    #[serde(default)]
+    pub partition_key: Option<String>,
     pub creation_time: SystemTime,
     pub last_access: SystemTime,
     pub expiry_time: Option<SystemTime>,
+}
+
+/// The site context of a cookie retrieval, mirroring Chromium's "site for cookies".
+///
+/// `SameSite` and `Partitioned` are evaluated against the site the request is made *from*, which
+/// for a subresource is the site of the top-level document rather than the site of the request URL.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SameSiteContext {
+    /// The site (registrable domain) of the document the request originates from. `None` means the
+    /// site is unknown, in which case the same-site and partition checks are skipped.
+    pub site_for_cookies: Option<String>,
+    /// Whether the request is a top-level navigation, which `SameSite=Lax` cookies are sent on.
+    pub is_top_level_navigation: bool,
+    /// Whether the request method is safe (`GET` or `HEAD`), as required for `Lax` navigations.
+    pub is_safe_method: bool,
+}
+
+/// The site (registrable domain) of `host`, lowercased. IP addresses and hosts without a
+/// registrable suffix map to themselves.
+pub fn site_of_host(host: &str) -> String {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.parse::<IpAddr>().is_ok() {
+        host.to_ascii_lowercase()
+    } else {
+        reg_suffix(host).to_ascii_lowercase()
+    }
+}
+
+/// Whether a cookie stored for `cookie_domain` is same-site with `host`.
+///
+/// Same-site is decided by the registrable domain, ignoring the scheme: a cookie does not record
+/// one, and `Secure` cookies are only ever sent over secure schemes anyway.
+pub fn is_same_site(cookie_domain: &str, host: &str) -> bool {
+    let domain = cookie_domain.trim_start_matches('.');
+    !domain.is_empty() && !host.is_empty() && site_of_host(domain) == site_of_host(host)
 }
 
 impl ServoCookie {
@@ -208,6 +253,16 @@ impl ServoCookie {
             return None;
         }
 
+        // RFC 6265bis: a cookie with `SameSite=None` must also be set with `Secure`.
+        if cookie.same_site() == Some(SameSite::None) && !secure_only {
+            return None;
+        }
+
+        // CHIPS: a partitioned cookie must also be set with `Secure`.
+        if cookie.partitioned().unwrap_or(false) && !secure_only {
+            return None;
+        }
+
         // Step 14. If the cookie-attribute-list contains an attribute with an attribute-name of "HttpOnly",
         // set the cookie's http-only-flag to true. Otherwise, set the cookie's http-only-flag to false.
         let http_only = cookie.http_only().unwrap_or(false);
@@ -220,7 +275,9 @@ impl ServoCookie {
 
         // TODO: Step 16, Ignore cookies from insecure request uris based on existing cookies
 
-        // TODO: Steps 17-19, same-site-flag
+        // NOTE: RFC 6265bis computes the same-site relationship when the cookie is retrieved rather
+        // than storing a same-site flag, so there is nothing to record here. See
+        // `ServoCookie::appropriate_for_url_in_context`.
 
         // Step 20. If the cookie-name begins with a case-insensitive match for the string "__Secure-",
         // abort these steps and ignore the cookie entirely unless the cookie's secure-only-flag is true.
@@ -229,8 +286,8 @@ impl ServoCookie {
                 .get(..prefix.len())
                 .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
         };
-        if has_case_insensitive_prefix(cookie.name(), "__Secure-") &&
-            !cookie.secure().unwrap_or(false)
+        if has_case_insensitive_prefix(cookie.name(), "__Secure-")
+            && !cookie.secure().unwrap_or(false)
         {
             return None;
         }
@@ -269,10 +326,13 @@ impl ServoCookie {
             }
         }
 
+        let partitioned = cookie.partitioned().unwrap_or(false);
         Some(ServoCookie {
             cookie,
             host_only,
             persistent,
+            partitioned,
+            partition_key: None,
             creation_time: SystemTime::now(),
             last_access: SystemTime::now(),
             expiry_time,
@@ -311,9 +371,9 @@ impl ServoCookie {
         // the following conditions holds:
 
         // The cookie-path and the request-path are identical.
-        request_path == cookie_path ||
-            (request_path.starts_with(cookie_path) &&
-                (
+        request_path == cookie_path
+            || (request_path.starts_with(cookie_path)
+                && (
                     // The cookie-path is a prefix of the request-path, and the last
                     // character of the cookie-path is %x2F ("/").
                     cookie_path.ends_with('/') ||
@@ -326,15 +386,26 @@ impl ServoCookie {
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.1.3>
     pub fn domain_match(string: &str, domain_string: &str) -> bool {
-        string.eq_ignore_ascii_case(domain_string) ||
-            (ends_with_ignore_ascii_case(string, domain_string) &&
-                string.as_bytes()[string.len() - domain_string.len() - 1] == b'.' &&
-                string.parse::<Ipv4Addr>().is_err() &&
-                string.parse::<Ipv6Addr>().is_err())
+        string.eq_ignore_ascii_case(domain_string)
+            || (ends_with_ignore_ascii_case(string, domain_string)
+                && string.as_bytes()[string.len() - domain_string.len() - 1] == b'.'
+                && string.parse::<Ipv4Addr>().is_err()
+                && string.parse::<Ipv6Addr>().is_err())
     }
 
     /// <http://tools.ietf.org/html/rfc6265#section-5.4> step 1
     pub fn appropriate_for_url(&self, url: &ServoUrl, source: CookieSource) -> bool {
+        self.appropriate_for_url_in_context(url, source, &SameSiteContext::default())
+    }
+
+    /// As [`ServoCookie::appropriate_for_url`], additionally applying the `SameSite` and
+    /// `Partitioned` rules of RFC 6265bis and CHIPS for the site the retrieval is made from.
+    pub fn appropriate_for_url_in_context(
+        &self,
+        url: &ServoUrl,
+        source: CookieSource,
+        context: &SameSiteContext,
+    ) -> bool {
         if log_enabled!(Level::Debug) {
             debug!(
                 " === SENT COOKIE : {} {} {:?} {:?}",
@@ -354,15 +425,15 @@ impl ServoCookie {
             if self.cookie.domain() != domain {
                 return false;
             }
-        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain()) &&
-            !ServoCookie::domain_match(domain, cookie_domain)
+        } else if let (Some(domain), Some(cookie_domain)) = (domain, &self.cookie.domain())
+            && !ServoCookie::domain_match(domain, cookie_domain)
         {
             return false;
         }
 
         // The retrieval's URI's path path-matches the cookie's path.
-        if let Some(cookie_path) = self.cookie.path() &&
-            !ServoCookie::path_match(url.path(), cookie_path)
+        if let Some(cookie_path) = self.cookie.path()
+            && !ServoCookie::path_match(url.path(), cookie_path)
         {
             return false;
         }
@@ -376,10 +447,49 @@ impl ServoCookie {
         if self.cookie.http_only().unwrap_or(false) && source == CookieSource::NonHTTP {
             return false;
         }
-        // TODO: Apply same site checks
-        // TOOD: Apply Partitioning checks
 
-        true
+        if !self.is_allowed_in_partition(context) {
+            return false;
+        }
+
+        self.is_allowed_by_same_site(url, context)
+    }
+
+    /// CHIPS: a partitioned cookie is only sent in the partition it was stored in.
+    fn is_allowed_in_partition(&self, context: &SameSiteContext) -> bool {
+        if !self.partitioned {
+            return true;
+        }
+        match (&self.partition_key, context.site_for_cookies.as_deref()) {
+            (Some(stored_key), Some(requesting_key)) => stored_key == requesting_key,
+            // The cookie was stored without a partition, or the retrieving request has no known
+            // top-level site, so there is no partition to compare against.
+            _ => true,
+        }
+    }
+
+    /// RFC 6265bis: whether the cookie's `SameSite` attribute allows it to be sent for a retrieval
+    /// of `url` made from `context`.
+    fn is_allowed_by_same_site(&self, url: &ServoUrl, context: &SameSiteContext) -> bool {
+        let Some(site) = context.site_for_cookies.as_deref() else {
+            // The site the retrieval is made from is unknown, so no same-site checks apply.
+            return true;
+        };
+
+        // `new_wrapped` always records a domain, but a cookie deserialized from a jar written
+        // without one is matched against the host it is being retrieved for, which is the host the
+        // cookie was originally scoped to.
+        let cookie_domain = self.cookie.domain().or(url.host_str()).unwrap_or("");
+        let same_site = is_same_site(cookie_domain, site);
+        match self.cookie.same_site() {
+            // `SameSite=None` cookies are sent for any site. They are required to be `Secure`,
+            // which is enforced when the cookie is stored.
+            Some(SameSite::None) => true,
+            Some(SameSite::Strict) => same_site,
+            // `Lax`, and cookies without a `SameSite` attribute, which browsers treat as `Lax`:
+            // sent same-site, and on top-level navigations with a safe method.
+            _ => same_site || (context.is_top_level_navigation && context.is_safe_method),
+        }
     }
 
     /// <https://www.ietf.org/archive/id/draft-ietf-httpbis-rfc6265bis-20.html#name-dates>
@@ -503,8 +613,8 @@ impl ServoCookie {
         let (_, date_tokens) = cookie_date(string_in_bytes).ok()?;
         for date_token in date_tokens {
             // Step 2.1. If the found-time flag is not set and the token matches the time production,
-            if time_value.is_none() &&
-                let Ok((_, result)) = time(date_token)
+            if time_value.is_none()
+                && let Ok((_, result)) = time(date_token)
             {
                 // set the found-time flag and set the hour-value, minute-value, and
                 // second-value to the numbers denoted by the digits in the date-token,
@@ -522,8 +632,8 @@ impl ServoCookie {
 
             // Step 2.2. If the found-day-of-month flag is not set and the date-token matches the
             // day-of-month production,
-            if day_of_month_value.is_none() &&
-                let Ok((_, result)) = day_of_month(date_token)
+            if day_of_month_value.is_none()
+                && let Ok((_, result)) = day_of_month(date_token)
             {
                 // set the found-day-of-month flag and set the day-of-month-value to the number
                 // denoted by the date-token.
@@ -533,8 +643,8 @@ impl ServoCookie {
             }
 
             // Step 2.3. If the found-month flag is not set and the date-token matches the month production,
-            if month_value.is_none() &&
-                let Ok((_, result)) = month(date_token)
+            if month_value.is_none()
+                && let Ok((_, result)) = month(date_token)
             {
                 // set the found-month flag and set the month-value to the month denoted by the date-token.
                 month_value = Some(result);
@@ -543,8 +653,8 @@ impl ServoCookie {
             }
 
             // Step 2.4. If the found-year flag is not set and the date-token matches the year production,
-            if year_value.is_none() &&
-                let Ok((_, result)) = year(date_token)
+            if year_value.is_none()
+                && let Ok((_, result)) = year(date_token)
             {
                 // set the found-year flag and set the year-value to the number denoted by the date-token.
                 year_value = parse_ascii_i32(result);
@@ -555,46 +665,46 @@ impl ServoCookie {
 
         // Step 3. If the year-value is greater than or equal to 70 and less than or equal to 99,
         // increment the year-value by 1900.
-        if let Some(value) = year_value &&
-            (70..=99).contains(&value)
+        if let Some(value) = year_value
+            && (70..=99).contains(&value)
         {
             year_value = Some(value + 1900);
         }
 
         // Step 4. If the year-value is greater than or equal to 0 and less than or equal to 69,
         // increment the year-value by 2000.
-        if let Some(value) = year_value &&
-            (0..=69).contains(&value)
+        if let Some(value) = year_value
+            && (0..=69).contains(&value)
         {
             year_value = Some(value + 2000);
         }
 
         // Step 5. Abort these steps and fail to parse the cookie-date if:
         // * at least one of the found-day-of-month, found-month, found-year, or found-time flags is not set,
-        if day_of_month_value.is_none() ||
-            month_value.is_none() ||
-            year_value.is_none() ||
-            time_value.is_none()
+        if day_of_month_value.is_none()
+            || month_value.is_none()
+            || year_value.is_none()
+            || time_value.is_none()
         {
             return None;
         }
         // * the day-of-month-value is less than 1 or greater than 31,
-        if let Some(value) = day_of_month_value &&
-            !(1..=31).contains(&value)
+        if let Some(value) = day_of_month_value
+            && !(1..=31).contains(&value)
         {
             return None;
         }
         // * the year-value is less than 1601,
-        if let Some(value) = year_value &&
-            value < 1601
+        if let Some(value) = year_value
+            && value < 1601
         {
             return None;
         }
         // * the hour-value is greater than 23,
         // * the minute-value is greater than 59, or
         // * the second-value is greater than 59.
-        if let Some((hour_value, minute_value, second_value)) = time_value &&
-            (hour_value > 23 || minute_value > 59 || second_value > 59)
+        if let Some((hour_value, minute_value, second_value)) = time_value
+            && (hour_value > 23 || minute_value > 59 || second_value > 59)
         {
             return None;
         }

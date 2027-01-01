@@ -11,25 +11,35 @@ use std::os::raw;
 use std::ptr::{self, NonNull};
 
 use js::context::{JSContext, NoGC};
-use js::conversions::ToJSValConvertible;
+use js::conversions::{ToJSValConvertible, jsstr_to_string};
 use js::glue::{
     CopyJSStructuredCloneData, GetLengthOfJSStructuredCloneData, WriteBytesToJSStructuredCloneData,
 };
 use js::jsapi::{
-    CloneDataPolicy, HandleObject as RawHandleObject, Heap, JS_ReadUint32Pair,
-    JS_STRUCTURED_CLONE_VERSION, JS_WriteUint32PairUnchecked, JSContext as RawJSContext, JSObject,
-    JSStructuredCloneCallbacks, JSStructuredCloneReader, JSStructuredCloneWriter,
-    MutableHandleObject as RawMutableHandleObject, StructuredCloneScope, TransferableOwnership,
+    CloneDataPolicy, ESClass, ExceptionStackBehavior, HandleObject as RawHandleObject, Heap,
+    JS_ReadUint32Pair, JS_STRUCTURED_CLONE_VERSION, JS_WriteUint32PairUnchecked,
+    JSContext as RawJSContext, JSObject, JSStructuredCloneCallbacks, JSStructuredCloneReader,
+    JSStructuredCloneWriter, MutableHandleObject as RawMutableHandleObject, StructuredCloneScope,
+    TransferableOwnership,
 };
-use js::jsval::UndefinedValue;
+use js::jsval::{ObjectValue, UndefinedValue};
 use js::realm::CurrentRealm;
-use js::rust::wrappers2::{JS_ReadStructuredClone, JS_WriteStructuredClone};
+use js::rust::wrappers2::{
+    CurrentGlobalOrNull, GetBuiltinClass, IsArray, JS_ClearPendingException,
+    JS_GetPendingException, JS_GetProperty, JS_ReadStructuredClone, JS_ValueToSource,
+    JS_WriteStructuredClone,
+};
 use js::rust::{
-    CustomAutoRooterGuard, HandleValue, JSAutoStructuredCloneBufferWrapper, MutableHandleValue,
+    CustomAutoRooterGuard, HandleValue, IdVector, JSAutoStructuredCloneBufferWrapper,
+    MutableHandleValue,
 };
 use rustc_hash::FxHashMap;
 use script_bindings::conversions::IDLInterface;
-use script_bindings::js::JS_IsExceptionPending;
+use script_bindings::conversions::get_dom_class;
+use script_bindings::js::{
+    GetPropertyKeys, JS_GetPropertyById, JS_GetPrototype, JS_IdToValue, JS_IsExceptionPending,
+    JS_SetPendingException,
+};
 use script_bindings::serializable::Serializable;
 use script_bindings::structuredclone::{
     StructuredData, StructuredDataReader, StructuredDataWriter,
@@ -65,6 +75,555 @@ use crate::dom::types::{
     QuotaExceededError, TransformStream,
 };
 use crate::realms::enter_auto_realm;
+
+// ---- Structured-clone diagnostics (LUCINANET_CLONE_DEBUG=1) -----------------------------
+//
+// Ephemeral discovery aid (spec 08): when a clone is refused, print the refused value's
+// class, prototype chain, best-effort property path from the root, and the operation. Read
+// only; the behaviour is unchanged unless the environment variable is set. The native
+// refusal (`mozjs-sys/src/engine/clone.rs` `data_clone_error`) never calls back into the
+// embedder, so to learn which sub-value the glue refused we walk the root ourselves here.
+
+use std::cell::{Cell, RefCell};
+use std::sync::OnceLock;
+
+fn clone_debug_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LUCINANET_CLONE_DEBUG")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+thread_local! {
+    static CLONE_OP: RefCell<&'static str> = const { RefCell::new("(unlabeled)") };
+    /// Nodes visited by the current diagnostic walk, to bound pathological payloads.
+    static CLONE_WALK_VISITS: Cell<usize> = const { Cell::new(0) };
+    /// Standalone serializations left in the current probe search.
+    static CLONE_PROBE_TRIES: Cell<i32> = const { Cell::new(0) };
+}
+
+/// Ask the serializer what it refuses, rather than inferring it. Off by default because it
+/// re-enters `JS_WriteStructuredClone` once per candidate.
+fn clone_probe_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LUCINANET_CLONE_PROBE")
+            .map(|v| v == "1")
+            .unwrap_or(false)
+    })
+}
+
+/// Search bounds for the diagnostic walker. YouTube's state payload is deep and wide, so the
+/// offending sub-value can sit far from the root; these are generous but capped by the visit
+/// budget below.
+const CLONE_WALK_MAX_DEPTH: usize = 32;
+const CLONE_WALK_MAX_KEYS: usize = 128;
+const CLONE_WALK_MAX_LINES: usize = 1500;
+const CLONE_WALK_MAX_VISITS: usize = 40_000;
+/// Bounds for the opt-in probe, which costs one real serialization per candidate.
+const CLONE_PROBE_MAX_DEPTH: usize = 8;
+const CLONE_PROBE_MAX_TRIES: i32 = 600;
+
+/// Prototypes that `write_object` dispatches on *before* it ever reaches `is_plain_object`
+/// (`mozjs-sys/src/engine/clone.rs:285-331`): a value carrying one of these is serialized by tag,
+/// not refused by the prototype gate. Matched by prototype constructor name, so it is a filter for
+/// the structural hint, not a second implementation of the spec — the probe asks the serializer.
+/// Typed arrays are covered by the `Array` suffix at the use site.
+const GLUE_TAGGED_PROTOS: [&str; 23] = [
+    "Array",
+    "Date",
+    "RegExp",
+    "Map",
+    "Set",
+    "WeakMap",
+    "WeakSet",
+    "Error",
+    "EvalError",
+    "RangeError",
+    "ReferenceError",
+    "SyntaxError",
+    "TypeError",
+    "URIError",
+    "ArrayBuffer",
+    "SharedArrayBuffer",
+    "DataView",
+    "Boolean",
+    "Number",
+    "String",
+    "BigInt",
+    "Function",
+    "Promise",
+];
+
+/// A reflected DOM object: `write_object` sends it to `embed::is_host_object` -> `write_host`
+/// (clone.rs:327) and the engine's own callback, so whatever refuses it is not the prototype gate.
+/// `GetBuiltinClass` cannot tell these apart from page objects in this engine (it answers
+/// `ESClass::Other` for `new F()` instances too), hence the binding's own class check.
+unsafe fn is_dom_host_object(obj: *mut JSObject) -> bool {
+    matches!(unsafe { get_dom_class(obj) }, Ok(_))
+}
+
+/// Best-effort record of which API triggered the next clone. Diagnostic only.
+pub(crate) fn note_clone_operation(op: &'static str) {
+    if clone_debug_enabled() {
+        CLONE_OP.with(|c| *c.borrow_mut() = op);
+    }
+}
+
+unsafe fn value_to_string(cx: &mut JSContext, v: HandleValue) -> String {
+    match std::ptr::NonNull::new(unsafe { JS_ValueToSource(cx, v) }) {
+        Some(s) => unsafe { jsstr_to_string(cx, s) },
+        None => String::new(),
+    }
+}
+
+/// A JS string value's *contents*, unquoted. `JS_ValueToSource` wraps strings in one pair of
+/// double quotes; stripping that pair recovers the contents, so comparisons like
+/// `ctor == "Object"` and the surfaced DOMException message are exact. Non-string values fall
+/// back to their source form.
+unsafe fn string_contents(cx: &mut JSContext, v: HandleValue) -> String {
+    let src = unsafe { value_to_string(cx, v) };
+    if v.is_string() {
+        if let Some(inner) = src.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            return inner.to_string();
+        }
+    }
+    src
+}
+
+unsafe fn property_name(cx: &mut JSContext, obj: js::rust::HandleObject, name: &[u8]) -> String {
+    let cname = name.as_ptr() as *const raw::c_char;
+    rooted!(&in(cx) let mut v = UndefinedValue());
+    if !JS_GetProperty(cx, obj, cname, v.handle_mut()) {
+        return String::new();
+    }
+    unsafe { string_contents(cx, v.handle()) }
+}
+
+/// `obj.constructor.name`, empty if absent.
+unsafe fn constructor_name(cx: &mut JSContext, obj: js::rust::HandleObject) -> String {
+    rooted!(&in(cx) let mut ctor = UndefinedValue());
+    let cname = b"constructor\0".as_ptr() as *const raw::c_char;
+    if !JS_GetProperty(cx, obj, cname, ctor.handle_mut()) || !ctor.is_object() {
+        return String::new();
+    }
+    rooted!(&in(cx) let ctor_obj = ctor.get().to_object());
+    unsafe { property_name(cx, ctor_obj.handle(), b"name\0") }
+}
+
+/// The current realm's `%Object.prototype%`, which is the one value the glue's `is_plain_object`
+/// compares every prototype against (`mozjs-sys/src/engine/clone.rs:436`, read-only here). `None`
+/// if it cannot be named, in which case callers fall back to a looser test.
+unsafe fn realm_object_prototype(cx: &mut JSContext) -> Option<*mut JSObject> {
+    let global = unsafe { CurrentGlobalOrNull(cx) };
+    if global.is_null() {
+        return None;
+    }
+    rooted!(&in(cx) let gval = ObjectValue(global));
+    rooted!(&in(cx) let gobj = gval.get().to_object());
+    rooted!(&in(cx) let mut ctor = UndefinedValue());
+    let oname = b"Object\0".as_ptr() as *const raw::c_char;
+    if !JS_GetProperty(cx, gobj.handle(), oname, ctor.handle_mut()) || !ctor.is_object() {
+        return None;
+    }
+    rooted!(&in(cx) let ctor_obj = ctor.get().to_object());
+    rooted!(&in(cx) let mut proto = UndefinedValue());
+    let pname = b"prototype\0".as_ptr() as *const raw::c_char;
+    if !JS_GetProperty(cx, ctor_obj.handle(), pname, proto.handle_mut()) || !proto.is_object() {
+        return None;
+    }
+    rooted!(&in(cx) let proto_obj = proto.get().to_object());
+    Some(proto_obj.handle().get())
+}
+
+/// How a value looks to the glue: its builtin class, its own constructor name and the constructor
+/// name of its prototype, plus whether that prototype is the realm's `Object.prototype`.
+unsafe fn clone_debug_shape(
+    cx: &mut JSContext,
+    val: HandleValue,
+    objproto: Option<*mut JSObject>,
+) -> String {
+    if val.is_symbol() {
+        return "symbol".to_owned();
+    }
+    if !val.is_object() {
+        return format!("primitive `{}`", unsafe { value_to_string(cx, val) });
+    }
+    rooted!(&in(cx) let o = val.to_object());
+    let mut esclass = ESClass::Other;
+    let got = GetBuiltinClass(cx, o.handle(), &mut esclass as *mut _);
+    let ctor = unsafe { constructor_name(cx, o.handle()) };
+    rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
+    let have_proto = JS_GetPrototype(cx, o.handle(), proto.handle_mut()) && !proto.is_null();
+    let pctor = if have_proto {
+        unsafe { constructor_name(cx, proto.handle()) }
+    } else {
+        String::new()
+    };
+    let same = match objproto {
+        Some(p) => have_proto && proto.handle().get() == p,
+        None => have_proto && pctor == "Object",
+    };
+    let proto_desc = if !have_proto {
+        "null".to_owned()
+    } else {
+        format!(
+            "ctor={pctor}{}",
+            if same {
+                ", realm Object.prototype"
+            } else {
+                ", NOT the realm's Object.prototype"
+            }
+        )
+    };
+    format!(
+        "esclass={:?} ctor={:?} prototype[{}]{}",
+        if got { esclass } else { ESClass::Other },
+        ctor,
+        proto_desc,
+        match own_key_count(cx, o.handle()) {
+            Some(n) => format!(" ownKeys={n}"),
+            None => String::new(),
+        }
+    )
+}
+
+/// Own enumerable string keys of an object, if they can be read.
+unsafe fn own_key_count(cx: &mut JSContext, obj: js::rust::HandleObject) -> Option<usize> {
+    let mut ids = IdVector::new(cx);
+    if !GetPropertyKeys(cx, obj, js::jsapi::JSITER_OWNONLY, ids.handle_mut()) {
+        return None;
+    }
+    Some(ids.len())
+}
+
+/// Ask the serializer about one value on its own. `Some(true)` = it refuses this value,
+/// `Some(false)` = it serializes it, `None` = not asked (a reflected DOM object, or the budget is
+/// spent). Nothing is transferred: the transfer list is empty, so asking copies and detaches
+/// nothing the page owns.
+unsafe fn clone_probe_verdict(cx: &mut JSContext, val: HandleValue) -> Option<bool> {
+    if !val.is_object() || CLONE_PROBE_TRIES.with(|t| t.get()) <= 0 {
+        return None;
+    }
+    rooted!(&in(cx) let o = val.to_object());
+    if unsafe { is_dom_host_object(o.handle().get()) } {
+        return None;
+    }
+    CLONE_PROBE_TRIES.with(|t| t.set(t.get() - 1));
+    let mut sc_writer = StructuredDataWriter::default();
+    let sc_writer_ptr = &mut sc_writer as *mut _;
+    let scbuf = JSAutoStructuredCloneBufferWrapper::new(
+        StructuredCloneScope::DifferentProcess,
+        &STRUCTURED_CLONE_CALLBACKS,
+    );
+    let scdata = unsafe { &mut ((*scbuf.as_raw_ptr()).data_) };
+    let policy = CloneDataPolicy {
+        allowIntraClusterClonableSharedObjects_: false,
+        allowSharedMemoryObjects_: false,
+    };
+    rooted!(&in(cx) let mut transfer = UndefinedValue());
+    let ok = unsafe {
+        JS_WriteStructuredClone(
+            cx,
+            val,
+            scdata,
+            StructuredCloneScope::DifferentProcess,
+            &policy,
+            &STRUCTURED_CLONE_CALLBACKS,
+            sc_writer_ptr as *mut raw::c_void,
+            transfer.handle(),
+        )
+    };
+    if JS_IsExceptionPending(cx) {
+        unsafe { JS_ClearPendingException(cx) };
+    }
+    Some(!ok)
+}
+
+/// Narrow a refused clone down to one value by asking the serializer about each sub-value in turn.
+/// Returns true once it has printed the smallest candidate that still fails on its own.
+#[cfg_attr(crown, allow(crown::unrooted_must_root_lint::must_root))]
+unsafe fn clone_debug_probe(
+    cx: &mut JSContext,
+    path: &str,
+    val: HandleValue,
+    depth: usize,
+    objproto: Option<*mut JSObject>,
+    lines: &mut Vec<String>,
+) -> bool {
+    let verdict = unsafe { clone_probe_verdict(cx, val) };
+    // Descend when this value fails or when it could not be asked; stop at one the serializer
+    // accepts, because a refusal inside it would not have been reached in the first place.
+    if !matches!(verdict, Some(false)) && depth < CLONE_PROBE_MAX_DEPTH && val.is_object() {
+        rooted!(&in(cx) let o = val.to_object());
+        let mut ids = IdVector::new(cx);
+        if GetPropertyKeys(cx, o.handle(), js::jsapi::JSITER_OWNONLY, ids.handle_mut()) {
+            for id in ids.iter().take(CLONE_WALK_MAX_KEYS) {
+                if CLONE_PROBE_TRIES.with(|t| t.get()) <= 0 {
+                    break;
+                }
+                rooted!(&in(cx) let id = *id);
+                rooted!(&in(cx) let mut keyv = UndefinedValue());
+                let key = if JS_IdToValue(cx, id.handle().get(), keyv.handle_mut()) {
+                    unsafe { value_to_string(cx, keyv.handle()) }
+                } else {
+                    String::from("(key?)")
+                };
+                rooted!(&in(cx) let mut child = UndefinedValue());
+                if !JS_GetPropertyById(cx, o.handle(), id.handle(), child.handle_mut()) {
+                    if JS_IsExceptionPending(cx) {
+                        unsafe { JS_ClearPendingException(cx) };
+                    }
+                    continue;
+                }
+                let childpath = format!("{path}.{key}");
+                if unsafe {
+                    clone_debug_probe(cx, &childpath, child.handle(), depth + 1, objproto, lines)
+                } {
+                    return true;
+                }
+            }
+        }
+    }
+    if verdict == Some(true) {
+        lines.push(format!(
+            "{path}: SERIALIZER REFUSES THIS VALUE ON ITS OWN -- {}",
+            unsafe { clone_debug_shape(cx, val, objproto) }
+        ));
+        return true;
+    }
+    false
+}
+
+#[cfg_attr(crown, allow(crown::unrooted_must_root_lint::must_root))]
+unsafe fn clone_debug_walk(
+    cx: &mut JSContext,
+    path: &str,
+    val: HandleValue,
+    depth: usize,
+    objproto: Option<*mut JSObject>,
+    seen: &mut Vec<*mut JSObject>,
+    lines: &mut Vec<String>,
+) {
+    let visits = CLONE_WALK_VISITS.with(|v| {
+        let n = v.get() + 1;
+        v.set(n);
+        n
+    });
+    if lines.len() >= CLONE_WALK_MAX_LINES || visits > CLONE_WALK_MAX_VISITS {
+        return;
+    }
+    if val.is_symbol() {
+        lines.push(format!(
+            "{path}: symbol  <-- glue REFUSES (data_clone_error)"
+        ));
+        return;
+    }
+    if !val.is_object() {
+        return;
+    }
+    rooted!(&in(cx) let obj = val.to_object());
+    let ptr = obj.handle().get();
+    if seen.contains(&ptr) {
+        lines.push(format!("{path}: [cyclic reference]"));
+        return;
+    }
+    seen.push(ptr);
+    let mut esclass = ESClass::Other;
+    let got = GetBuiltinClass(cx, obj.handle(), &mut esclass as *mut _);
+    if got && esclass == ESClass::Function {
+        let name = unsafe { constructor_name(cx, obj.handle()) };
+        lines.push(format!(
+            "{path}: function {name}  <-- glue REFUSES (data_clone_error)"
+        ));
+        seen.pop();
+        return;
+    }
+    // The glue's `is_plain_object` (clone.rs:436) accepts a prototype only when it *is* the current
+    // realm's `%Object.prototype%`, or when there is none. A constructor name of "Object" is not
+    // enough: `Object.create(base)` and an object from an iframe both read
+    // `constructor.name === "Object"` and are both refused, so compare identity.
+    //
+    // `esclass` is no use for spotting the ordinary objects here: this engine reports
+    // `ESClass::Other` for values a page constructed with `new F()` — exactly what the gate refuses
+    // — and for DOM objects too. So the test runs on any object that is not a DOM reflection and
+    // not an array, with the prototypes the glue serializes by tag filtered out by name.
+    let mut is_array = false;
+    let array_known = IsArray(cx, obj.handle(), &mut is_array);
+    let skip = unsafe { is_dom_host_object(ptr) } || (array_known && is_array);
+    if !skip {
+        rooted!(&in(cx) let mut proto = ptr::null_mut::<JSObject>());
+        if JS_GetPrototype(cx, obj.handle(), proto.handle_mut()) && !proto.is_null() {
+            let pctor = unsafe { constructor_name(cx, proto.handle()) };
+            let refused = match objproto {
+                Some(p) => proto.handle().get() != p,
+                // No realm prototype to compare with: fall back to the looser name test so the
+                // walker does not report every object as an offender.
+                None => pctor.is_empty() || pctor != "Object",
+            };
+            let tagged = GLUE_TAGGED_PROTOS.contains(&pctor.as_str()) || pctor.ends_with("Array");
+            if pctor == "Function" {
+                // A callable, whatever `GetBuiltinClass` makes of it: spec step 22 refuses it and
+                // so does the glue, at the same fall-through.
+                let name = unsafe { constructor_name(cx, obj.handle()) };
+                lines.push(format!(
+                    "{path}: function {name}  <-- glue REFUSES (data_clone_error)"
+                ));
+            } else if refused && !tagged {
+                lines.push(format!(
+                    "{path}: ordinary object, prototype ctor={pctor}{}  <-- glue REFUSES (is_plain_object wants the current realm's Object.prototype)",
+                    if pctor == "Object" { ", not this realm's" } else { "" }
+                ));
+            }
+        }
+    }
+    if depth < CLONE_WALK_MAX_DEPTH {
+        unsafe { clone_debug_props(cx, path, obj.handle(), depth, objproto, seen, lines) };
+    }
+    seen.pop();
+}
+
+#[cfg_attr(crown, allow(crown::unrooted_must_root_lint::must_root))]
+unsafe fn clone_debug_props(
+    cx: &mut JSContext,
+    path: &str,
+    obj: js::rust::HandleObject,
+    depth: usize,
+    objproto: Option<*mut JSObject>,
+    seen: &mut Vec<*mut JSObject>,
+    lines: &mut Vec<String>,
+) {
+    let mut ids = IdVector::new(cx);
+    if !GetPropertyKeys(
+        cx,
+        obj,
+        js::jsapi::JSITER_OWNONLY | js::jsapi::JSITER_SYMBOLS,
+        ids.handle_mut(),
+    ) {
+        return;
+    }
+    for id in ids.iter().take(CLONE_WALK_MAX_KEYS) {
+        rooted!(&in(cx) let id = *id);
+        if id.is_symbol() {
+            rooted!(&in(cx) let mut keyv = UndefinedValue());
+            if JS_IdToValue(cx, id.handle().get(), keyv.handle_mut()) {
+                let key = unsafe { value_to_string(cx, keyv.handle()) };
+                lines.push(format!(
+                    "{path}.[{key}] (symbol key)  <-- glue REFUSES symbol keys"
+                ));
+            }
+            continue;
+        }
+        rooted!(&in(cx) let mut keyv = UndefinedValue());
+        let key = if JS_IdToValue(cx, id.handle().get(), keyv.handle_mut()) {
+            unsafe { value_to_string(cx, keyv.handle()) }
+        } else {
+            String::new()
+        };
+        rooted!(&in(cx) let mut child = UndefinedValue());
+        if !JS_GetPropertyById(cx, obj, id.handle(), child.handle_mut()) {
+            continue;
+        }
+        let childpath = format!("{path}.{key}");
+        unsafe {
+            clone_debug_walk(
+                cx,
+                &childpath,
+                child.handle(),
+                depth + 1,
+                objproto,
+                seen,
+                lines,
+            )
+        };
+    }
+}
+
+/// Log the refused value tree. Called from `write()` after a refused clone. Whatever exception the
+/// serializer left pending is saved and restored around this: reading properties can itself raise
+/// (a throwing getter), and a diagnostic must not change what `write()` decides to throw.
+unsafe fn clone_debug_refused(cx: &mut JSContext, root: HandleValue, reason: &str) {
+    let op = CLONE_OP.with(|c| *c.borrow());
+    CLONE_WALK_VISITS.with(|v| v.set(0));
+    let had_pending = JS_IsExceptionPending(cx);
+    rooted!(&in(cx) let mut saved = UndefinedValue());
+    if had_pending {
+        JS_GetPendingException(cx, saved.handle_mut());
+    }
+    // The very value the glue compares prototypes against.
+    let objproto = unsafe { realm_object_prototype(cx) };
+    if JS_IsExceptionPending(cx) {
+        JS_ClearPendingException(cx);
+    }
+
+    let mut lines = Vec::new();
+    let mut seen = Vec::new();
+    unsafe { clone_debug_walk(cx, "root", root, 0, objproto, &mut seen, &mut lines) };
+    let visits = CLONE_WALK_VISITS.with(|v| v.get());
+
+    // Ask the serializer about values one by one: it names the offender by verdict, not by guess.
+    let probed = clone_probe_enabled();
+    if probed {
+        CLONE_PROBE_TRIES.with(|t| t.set(CLONE_PROBE_MAX_TRIES));
+        unsafe { clone_debug_probe(cx, "root", root, 0, objproto, &mut lines) };
+    }
+    let probes = CLONE_PROBE_MAX_TRIES - CLONE_PROBE_TRIES.with(|t| t.get());
+
+    // Describe the root itself: a class instance or exotic host object at the top needs no descent.
+    let mut root_shape = String::new();
+    if root.is_object() {
+        rooted!(&in(cx) let o = root.to_object());
+        let mut esclass = ESClass::Other;
+        let _ = GetBuiltinClass(cx, o.handle(), &mut esclass as *mut _);
+        let ctor = unsafe { constructor_name(cx, o.handle()) };
+        let ordinary = esclass == ESClass::Object;
+        root_shape = format!(
+            " esclass_ordinary={ordinary} root_ctor={ctor:?} root_shape={}",
+            unsafe { clone_debug_shape(cx, root, objproto) }
+        );
+    }
+    println!(
+        "LUCINANET_CLONE: refused op={op} reason={reason} offenders={} nodes={visits}{root_shape} (searched depth<={CLONE_WALK_MAX_DEPTH}, keys<={CLONE_WALK_MAX_KEYS}/level, realm Object.prototype {})",
+        lines.len(),
+        if objproto.is_some() {
+            "read"
+        } else {
+            "UNREADABLE"
+        }
+    );
+    if probed {
+        println!(
+            "LUCINANET_CLONE: probe serializations used={probes} (depth<={CLONE_PROBE_MAX_DEPTH})"
+        );
+    }
+    for l in lines {
+        println!("LUCINANET_CLONE:   {l}");
+    }
+
+    if had_pending {
+        JS_SetPendingException(cx, saved.handle(), ExceptionStackBehavior::DoNotCapture);
+    } else {
+        JS_ClearPendingException(cx);
+    }
+}
+
+/// The message of a pending native clone-refusal `Error`, if the pending exception is one.
+/// A script-thrown error (e.g. a throwing getter) returns `None` so it propagates intact.
+unsafe fn pending_clone_refusal_message(cx: &mut JSContext) -> Option<String> {
+    rooted!(&in(cx) let mut ex = UndefinedValue());
+    if !JS_GetPendingException(cx, ex.handle_mut()) || !ex.is_object() {
+        return None;
+    }
+    rooted!(&in(cx) let ex_obj = ex.get().to_object());
+    let msg = unsafe { property_name(cx, ex_obj.handle(), b"message\0") };
+    if msg.contains("could not be cloned") {
+        Some(msg)
+    } else {
+        None
+    }
+}
 
 // TODO: Should we add Min and Max const to https://github.com/servo/rust-mozjs/blob/master/src/consts.rs?
 // TODO: Determine for sure which value Min and Max should have.
@@ -172,11 +731,12 @@ unsafe fn read_object<T: Serializable<crate::DomTypeHolder>>(
     let mut name_space: u32 = 0;
     let mut index: u32 = 0;
     unsafe {
-        assert!(JS_ReadUint32Pair(
-            r,
-            &mut name_space as *mut u32,
-            &mut index as *mut u32
-        ));
+        if !JS_ReadUint32Pair(r, &mut name_space as *mut u32, &mut index as *mut u32) {
+            // LucinaNet (LN-C051): a poisoned or terminated engine answers false and leaves the
+            // pair unread. That is this reader's own failure, not a broken invariant, and the
+            // caller already has the null answer for a clone it could not read.
+            return ptr::null_mut();
+        }
     }
     let storage_key = StorageKey { index, name_space };
 
@@ -220,16 +780,13 @@ unsafe fn write_object<T: Serializable<crate::DomTypeHolder>>(
         let storage_key = StorageKey::new(new_id);
 
         unsafe {
-            assert!(JS_WriteUint32PairUnchecked(
-                w,
-                StructuredCloneTags::from(interface) as u32,
-                0
-            ));
-            assert!(JS_WriteUint32PairUnchecked(
-                w,
-                storage_key.name_space,
-                storage_key.index
-            ));
+            // LucinaNet (LN-C051): refused, so nothing was written; `false` is this writer's own
+            // failure and the clone reports it, instead of an assert turning a refusal into a panic.
+            if !JS_WriteUint32PairUnchecked(w, StructuredCloneTags::from(interface) as u32, 0)
+                || !JS_WriteUint32PairUnchecked(w, storage_key.name_space, storage_key.index)
+            {
+                return false;
+            }
         }
         return true;
     }
@@ -245,32 +802,38 @@ unsafe extern "C" fn read_callback(
     _data: u32,
     closure: *mut raw::c_void,
 ) -> *mut JSObject {
-    assert!(
-        tag < StructuredCloneTags::Max as u32,
-        "tag should be lower than StructuredCloneTags::Max"
-    );
-    assert!(
-        tag > StructuredCloneTags::Min as u32,
-        "tag should be higher than StructuredCloneTags::Min"
-    );
+    let mut wrap_result = ptr::null_mut();
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> *mut JSObject {
+            assert!(
+                tag < StructuredCloneTags::Max as u32,
+                "tag should be lower than StructuredCloneTags::Max"
+            );
+            assert!(
+                tag > StructuredCloneTags::Min as u32,
+                "tag should be higher than StructuredCloneTags::Min"
+            );
 
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
+            let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+            let mut realm = CurrentRealm::assert(cx);
+            let global = GlobalScope::from_current_realm(&mut realm);
 
-    for serializable in SerializableInterface::iter() {
-        if tag == StructuredCloneTags::from(serializable) as u32 {
-            let reader = reader_for_type(serializable);
-            return unsafe { reader(cx, &global, r, sc_reader) };
-        }
-    }
+            for serializable in SerializableInterface::iter() {
+                if tag == StructuredCloneTags::from(serializable) as u32 {
+                    let reader = reader_for_type(serializable);
+                    return unsafe { reader(cx, &global, r, sc_reader) };
+                }
+            }
 
-    ptr::null_mut()
+            ptr::null_mut()
+        })()
+    });
+    wrap_result
 }
 
 enum OperationError {
@@ -330,22 +893,36 @@ unsafe extern "C" fn write_callback(
     _same_process_scope_required: *mut bool,
     closure: *mut raw::c_void,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
+            let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
 
-    let mut realm = CurrentRealm::assert(cx);
-    let global = GlobalScope::from_current_realm(&mut realm);
+            let mut realm = CurrentRealm::assert(cx);
+            let global = GlobalScope::from_current_realm(&mut realm);
 
-    for serializable in SerializableInterface::iter() {
-        let serializer = serialize_for_type(serializable);
-        if let Ok(result) = unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) } {
-            return result;
-        }
-    }
-    false
+            for serializable in SerializableInterface::iter() {
+                let serializer = serialize_for_type(serializable);
+                if let Ok(result) =
+                    unsafe { serializer(cx, serializable, obj, &global, w, sc_writer) }
+                {
+                    return result;
+                }
+            }
+            if clone_debug_enabled() {
+                rooted!(&in(cx) let ov = unsafe { obj.get() });
+                let name = unsafe { constructor_name(cx, ov.handle()) };
+                let op = CLONE_OP.with(|c| *c.borrow());
+                println!("LUCINANET_CLONE: write_callback refused host object ctor={name} op={op}");
+            }
+            false
+        })()
+    });
+    wrap_result
 }
 
 fn receiver_for_type(
@@ -424,25 +1001,33 @@ unsafe extern "C" fn read_transfer_callback(
     closure: *mut raw::c_void,
     return_object: RawMutableHandleObject,
 ) -> bool {
-    let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    let mut realm = CurrentRealm::assert(&mut cx);
-    let owner = GlobalScope::from_current_realm(&mut realm);
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let sc_reader = unsafe { &mut *(closure as *mut StructuredDataReader<'_>) };
+            let mut cx = unsafe {
+                // This is safe because we are in SM hook
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
+                )
+            };
+            let mut realm = CurrentRealm::assert(&mut cx);
+            let owner = GlobalScope::from_current_realm(&mut realm);
 
-    for transferrable in TransferrableInterface::iter() {
-        if tag == StructuredCloneTags::from(transferrable) as u32 {
-            let transfer_receiver = receiver_for_type(transferrable);
-            if transfer_receiver(&mut realm, &owner, sc_reader, extra_data, return_object).is_ok() {
-                return true;
+            for transferrable in TransferrableInterface::iter() {
+                if tag == StructuredCloneTags::from(transferrable) as u32 {
+                    let transfer_receiver = receiver_for_type(transferrable);
+                    if transfer_receiver(&mut realm, &owner, sc_reader, extra_data, return_object)
+                        .is_ok()
+                    {
+                        return true;
+                    }
+                }
             }
-        }
-    }
-    false
+            false
+        })()
+    });
+    wrap_result
 }
 
 unsafe fn try_transfer<T: Transferable + IDLInterface>(
@@ -515,40 +1100,46 @@ unsafe extern "C" fn write_transfer_callback(
     _content: *mut *mut raw::c_void,
     extra_data: *mut u64,
 ) -> bool {
-    let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
-    let mut cx = unsafe {
-        // This is safe because we are in SM hook
-        JSContext::from_ptr(
-            NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
-        )
-    };
-    for transferable in TransferrableInterface::iter() {
-        let try_transfer = transfer_for_type(transferable);
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            let sc_writer = unsafe { &mut *(closure as *mut StructuredDataWriter) };
+            let mut cx = unsafe {
+                // This is safe because we are in SM hook
+                JSContext::from_ptr(
+                    NonNull::new(cx).expect("JSContext pointer should not be null in SM hook"),
+                )
+            };
+            for transferable in TransferrableInterface::iter() {
+                let try_transfer = transfer_for_type(transferable);
 
-        let transfer_result = unsafe {
-            try_transfer(
-                transferable,
-                obj,
-                &mut cx,
-                sc_writer,
-                tag,
-                ownership,
-                extra_data,
-            )
-        };
-        match transfer_result {
-            Err(error) => match error {
-                OperationError::InterfaceDoesNotMatch => {},
-                OperationError::Exception(error) => {
-                    sc_writer.error = Some(error);
-                    return false;
-                },
-            },
-            Ok(..) => return true,
-        }
-    }
+                let transfer_result = unsafe {
+                    try_transfer(
+                        transferable,
+                        obj,
+                        &mut cx,
+                        sc_writer,
+                        tag,
+                        ownership,
+                        extra_data,
+                    )
+                };
+                match transfer_result {
+                    Err(error) => match error {
+                        OperationError::InterfaceDoesNotMatch => {},
+                        OperationError::Exception(error) => {
+                            sc_writer.error = Some(error);
+                            return false;
+                        },
+                    },
+                    Ok(..) => return true,
+                }
+            }
 
-    false
+            false
+        })()
+    });
+    wrap_result
 }
 
 unsafe extern "C" fn free_transfer_callback(
@@ -590,17 +1181,23 @@ unsafe extern "C" fn can_transfer_callback(
     _same_process_scope_required: *mut bool,
     _closure: *mut raw::c_void,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    let cx = &mut cx;
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            let cx = &mut cx;
 
-    for transferable in TransferrableInterface::iter() {
-        let can_transfer = unsafe { can_transfer_for_type(cx, transferable, obj) };
-        if let Ok(can_transfer) = can_transfer {
-            return can_transfer;
-        }
-    }
-    false
+            for transferable in TransferrableInterface::iter() {
+                let can_transfer = unsafe { can_transfer_for_type(cx, transferable, obj) };
+                if let Ok(can_transfer) = can_transfer {
+                    return can_transfer;
+                }
+            }
+            false
+        })()
+    });
+    wrap_result
 }
 
 unsafe extern "C" fn report_error_callback(
@@ -609,15 +1206,22 @@ unsafe extern "C" fn report_error_callback(
     closure: *mut raw::c_void,
     error_message: *const ::std::os::raw::c_char,
 ) {
-    let msg_result = unsafe { CStr::from_ptr(error_message).to_str().map(str::to_string) };
+    js::panic::wrap_panic(&mut || {
+        let msg_result = unsafe { CStr::from_ptr(error_message).to_str().map(str::to_string) };
 
-    if let Ok(msg) = msg_result {
-        let error = unsafe { &mut *(closure as *mut Option<Error>) };
+        if let Ok(msg) = msg_result {
+            let error = unsafe { &mut *(closure as *mut Option<Error>) };
 
-        if error.is_none() {
-            *error = Some(Error::DataClone(Some(msg)));
+            if clone_debug_enabled() {
+                let op = CLONE_OP.with(|c| *c.borrow());
+                println!("LUCINANET_CLONE: report_error msg={msg} op={op}");
+            }
+
+            if error.is_none() {
+                *error = Some(Error::DataClone(Some(msg)));
+            }
         }
-    }
+    });
 }
 
 unsafe extern "C" fn sab_cloned_callback(
@@ -673,13 +1277,36 @@ pub(crate) fn write(
             val.handle(),
         );
         if !result {
-            let error = if JS_IsExceptionPending(cx) {
-                Error::JSFailed
-            } else {
-                sc_writer.error.unwrap_or(Error::DataClone(None))
-            };
+            let engine_error = sc_writer.error.take();
+            let pending = JS_IsExceptionPending(cx);
 
-            return Err(error);
+            if clone_debug_enabled() {
+                let reason = match &engine_error {
+                    Some(_) => "engine-refusal",
+                    None if pending => "glue-or-script-exception",
+                    None => "unknown",
+                };
+                unsafe { clone_debug_refused(cx, message, reason) };
+            }
+
+            // Step 2: every refusal becomes a real "DataCloneError" DOMException (name
+            // `DataCloneError`, legacy code 25) at this single site, for every operation
+            // routed through here. A genuine JS exception, such as a getter that throws,
+            // still propagates unchanged.
+            if let Some(err) = engine_error {
+                if pending {
+                    unsafe { JS_ClearPendingException(cx) };
+                }
+                return Err(err);
+            }
+            if pending {
+                if let Some(msg) = unsafe { pending_clone_refusal_message(cx) } {
+                    unsafe { JS_ClearPendingException(cx) };
+                    return Err(Error::DataClone(Some(msg)));
+                }
+                return Err(Error::JSFailed);
+            }
+            return Err(Error::DataClone(None));
         }
 
         let nbytes = GetLengthOfJSStructuredCloneData(scdata);

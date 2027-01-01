@@ -1,5 +1,5 @@
 [package]
-name = "servo-media-thread"
+name = "lucina-media-thread"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

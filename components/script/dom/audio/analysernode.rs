@@ -81,9 +81,9 @@ impl AnalyserNodeMethods<crate::DomTypeHolder> for AnalyserNode {
             ))));
         }
 
-        if options.fftSize > 32768 ||
-            options.fftSize < 32 ||
-            (options.fftSize & (options.fftSize - 1) != 0)
+        if options.fftSize > 32768
+            || options.fftSize < 32
+            || (options.fftSize & (options.fftSize - 1) != 0)
         {
             return Err(Error::IndexSize(Some(
                 "fftSize must be a power of two between 32 and 32768".into(),

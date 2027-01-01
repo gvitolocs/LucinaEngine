@@ -480,15 +480,21 @@ unsafe extern "C" fn fun_to_string_hook(
     obj: RawHandleObject,
     _is_to_source: bool,
 ) -> *mut JSString {
-    unsafe {
-        let js_class = get_object_class(obj.get());
-        assert!(!js_class.is_null());
-        let repr = (*(js_class as *const NonCallbackInterfaceObjectClass)).representation;
-        assert!(!repr.is_empty());
-        let ret = JS_NewStringCopyN(cx, repr.as_ptr() as *const libc::c_char, repr.len());
-        assert!(!ret.is_null());
-        ret
-    }
+    let mut wrap_result = ptr::null_mut();
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> *mut JSString {
+            unsafe {
+                let js_class = get_object_class(obj.get());
+                assert!(!js_class.is_null());
+                let repr = (*(js_class as *const NonCallbackInterfaceObjectClass)).representation;
+                assert!(!repr.is_empty());
+                let ret = JS_NewStringCopyN(cx, repr.as_ptr() as *const libc::c_char, repr.len());
+                assert!(!ret.is_null());
+                ret
+            }
+        })()
+    });
+    wrap_result
 }
 
 fn create_unscopable_object(
@@ -544,10 +550,16 @@ unsafe extern "C" fn invalid_constructor(
     _argc: libc::c_uint,
     _vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { js::context::JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    throw_type_error(&mut cx, c"Illegal constructor.");
-    false
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { js::context::JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            throw_type_error(&mut cx, c"Illegal constructor.");
+            false
+        })()
+    });
+    wrap_result
 }
 
 unsafe extern "C" fn non_new_constructor(
@@ -555,10 +567,16 @@ unsafe extern "C" fn non_new_constructor(
     _argc: libc::c_uint,
     _vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { js::context::JSContext::from_ptr(NonNull::new(cx).unwrap()) };
-    throw_type_error(&mut cx, c"This constructor needs to be called with `new`.");
-    false
+    let mut wrap_result = false;
+    js::panic::wrap_panic(&mut || {
+        wrap_result = (|| -> bool {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { js::context::JSContext::from_ptr(NonNull::new(cx).unwrap()) };
+            throw_type_error(&mut cx, c"This constructor needs to be called with `new`.");
+            false
+        })()
+    });
+    wrap_result
 }
 
 pub(crate) enum ProtoOrIfaceIndex {
@@ -673,8 +691,8 @@ pub fn get_desired_proto(
             let global = GetNonCCWObjectGlobal(*new_target);
             let proto_or_iface_cache = get_proto_or_iface_array(global);
             desired_proto.set((*proto_or_iface_cache)[proto_id as usize]);
-            if *new_target != *original_new_target &&
-                !js::rust::wrappers2::JS_WrapObject(cx, desired_proto)
+            if *new_target != *original_new_target
+                && !js::rust::wrappers2::JS_WrapObject(cx, desired_proto)
             {
                 return Err(());
             }

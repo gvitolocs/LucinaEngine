@@ -12,7 +12,7 @@ use crate::dom::bindings::root::DomRoot;
 use crate::dom::document::Document;
 use crate::dom::html::htmlelement::HTMLElement;
 use crate::dom::node::virtualmethods::VirtualMethods;
-use crate::dom::node::{BindContext, Node};
+use crate::dom::node::Node;
 use crate::dom::userscripts::load_script;
 
 #[dom_struct]
@@ -54,10 +54,10 @@ impl VirtualMethods for HTMLHeadElement {
     fn super_type(&self) -> Option<&dyn VirtualMethods> {
         Some(self.upcast::<HTMLElement>() as &dyn VirtualMethods)
     }
-    fn bind_to_tree(&self, cx: &mut JSContext, context: &BindContext) {
+    fn post_connection_steps(&self, cx: &mut JSContext) {
         if let Some(s) = self.super_type() {
-            s.bind_to_tree(cx, context);
+            s.post_connection_steps(cx);
         }
-        load_script(self);
+        load_script(cx, self);
     }
 }

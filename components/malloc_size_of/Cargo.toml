@@ -1,5 +1,5 @@
 [package]
-name = "servo-malloc-size-of"
+name = "lucina-malloc-size-of"
 license = "MIT OR Apache-2.0"
 version.workspace = true
 authors.workspace = true
@@ -10,6 +10,7 @@ repository.workspace = true
 description.workspace = true
 
 [lib]
+name = "servo_malloc_size_of"
 path = "lib.rs"
 
 [dependencies]

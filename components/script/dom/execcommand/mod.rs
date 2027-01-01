@@ -6,3 +6,7 @@ pub(crate) mod basecommand;
 mod commands;
 pub(crate) mod contenteditable;
 pub(crate) mod execcommands;
+
+// Used by the paste handling of an editing context, which must insert text without going
+// through `execCommand` (the `dom_exec_command_enabled` pref is off by default).
+pub(crate) use commands::inserttext::execute_insert_text_command;

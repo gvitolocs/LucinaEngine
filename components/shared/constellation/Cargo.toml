@@ -1,5 +1,5 @@
 [package]
-name = "servo-constellation-traits"
+name = "lucina-constellation-traits"
 version.workspace = true
 authors.workspace = true
 license.workspace = true

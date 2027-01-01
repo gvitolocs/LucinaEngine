@@ -31,7 +31,7 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize,
     SizeConstraint,
 };
-use crate::style_ext::{AspectRatio, Display, DisplayInside, LayoutStyle};
+use crate::style_ext::{AspectRatio, ComputedValuesExt, Display, DisplayInside, LayoutStyle};
 use crate::table::Table;
 use crate::taffy::TaffyContainer;
 use crate::{ArcRefCell, PropagatedBoxTreeData};
@@ -192,9 +192,9 @@ impl IndependentFormattingContext {
 
                 // Some replaced elements can have inner widgets, e.g. `<video controls>`.
                 let node = node_and_style_info.node;
-                let should_make_widget = node.pseudo_element_chain().is_empty() &&
-                    node.is_root_of_user_agent_widget() &&
-                    !contents.is_content_replacement;
+                let should_make_widget = node.pseudo_element_chain().is_empty()
+                    && node.is_root_of_user_agent_widget()
+                    && !contents.is_content_replacement;
                 let widget = should_make_widget.then(|| {
                     Self::construct_for_widget(context, node_and_style_info, propagated_data)
                 });
@@ -640,8 +640,14 @@ impl IndependentFormattingContext {
             IndependentFormattingContextContents::Replaced(replaced, _) => {
                 replaced.preferred_aspect_ratio(self.style(), padding_border_sums)
             },
-            // TODO: support preferred aspect ratios on non-replaced boxes.
-            _ => None,
+            IndependentFormattingContextContents::Flow(..)
+            | IndependentFormattingContextContents::Flex(..)
+            | IndependentFormattingContextContents::Grid(..) => self
+                .style()
+                .preferred_aspect_ratio(None, padding_border_sums),
+            // Tables don't apply their preferred aspect ratio to the sizing of their box,
+            // because their block size is determined by their rows.
+            IndependentFormattingContextContents::Table(..) => None,
         }
     }
 

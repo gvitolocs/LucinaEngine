@@ -853,7 +853,11 @@ fn run_json_data_algorithm(cx: &mut js::context::JSContext, bytes: &[u8]) -> Fal
             rval.handle_mut(),
         ) {
             rooted!(&in(cx) let mut exception = UndefinedValue());
-            assert!(JS_GetPendingException(cx, exception.handle_mut()));
+            // LucinaNet (LN-C051): a poisoned engine refuses the parse and leaves nothing pending,
+            // so there is no exception to fetch. The caller rejects with `exception`, which stays
+            // undefined - the same answer as any body it could not consume, and no longer a panic
+            // on a thread that is already ending.
+            let _ = JS_GetPendingException(cx, exception.handle_mut());
             JS_ClearPendingException(cx);
             return Ok(FetchedData::JSException(RootedTraceableBox::from_box(
                 Heap::boxed(exception.get()),

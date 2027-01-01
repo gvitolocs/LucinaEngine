@@ -147,6 +147,8 @@ pub(crate) struct ImageInfo {
 #[derive(Debug, MallocSizeOf)]
 pub(crate) struct VideoInfo {
     pub image_key: Option<ImageKey>,
+    /// LucinaNet: the frame is YUV planes; `image_key` is then its Y plane.
+    pub yuv: Option<layout_api::MediaFrameYuv>,
     pub poster_or_src_url: Option<ServoUrl>,
 }
 
@@ -159,6 +161,8 @@ pub(crate) enum ReplacedContentKind {
     SVGElement {
         vector_image: Option<VectorImage>,
         has_viewbox: bool,
+        /// LucinaNet: the element, for the picture it showed before its subtree changed.
+        svg_id: uuid::Uuid,
     },
     Audio,
 }
@@ -176,8 +180,8 @@ impl ReplacedContentKind {
 
 impl ReplacedContents {
     pub fn for_element(node: ServoLayoutNode<'_>, context: &LayoutContext) -> Option<Self> {
-        if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute() &&
-            let Some(url) = try_to_parse_image_data_url(data_attribute_string)
+        if let Some(ref data_attribute_string) = node.as_typeless_object_with_data_attribute()
+            && let Some(url) = try_to_parse_image_data_url(data_attribute_string)
         {
             return Self::from_image_url(node, context, &ComputedUrl::Valid(ServoArc::new(url)));
         }
@@ -296,7 +300,16 @@ impl ReplacedContents {
             },
             // If `svg_source_result` is `Err()`, it means that the previous attempt
             // had errored, then don't attempt to serialize again.
-            Some(svg_source_result) => svg_source_result.ok(),
+            Some(svg_source_result) => {
+                // Let script re-check whether the page style baked into the serialised
+                // SVG is still current. It only dirties the node when it changed.
+                if svg_source_result.is_ok() {
+                    context
+                        .image_resolver
+                        .queue_svg_element_for_serialization(node);
+                }
+                svg_source_result.ok()
+            },
         };
 
         let cached_image = svg_source.and_then(|svg_source| {
@@ -323,6 +336,7 @@ impl ReplacedContents {
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox: svg_data.view_box_ratio.is_some(),
+                svg_id: svg_data.svg_id,
             },
             natural_size,
         )
@@ -332,8 +346,8 @@ impl ReplacedContents {
         // If the `content` property is a single image URL, non-replaced boxes
         // and images get replaced with the given image.
         if let Content::Items(GenericContentItems { items, .. }) =
-            node.style(&context.style_context).get_content() &&
-            let [GenericContentItem::Image(image)] = items.as_slice()
+            node.style(&context.style_context).get_content()
+            && let [GenericContentItem::Image(image)] = items.as_slice()
         {
             // Invalid images are treated as zero-sized.
             let mut replaced_contents = Self::from_image(node, context, image)
@@ -547,6 +561,7 @@ impl ReplacedContents {
                         natural_width: self.natural_size.width,
                         natural_height: self.natural_size.height,
                         selected: self.selected.clone(),
+                        yuv: None,
                     }))
                 })
                 .into_iter()
@@ -564,6 +579,7 @@ impl ReplacedContents {
                     natural_width: self.natural_size.width,
                     natural_height: self.natural_size.height,
                     selected: self.selected.clone(),
+                    yuv: video_info.yuv,
                 }))]
             },
             ReplacedContentKind::IFrame(iframe) => {
@@ -589,8 +605,8 @@ impl ReplacedContents {
                 }))]
             },
             ReplacedContentKind::Canvas(canvas_info) => {
-                if self.natural_size.width == Some(Au::zero()) ||
-                    self.natural_size.height == Some(Au::zero())
+                if self.natural_size.width == Some(Au::zero())
+                    || self.natural_size.height == Some(Au::zero())
                 {
                     return vec![];
                 }
@@ -611,51 +627,64 @@ impl ReplacedContents {
                     natural_width: self.natural_size.width,
                     natural_height: self.natural_size.height,
                     selected: self.selected.clone(),
+                    yuv: None,
                 }))]
             },
             ReplacedContentKind::SVGElement {
                 vector_image,
                 has_viewbox,
+                svg_id,
             } => {
-                let Some(vector_image) = vector_image else {
-                    return vec![];
+                // LucinaNet: while the changed subtree is serialised, parsed and rasterized, paint
+                // the picture the element showed before rather than nothing (an animated inline
+                // SVG otherwise blinks out for whole frames).
+                let fallback = || {
+                    layout_context
+                        .image_resolver
+                        .last_complete_svg_rasterization(svg_id)
                 };
+                let image_key = match vector_image {
+                    None => fallback(),
+                    Some(vector_image) => {
+                        if !has_viewbox {
+                            base.set_rect(
+                                PhysicalSize::new(
+                                    vector_image
+                                        .metadata
+                                        .width
+                                        .try_into()
+                                        .map_or(MAX_AU, Au::from_px),
+                                    vector_image
+                                        .metadata
+                                        .height
+                                        .try_into()
+                                        .map_or(MAX_AU, Au::from_px),
+                                )
+                                .into(),
+                            );
+                        }
 
-                if !has_viewbox {
-                    base.set_rect(
-                        PhysicalSize::new(
-                            vector_image
-                                .metadata
-                                .width
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                            vector_image
-                                .metadata
-                                .height
-                                .try_into()
-                                .map_or(MAX_AU, Au::from_px),
-                        )
-                        .into(),
-                    );
-                }
+                        let scale = layout_context.style_context.device_pixel_ratio();
+                        let content_size = base.rect().size;
+                        let raster_size = Size2D::new(
+                            content_size.width.scale_by(scale.0).to_px(),
+                            content_size.height.scale_by(scale.0).to_px(),
+                        );
 
-                let scale = layout_context.style_context.device_pixel_ratio();
-                let content_size = base.rect().size;
-                let raster_size = Size2D::new(
-                    content_size.width.scale_by(scale.0).to_px(),
-                    content_size.height.scale_by(scale.0).to_px(),
-                );
-
-                let tag = self.base_fragment_info.tag.unwrap();
-                layout_context
-                    .image_resolver
-                    .rasterize_vector_image(
-                        vector_image.id,
-                        raster_size,
-                        tag.node,
-                        vector_image.svg_id,
-                    )
-                    .and_then(|image| image.id)
+                        let tag = self.base_fragment_info.tag.unwrap();
+                        layout_context
+                            .image_resolver
+                            .rasterize_vector_image(
+                                vector_image.id,
+                                raster_size,
+                                tag.node,
+                                vector_image.svg_id,
+                            )
+                            .and_then(|image| image.id)
+                            .or_else(fallback)
+                    },
+                };
+                image_key
                     .map(|image_key| {
                         Fragment::Image(Arc::new(ImageFragment {
                             base,
@@ -669,6 +698,7 @@ impl ReplacedContents {
                             natural_width: self.natural_size.width,
                             natural_height: self.natural_size.height,
                             selected: self.selected.clone(),
+                            yuv: None,
                         }))
                     })
                     .into_iter()

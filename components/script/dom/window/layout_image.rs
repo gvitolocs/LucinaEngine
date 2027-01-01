@@ -30,6 +30,9 @@ struct LayoutImageContext {
     cache: Arc<dyn ImageCache>,
     doc: Trusted<Document>,
     url: ServoUrl,
+    /// Whether `url` was registered as a load blocking the document's `load` event, and so has to
+    /// be finished once the response arrives.
+    blocking: bool,
 }
 
 impl FetchResponseListener for LayoutImageContext {
@@ -73,7 +76,9 @@ impl FetchResponseListener for LayoutImageContext {
             FetchResponseMsg::ProcessResponseEOF(request_id, response.clone(), timing.clone()),
         );
         network_listener::submit_timing(cx, global, &self, &response, &timing);
-        self.doc.root().finish_load(LoadType::Image(self.url), cx);
+        if self.blocking {
+            self.doc.root().finish_load(LoadType::Image(self.url), cx);
+        }
     }
 
     fn process_csp_violations(
@@ -108,11 +113,21 @@ pub(crate) fn fetch_image_for_layout(
     cache: Arc<dyn ImageCache>,
 ) {
     let document = node.owner_document();
+    // Even though https://github.com/w3c/csswg-drafts/issues/1088 has not been resolved,
+    // if we don't make this blocking we experience a lot of flakiness in WPT tests. These
+    // tests generally assume that `background-image` loads block the document load event.
+    // Hence we match other browsers behavior and make such fetches blocking.
+    //
+    // After the `load` event has fired there is nothing left for a fetch to delay, so an
+    // animation that swaps `background-image` every few seconds must not keep registering and
+    // un-registering blocking loads on an already-complete document.
+    let blocking = !document.loader().events_inhibited();
     let context = LayoutImageContext {
         id,
         cache,
         doc: Trusted::new(&document),
         url: url.clone(),
+        blocking,
     };
 
     let global = node.owner_global();
@@ -125,9 +140,9 @@ pub(crate) fn fetch_image_for_layout(
     .is_internal_request(is_internal_request)
     .with_global_scope(&global);
 
-    // Even though https://github.com/w3c/csswg-drafts/issues/1088 has not been resolved,
-    // if we don't make this blocking we experience a lot of flakiness in WPT tests. These
-    // tests generally assume that `background-image` loads block the document load event.
-    // Hence we match other browsers behavior and make all of such fetches blocking.
-    document.fetch_blocking(LoadType::Image(url), request, context);
+    if blocking {
+        document.fetch_blocking(LoadType::Image(url), request, context);
+    } else {
+        document.fetch_background(request, context);
+    }
 }

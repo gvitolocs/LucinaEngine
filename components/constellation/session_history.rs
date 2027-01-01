@@ -17,12 +17,16 @@ use crate::browsingcontext::NewBrowsingContextInfo;
 /// <https://html.spec.whatwg.org/multipage/#joint-session-history>
 #[derive(Debug)]
 pub struct JointSessionHistory {
-    /// Diffs used to traverse to past entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// Diffs used to traverse to past entries. They are ordered by how far they are from the
+    /// current entry: the oldest one, the furthest back, is at the front, and the one nearest the
+    /// current entry is at the back. [`push_diff`](Self::push_diff) appends the newest, and a
+    /// traversal back drains from the back.
     pub past: Vec<SessionHistoryDiff>,
 
-    /// Diffs used to traverse to future entries. Oldest entries are at the back,
-    /// the most recent entries are at the front.
+    /// Diffs used to traverse to future entries. Also ordered by how far they are from the current
+    /// entry: the one furthest forward is at the front, and the one nearest the current entry is at
+    /// the back. A traversal back leaves the nearest one last, and a traversal forward drains from
+    /// the back.
     pub future: Vec<SessionHistoryDiff>,
 }
 
@@ -104,6 +108,48 @@ impl JointSessionHistory {
             _ => true,
         });
     }
+
+    /// The diffs of this history that are furthest from the current entry: everything beyond the
+    /// `max_live_per_side` nearest on each side. A memory pressure discards the documents of these,
+    /// because they are the ones a traversal reaches last.
+    pub fn diffs_beyond(
+        &self,
+        max_live_per_side: usize,
+    ) -> impl Iterator<Item = &SessionHistoryDiff> + '_ {
+        self.past
+            .iter()
+            .take(self.past.len().saturating_sub(max_live_per_side))
+            .chain(
+                self.future
+                    .iter()
+                    .take(self.future.len().saturating_sub(max_live_per_side)),
+            )
+    }
+
+    /// The diffs of this history that are nearest the current entry: the `max_live_per_side` on each
+    /// side that a memory pressure keeps alive. They are the ones a traversal reaches first.
+    pub fn diffs_within(
+        &self,
+        max_live_per_side: usize,
+    ) -> impl Iterator<Item = &SessionHistoryDiff> + '_ {
+        self.past
+            .iter()
+            .skip(self.past.len().saturating_sub(max_live_per_side))
+            .chain(
+                self.future
+                    .iter()
+                    .skip(self.future.len().saturating_sub(max_live_per_side)),
+            )
+    }
+}
+
+/// The pipelines a diff names that are still alive.
+pub(crate) fn alive_pipelines_of_diff(
+    diff: &SessionHistoryDiff,
+) -> impl Iterator<Item = PipelineId> {
+    [diff.alive_old_pipeline(), diff.alive_new_pipeline()]
+        .into_iter()
+        .flatten()
 }
 
 /// Represents a pending change in a session history, that will be applied
@@ -273,5 +319,176 @@ impl SessionHistoryDiff {
                 }
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use servo_base::id::{CONSTELLATION_PIPELINE_NAMESPACE_ID, Index};
+    use servo_constellation_traits::MemoryPressureLevel;
+
+    use super::*;
+
+    /// A stable id for a test pipeline: `PipelineId::new` needs a namespace set on the calling
+    /// thread, which only the `Constellation` ever does.
+    fn pipeline(index: u32) -> PipelineId {
+        PipelineId {
+            namespace_id: CONSTELLATION_PIPELINE_NAMESPACE_ID,
+            index: Index::new(index).expect("test indexes are nonzero"),
+        }
+    }
+
+    fn browsing_context(index: u32) -> BrowsingContextId {
+        BrowsingContextId {
+            namespace_id: CONSTELLATION_PIPELINE_NAMESPACE_ID,
+            index: Index::new(index).expect("test indexes are nonzero"),
+        }
+    }
+
+    fn load_data(index: u32) -> LoadData {
+        let url = ServoUrl::parse(&format!("https://example.com/{index}")).expect("valid test url");
+        LoadData::new_for_new_unrelated_webview(url)
+    }
+
+    /// A navigation from the document of `from` to the document of `to`. No two navigations in a
+    /// test share a pipeline, so a diff is recognized by the pair of pipelines it names.
+    fn navigation(from: u32, to: u32) -> SessionHistoryDiff {
+        SessionHistoryDiff::BrowsingContext {
+            browsing_context_id: browsing_context(to),
+            old_reloader: NeedsToReload::No(pipeline(from)),
+            new_reloader: NeedsToReload::No(pipeline(to)),
+        }
+    }
+
+    /// The pipelines a diff holds alive, as numbers, so that diffs can be compared.
+    fn live(diff: &SessionHistoryDiff) -> Vec<u32> {
+        alive_pipelines_of_diff(diff)
+            .map(|id| id.index.0.get())
+            .collect()
+    }
+
+    /// The pipelines a set of diffs holds alive, as numbers, so that sets can be compared.
+    fn live_pipelines<'a>(diffs: impl Iterator<Item = &'a SessionHistoryDiff>) -> Vec<u32> {
+        diffs
+            .flat_map(alive_pipelines_of_diff)
+            .map(|id| id.index.0.get())
+            .collect()
+    }
+
+    /// A history three entries behind the current one and three ahead of it, each side numbered
+    /// from the furthest entry to the nearest one.
+    fn six_deep_history() -> JointSessionHistory {
+        JointSessionHistory {
+            past: vec![navigation(1, 2), navigation(2, 3), navigation(3, 4)],
+            future: vec![navigation(9, 8), navigation(8, 7), navigation(7, 6)],
+        }
+    }
+
+    #[test]
+    fn moderate_pressure_keeps_one_live_entry_on_each_side() {
+        let history = six_deep_history();
+        let cap = MemoryPressureLevel::Moderate.session_history_entries_per_side();
+
+        // The furthest entries are the ones handed back for their documents to be closed, and the
+        // nearest ones are the ones a traversal reaches first, so they are the ones that stay live.
+        assert_eq!(
+            live_pipelines(history.diffs_beyond(cap)),
+            vec![1, 2, 2, 3, 9, 8, 8, 7]
+        );
+        assert_eq!(live_pipelines(history.diffs_within(cap)), vec![3, 4, 7, 6]);
+    }
+
+    #[test]
+    fn critical_pressure_keeps_no_live_entry_at_all() {
+        let history = six_deep_history();
+        let cap = MemoryPressureLevel::Critical.session_history_entries_per_side();
+
+        // Every entry the history holds is handed back, and none is left live.
+        assert_eq!(live_pipelines(history.diffs_beyond(cap)).len(), 12);
+        assert!(live_pipelines(history.diffs_within(cap)).is_empty());
+    }
+
+    #[test]
+    fn a_discarded_entry_stays_in_the_history_and_reloads() {
+        let mut history = JointSessionHistory {
+            past: vec![navigation(1, 2), navigation(3, 4)],
+            future: Vec::new(),
+        };
+        let cap = MemoryPressureLevel::Moderate.session_history_entries_per_side();
+        assert_eq!(history.diffs_beyond(cap).count(), 1);
+        assert_eq!(history.diffs_within(cap).count(), 1);
+
+        // The caller closes the documents the furthest entry names; the entry itself stays, so the
+        // user's back list survives and traversing to it reloads the document.
+        history.replace_reloader(
+            NeedsToReload::No(pipeline(1)),
+            NeedsToReload::Yes(pipeline(1), load_data(1)),
+        );
+        history.replace_reloader(
+            NeedsToReload::No(pipeline(2)),
+            NeedsToReload::Yes(pipeline(2), load_data(2)),
+        );
+
+        assert_eq!(history.history_length(), 3);
+        assert_eq!(history.past.len(), 2);
+        assert!(matches!(
+            &history.past[0],
+            SessionHistoryDiff::BrowsingContext {
+                old_reloader: NeedsToReload::Yes(..),
+                new_reloader: NeedsToReload::Yes(..),
+                ..
+            }
+        ));
+        // The entry that stays is untouched, and still holds its documents alive.
+        assert_eq!(live_pipelines(history.diffs_within(cap)), vec![3, 4]);
+    }
+
+    #[test]
+    fn a_history_that_is_already_short_enough_is_not_touched() {
+        let history = JointSessionHistory {
+            past: vec![navigation(1, 2)],
+            future: Vec::new(),
+        };
+        for cap in [1, 2, 50] {
+            assert_eq!(history.diffs_beyond(cap).count(), 0);
+            assert_eq!(history.diffs_within(cap).count(), 1);
+        }
+
+        // An empty history gives up nothing at any cap.
+        let empty = JointSessionHistory::new();
+        for cap in [0, 1, 50] {
+            assert_eq!(empty.diffs_beyond(cap).count(), 0);
+            assert_eq!(empty.diffs_within(cap).count(), 0);
+        }
+    }
+
+    #[test]
+    fn only_a_live_entry_holds_a_document_alive() {
+        let discarded = SessionHistoryDiff::BrowsingContext {
+            browsing_context_id: browsing_context(5),
+            old_reloader: NeedsToReload::Yes(pipeline(1), load_data(1)),
+            new_reloader: NeedsToReload::Yes(pipeline(2), load_data(2)),
+        };
+        assert_eq!(live(&discarded), Vec::<u32>::new());
+
+        // A live entry does name pipelines, which is what the caller closes when it discards it.
+        let mut history = JointSessionHistory {
+            past: vec![discarded, navigation(3, 4)],
+            future: Vec::new(),
+        };
+        let cap = MemoryPressureLevel::Critical.session_history_entries_per_side();
+        assert_eq!(live_pipelines(history.diffs_beyond(cap)), vec![3, 4]);
+    }
+
+    #[test]
+    fn pressure_levels_keep_one_live_entry_and_nothing_at_all() {
+        assert_eq!(
+            MemoryPressureLevel::Moderate.session_history_entries_per_side(),
+            1
+        );
+        assert_eq!(
+            MemoryPressureLevel::Critical.session_history_entries_per_side(),
+            0
+        );
     }
 }

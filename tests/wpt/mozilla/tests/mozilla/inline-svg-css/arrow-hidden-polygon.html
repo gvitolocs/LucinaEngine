@@ -1,0 +1,14 @@
+<!DOCTYPE html>
+<html class="reftest-wait">
+<meta charset="utf-8">
+<title>Inline SVG: page CSS hides one polygon</title>
+<link rel="match" href="arrow-hidden-polygon-ref.html">
+<style>
+  body { margin: 0; }
+  html { fill: rgba(0, 0, 0, 0.54); }
+  .x .B { opacity: 0; transition: opacity 75ms linear; }
+  .x .A { opacity: 1; }
+</style>
+<div class="x"><svg width="24" height="24" viewBox="7 10 10 5"><polygon class="A" points="7 10 12 15 17 10"/><polygon class="B" points="7 15 12 10 17 15"/></svg></div>
+<script>requestAnimationFrame(() => requestAnimationFrame(() => document.documentElement.classList.remove("reftest-wait")));</script>
+</html>

@@ -437,9 +437,9 @@ enum KeyCacheState {
 impl KeyCacheState {
     fn size(&self) -> usize {
         match self {
-            KeyCacheState::PendingBatch |
-            KeyCacheState::Processing |
-            KeyCacheState::PipelineClosed => 0,
+            KeyCacheState::PendingBatch
+            | KeyCacheState::Processing
+            | KeyCacheState::PipelineClosed => 0,
             KeyCacheState::Ready(items) => items.len(),
         }
     }
@@ -531,9 +531,72 @@ struct ImageCacheStore {
     /// Main struct to handle the cache of `WebRenderImageKey` and
     /// images that do not have a key yet.
     key_cache: KeyCache,
+
+    /// LucinaNet: per SVG element, the last complete rasterization of a subtree that has since
+    /// changed, and the keys it replaced (deleted one change later, when no display list can still
+    /// name them). See [`ImageCacheStore::retire_svg_rasterizations`].
+    #[ignore_malloc_size_of = "LucinaNet: one picture per animated SVG element, counted by WebRender"]
+    svg_fallbacks: FxHashMap<Uuid, SvgFallback>,
+}
+
+/// LucinaNet: what an SVG element keeps showing while its new serialisation is rasterized.
+#[derive(Default)]
+struct SvgFallback {
+    last: Option<RasterImage>,
+    retired: Vec<WebRenderImageKey>,
 }
 
 impl ImageCacheStore {
+    fn delete_webrender_images(&self, keys: Vec<WebRenderImageKey>) {
+        if keys.is_empty() {
+            return;
+        }
+        self.paint_api.update_images(
+            self.webview_id.into(),
+            keys.into_iter().map(ImageUpdate::DeleteImage).collect(),
+        );
+    }
+
+    /// LucinaNet: the subtree of SVG element `svg_id` changed, so the rasterizations of its old
+    /// serialisation `image_id` go. Upstream deleted them at once, and layout had nothing to paint
+    /// until the new serialisation was parsed and rasterized on the pool: an animated inline SVG
+    /// (Duolingo's Lottie owl, a mutation every frame) blinked out for whole frames. The newest
+    /// complete rasterization is kept instead as the element's fallback picture; the picture it
+    /// replaces is deleted at the next change, by which time a display list naming the newer
+    /// fallback (or the new rasterization) has been built.
+    fn retire_svg_rasterizations(&mut self, svg_id: Uuid, image_id: PendingImageId) {
+        let retired = self
+            .svg_fallbacks
+            .get_mut(&svg_id)
+            .map(|fallback| std::mem::take(&mut fallback.retired))
+            .unwrap_or_default();
+        self.delete_webrender_images(retired);
+
+        let keys: Vec<_> = self
+            .rasterized_vector_images
+            .keys()
+            .filter(|(id, _size)| *id == image_id)
+            .cloned()
+            .collect();
+        for (id, size) in keys {
+            let complete = self
+                .rasterized_vector_images
+                .get(&(id, size))
+                .and_then(|task| task.result.clone())
+                .filter(|raster| raster.id.is_some());
+            match complete {
+                Some(raster) => {
+                    self.rasterized_vector_images.remove(&(id, size));
+                    let fallback = self.svg_fallbacks.entry(svg_id).or_default();
+                    if let Some(old_key) = fallback.last.replace(raster).and_then(|old| old.id) {
+                        fallback.retired.push(old_key);
+                    }
+                },
+                None => self.remove_rasterized_vector_image(&id, &size),
+            }
+        }
+    }
+
     #[cfg(feature = "test-util")]
     fn number_of_rasterize_tasks(&self) -> usize {
         self.svg_rasterization_task_store.0.len()
@@ -571,8 +634,9 @@ impl ImageCacheStore {
     /// If a key is available the image will be immediately loaded, otherwise it will load then the next batch of
     /// keys is received. Only call this if the image does not have a `LoadKey` yet.
     fn load_image_with_keycache(&mut self, pending_image: PendingKey) {
-        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image &&
-            self.key_cache
+        if let PendingKey::Svg((pending_id, ref _raster_image, requested_size)) = pending_image
+            && self
+                .key_cache
                 .evicted_images
                 .remove(&(pending_id, requested_size))
         {
@@ -731,9 +795,9 @@ impl ImageCacheStore {
     ) {
         if let Some(loaded_image) =
             self.completed_loads
-                .remove(&(url.clone(), origin.clone(), *cors_setting)) &&
-            let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response &&
-            let Some(id) = image.id
+                .remove(&(url.clone(), origin.clone(), *cors_setting))
+            && let ImageResponse::Loaded(Image::Raster(image), _) = loaded_image.image_response
+            && let Some(id) = image.id
         {
             self.paint_api.update_images(
                 self.webview_id.into(),
@@ -868,6 +932,7 @@ impl ImageCacheFactory for ImageCacheFactoryImpl {
                 pipeline_id,
                 webview_id,
                 key_cache: KeyCache::new(),
+                svg_fallbacks: Default::default(),
                 svg_rasterization_task_store: SvgRasterizationTaskStore::default(),
             })),
             svg_id_image_id_map: Arc::new(Mutex::new(FxHashMap::default())),
@@ -1079,15 +1144,13 @@ impl ImageCache for ImageCacheImpl {
             return RasterizationResult::Image(result.clone());
         }
 
-        if let Some(svg_id) = svg_id &&
-            let Some(old_mapped_image_id) =
-                self.svg_id_image_id_map.lock().insert(svg_id, image_id) &&
-            old_mapped_image_id != image_id
+        if let Some(svg_id) = svg_id
+            && let Some(old_mapped_image_id) =
+                self.svg_id_image_id_map.lock().insert(svg_id, image_id)
+            && old_mapped_image_id != image_id
         {
             store.vector_images.remove(&old_mapped_image_id);
-            store
-                .rasterized_vector_images
-                .remove(&(old_mapped_image_id, requested_size));
+            store.retire_svg_rasterizations(svg_id, old_mapped_image_id);
             store
                 .svg_rasterization_task_store
                 .remove_all_for_id(old_mapped_image_id);
@@ -1239,23 +1302,32 @@ impl ImageCache for ImageCacheImpl {
         if let Some(mapped_image_id) = self.svg_id_image_id_map.lock().remove(svg_id) {
             store.pending_loads.remove(&mapped_image_id);
             store.vector_images.remove(&mapped_image_id);
-            let images_to_remove = store
-                .rasterized_vector_images
-                .keys()
-                .filter(|(id, _size)| *id == mapped_image_id)
-                .cloned()
-                .collect::<Vec<_>>();
-            for (id, requested_size) in images_to_remove {
-                store.remove_rasterized_vector_image(&id, &requested_size);
-            }
+            store.retire_svg_rasterizations(*svg_id, mapped_image_id);
+        }
+    }
+
+    fn last_complete_svg_rasterization(&self, svg_id: &Uuid) -> Option<RasterImage> {
+        self.store
+            .lock()
+            .svg_fallbacks
+            .get(svg_id)
+            .and_then(|fallback| fallback.last.clone())
+    }
+
+    fn forget_svg_rasterization(&self, svg_id: &Uuid) {
+        let mut store = self.store.lock();
+        if let Some(fallback) = store.svg_fallbacks.remove(svg_id) {
+            let mut keys = fallback.retired;
+            keys.extend(fallback.last.and_then(|raster| raster.id));
+            store.delete_webrender_images(keys);
         }
     }
 
     /// Inform the image cache about a response for a pending request.
     fn notify_pending_response(&self, id: PendingImageId, action: FetchResponseMsg) {
         match (action, id) {
-            (FetchResponseMsg::ProcessRequestBody(..), _) |
-            (FetchResponseMsg::ProcessCspViolations(..), _) => (),
+            (FetchResponseMsg::ProcessRequestBody(..), _)
+            | (FetchResponseMsg::ProcessCspViolations(..), _) => (),
             (FetchResponseMsg::ProcessResponse(_, response), _) => {
                 debug!("Received {:?} for {:?}", response.as_ref().map(|_| ()), id);
                 let mut store = self.store.lock();
@@ -1416,6 +1488,15 @@ impl ImageCacheStore {
                     .values()
                     .filter_map(|task| task.result.as_ref()?.id.map(ImageUpdate::DeleteImage)),
             )
+            .chain(self.svg_fallbacks.values().flat_map(|fallback| {
+                fallback
+                    .retired
+                    .iter()
+                    .copied()
+                    .chain(fallback.last.as_ref().and_then(|raster| raster.id))
+                    .map(ImageUpdate::DeleteImage)
+                    .collect::<Vec<_>>()
+            }))
             .chain(
                 self.broken_image_icon_image
                     .get()
@@ -1434,6 +1515,7 @@ impl ImageCacheStore {
         self.completed_loads = Default::default();
         self.vector_images = Default::default();
         self.rasterized_vector_images = Default::default();
+        self.svg_fallbacks = Default::default();
         self.svg_rasterization_task_store = Default::default();
         self.pending_loads = Default::default();
         self.key_cache = Default::default();

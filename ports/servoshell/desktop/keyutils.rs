@@ -599,3 +599,44 @@ pub fn keyboard_event_from_winit(key_event: &KeyEvent, state: ModifiersState) ->
         false,
     )
 }
+
+/// The modifier half of the winit to keyboard-types conversion, the part a `Cmd+V` depends on.
+///
+/// These tests cover the modifiers only: `winit::event::KeyEvent` keeps its
+/// `platform_specific` field private and winit exposes no constructor, so the character and
+/// code half is pinned on the script side instead, in `dom::document::editing`'s tests.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The paste shortcut is matched on `CMD_OR_CONTROL`, so if `Cmd` did not survive the
+    /// conversion into `META` the page would never see a paste on macOS.
+    #[test]
+    fn cmd_and_control_map_to_their_own_modifier() {
+        assert_eq!(
+            keyboard_modifiers_from_winit_modifiers(ModifiersState::SUPER),
+            Modifiers::META,
+            "the `Cmd` key has to arrive as `META`"
+        );
+        assert_eq!(
+            keyboard_modifiers_from_winit_modifiers(ModifiersState::CONTROL),
+            Modifiers::CONTROL,
+        );
+        assert_eq!(
+            keyboard_modifiers_from_winit_modifiers(ModifiersState::all()),
+            Modifiers::META | Modifiers::ALT | Modifiers::CONTROL | Modifiers::SHIFT,
+        );
+    }
+
+    /// Whichever key the platform calls the command key, the modifiers of a paste press are the
+    /// ones `editing_action_from_keyboard_event` asks for.
+    #[test]
+    fn the_command_modifier_is_the_one_the_shortcut_matches() {
+        let pressed = keyboard_modifiers_from_winit_modifiers(if cfg!(target_os = "macos") {
+            ModifiersState::SUPER
+        } else {
+            ModifiersState::CONTROL
+        });
+        assert_eq!(pressed, CMD_OR_CONTROL);
+    }
+}

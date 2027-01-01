@@ -90,9 +90,9 @@ impl Sanitizer {
         // or a SanitizerConfig dictionary.
         assert!(matches!(
             sanitizer_spec,
-            SanitizerOrSanitizerConfigOrSanitizerPresets::Sanitizer(_) |
-                SanitizerOrSanitizerConfigOrSanitizerPresets::SanitizerPresets(_) |
-                SanitizerOrSanitizerConfigOrSanitizerPresets::SanitizerConfig(_)
+            SanitizerOrSanitizerConfigOrSanitizerPresets::Sanitizer(_)
+                | SanitizerOrSanitizerConfigOrSanitizerPresets::SanitizerPresets(_)
+                | SanitizerOrSanitizerConfigOrSanitizerPresets::SanitizerConfig(_)
         ));
 
         // Step 4. If sanitizerSpec is a string:
@@ -166,10 +166,10 @@ impl Sanitizer {
     ) -> ErrorResult {
         // Step 1. If safe and contextElement’s local name is "script" and contextElement’s
         // namespace is the HTML namespace or the SVG namespace, then return.
-        if safe &&
-            context_element.local_name() == &local_name!("script") &&
-            (context_element.namespace() == &ns!(html) ||
-                context_element.namespace() == &ns!(svg))
+        if safe
+            && context_element.local_name() == &local_name!("script")
+            && (context_element.namespace() == &ns!(html)
+                || context_element.namespace() == &ns!(svg))
         {
             return Ok(());
         }
@@ -241,11 +241,11 @@ fn inner_sanitize_steps(
         // DocumentType node.
         assert!(matches!(
             child.type_id(),
-            NodeTypeId::CharacterData(CharacterDataTypeId::Text(_)) |
-                NodeTypeId::CharacterData(CharacterDataTypeId::Comment) |
-                NodeTypeId::Element(_) |
-                NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction) |
-                NodeTypeId::DocumentType
+            NodeTypeId::CharacterData(CharacterDataTypeId::Text(_))
+                | NodeTypeId::CharacterData(CharacterDataTypeId::Comment)
+                | NodeTypeId::Element(_)
+                | NodeTypeId::CharacterData(CharacterDataTypeId::ProcessingInstruction)
+                | NodeTypeId::DocumentType
         ));
 
         match child.type_id() {
@@ -377,8 +377,8 @@ fn inner_sanitize_steps(
                 // Step 1.5.5. If elementName["name"] is "template" and elementName["namespace"]
                 // is the HTML namespace, then run the inner sanitize steps given child's template
                 // contents and configuration.
-                if element_name.name().str() == "template" &&
-                    element_name
+                if element_name.name().str() == "template"
+                    && element_name
                         .namespace()
                         .is_some_and(|namespace| *namespace.str() == ns!(html))
                 {
@@ -402,10 +402,10 @@ fn inner_sanitize_steps(
                 // Step 1.5.8. If configuration["elements"] exists and configuration["elements"]
                 // contains elementName, then set elementWithLocalAttributes to
                 // configuration["elements"][elementName].
-                if let Some(configuration_elements) = &configuration.elements &&
-                    let Some(found) = configuration_elements.iter().find(|entry| {
-                        entry.name() == element_name.name() &&
-                            entry.namespace() == element_name.namespace()
+                if let Some(configuration_elements) = &configuration.elements
+                    && let Some(found) = configuration_elements.iter().find(|entry| {
+                        entry.name() == element_name.name()
+                            && entry.namespace() == element_name.namespace()
                     })
                 {
                     element_with_local_attributes = found.clone();
@@ -463,14 +463,14 @@ fn inner_sanitize_steps(
                         // contain attrName, and if "data-" is not a code unit prefix of attribute's
                         // local name or attribute's namespace is not null or
                         // configuration["dataAttributes"] is not true, then remove attribute.
-                        if (!configuration_attributes.contains_item(&attribute_name) &&
-                            !element_with_local_attributes
+                        if (!configuration_attributes.contains_item(&attribute_name)
+                            && !element_with_local_attributes
                                 .attributes()
                                 .unwrap_or_default()
-                                .contains_item(&attribute_name)) &&
-                            (!attribute_local_name.starts_with("data-") ||
-                                !attribute_namespace.is_empty() ||
-                                configuration.dataAttributes != Some(true))
+                                .contains_item(&attribute_name))
+                            && (!attribute_local_name.starts_with("data-")
+                                || !attribute_namespace.is_empty()
+                                || configuration.dataAttributes != Some(true))
                         {
                             child.remove_attribute(cx, attribute_namespace, attribute_local_name);
                         }
@@ -525,11 +525,11 @@ fn inner_sanitize_steps(
                         // Step 1.5.9.5.2. If child’s namespace is the MathML Namespace and attr’s
                         // local name is "href" and attr’s namespace is null or the XLink namespace
                         // and attr contains a javascript: URL, then remove attribute.
-                        if child.namespace() == &ns!(mathml) &&
-                            attribute_local_name == &local_name!("href") &&
-                            (attribute_namespace.is_empty() ||
-                                attribute_namespace == &ns!(xlink)) &&
-                            contains_javascript_url(attribute_value)
+                        if child.namespace() == &ns!(mathml)
+                            && attribute_local_name == &local_name!("href")
+                            && (attribute_namespace.is_empty()
+                                || attribute_namespace == &ns!(xlink))
+                            && contains_javascript_url(attribute_value)
                         {
                             child.remove_attribute(cx, attribute_namespace, attribute_local_name);
                         }
@@ -881,8 +881,8 @@ impl SanitizerMethods<crate::DomTypeHolder> for Sanitizer {
         else {
             // Step 5.1. If element["attributes"] exists or element["removeAttributes"] with default
             // « » is not empty:
-            if element.attributes().is_some() ||
-                !element.remove_attributes().unwrap_or_default().is_empty()
+            if element.attributes().is_some()
+                || !element.remove_attributes().unwrap_or_default().is_empty()
             {
                 std::mem::drop(configuration);
 
@@ -1539,8 +1539,8 @@ impl SanitizerConfigAlgorithm for SanitizerConfig {
                         // Step 16.2.1.5. If config["dataAttributes"] is true and
                         // element["attributes"] contains a custom data attribute, then return
                         // false.
-                        if self.dataAttributes == Some(true) &&
-                            element.attributes().is_some_and(|attributes| {
+                        if self.dataAttributes == Some(true)
+                            && element.attributes().is_some_and(|attributes| {
                                 attributes
                                     .iter()
                                     .any(|attribute| attribute.is_custom_data_attribute())
@@ -1553,8 +1553,8 @@ impl SanitizerConfigAlgorithm for SanitizerConfig {
 
                 // Step 16.3. If config["dataAttributes"] is true and config["attributes"] contains
                 // a custom data attribute, then return false.
-                if self.dataAttributes == Some(true) &&
-                    config_attributes
+                if self.dataAttributes == Some(true)
+                    && config_attributes
                         .iter()
                         .any(|attribute| attribute.is_custom_data_attribute())
                 {

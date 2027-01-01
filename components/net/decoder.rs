@@ -21,7 +21,9 @@ use std::fmt;
 use std::io::{self};
 use std::pin::Pin;
 
-use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder, ZstdDecoder};
+use async_compression::tokio::bufread::{BrotliDecoder, GzipDecoder, ZlibDecoder};
+// LucinaNet: zstd in Rust (ruzstd, RFC 9659 window limit) in place of async-compression's libzstd.
+use servo_zstd::ZstdDecoder;
 use bytes::Bytes;
 use futures::stream::Peekable;
 use futures::task::{Context, Poll};

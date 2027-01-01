@@ -441,39 +441,52 @@ unsafe extern "C" fn native_handler_callback(
     argc: u32,
     vp: *mut JSVal,
 ) -> bool {
-    // SAFETY: it is safe to construct a JSContext from engine hook.
-    let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
-    let mut cx = CurrentRealm::assert(&mut cx);
-    let cx = &mut cx;
+    // LucinaNet (LN-C051): this is Servo's own `extern "C"` callback, handed to the engine as the
+    // promise reaction function, and its body unwraps, asserts, panics and runs page-supplied
+    // callbacks. A panic reaching it from the engine would cross the C frame and abort the whole
+    // process; under `wrap_panic` it is caught here, `false` is the failure the engine expects, and
+    // the payload waits for the next resume point in a pure Rust frame to end this thread. Same
+    // shape as the generated bindings (script_bindings codegen `catchPanic`).
+    let mut result = false;
+    js::panic::wrap_panic(&mut || {
+        result = (|| {
+            // SAFETY: it is safe to construct a JSContext from engine hook.
+            let mut cx = unsafe { JSContext::from_ptr(ptr::NonNull::new(cx).unwrap()) };
+            let mut cx = CurrentRealm::assert(&mut cx);
+            let cx = &mut cx;
 
-    let args = unsafe { CallArgs::from_vp(vp, argc) };
-    let native_handler_value =
-        unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER) };
-    rooted!(&in(cx) let native_handler_value = native_handler_value);
-    assert!(native_handler_value.get().is_object());
+            let args = unsafe { CallArgs::from_vp(vp, argc) };
+            let native_handler_value =
+                unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER) };
+            rooted!(&in(cx) let native_handler_value = native_handler_value);
+            assert!(native_handler_value.get().is_object());
 
-    let handler =
-        unsafe { root_from_object::<PromiseNativeHandler>(cx, native_handler_value.to_object()) }
+            let handler = unsafe {
+                root_from_object::<PromiseNativeHandler>(cx, native_handler_value.to_object())
+            }
             .expect("unexpected value for native handler in promise native handler callback");
 
-    let native_handler_task_value =
-        unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER_TASK) };
-    rooted!(&in(cx) let native_handler_task_value = native_handler_task_value);
-    match native_handler_task_value.to_int32() {
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Resolve as i32 =>
-        {
-            handler.resolved_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        native_handler_task_value
-            if native_handler_task_value == NativeHandlerTask::Reject as i32 =>
-        {
-            handler.rejected_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
-        },
-        _ => panic!("unexpected native handler task value"),
-    };
+            let native_handler_task_value =
+                unsafe { *GetFunctionNativeReserved(args.callee(), SLOT_NATIVEHANDLER_TASK) };
+            rooted!(&in(cx) let native_handler_task_value = native_handler_task_value);
+            match native_handler_task_value.to_int32() {
+                native_handler_task_value
+                    if native_handler_task_value == NativeHandlerTask::Resolve as i32 =>
+                {
+                    handler.resolved_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
+                },
+                native_handler_task_value
+                    if native_handler_task_value == NativeHandlerTask::Reject as i32 =>
+                {
+                    handler.rejected_callback(cx, unsafe { HandleValue::from_raw(args.get(0)) })
+                },
+                _ => panic!("unexpected native handler task value"),
+            };
 
-    true
+            true
+        })()
+    });
+    result
 }
 
 #[expect(unsafe_code)]

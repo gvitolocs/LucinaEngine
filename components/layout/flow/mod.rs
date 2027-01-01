@@ -22,7 +22,7 @@ use style::servo::selector_parser::PseudoElement;
 use style::values::computed::{AlignmentBaseline, BaselineShift};
 use style::values::generics::box_::BaselineShiftKeyword;
 use style::values::specified::align::AlignFlags;
-use style::values::specified::{Display, TextAlignKeyword};
+use style::values::specified::{Display, Overflow, TextAlignKeyword};
 
 use crate::cell::ArcRefCell;
 use crate::containing_block::{
@@ -51,7 +51,9 @@ use crate::sizing::{
     self, ComputeInlineContentSizes, ContentSizes, InlineContentSizesResult, LazySize, Size,
     SizeConstraint, Sizes,
 };
-use crate::style_ext::{AspectRatio, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin};
+use crate::style_ext::{
+    AspectRatio, ComputedValuesExt, ContentBoxSizesAndPBM, LayoutStyle, PaddingBorderMargin,
+};
 
 mod construct;
 pub mod float;
@@ -271,8 +273,8 @@ impl BlockLevelBox {
             BlockLevelBox::SameFormattingContextBlock(same_formatting_context_block) => {
                 same_formatting_context_block.layout_style()
             },
-            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_) |
-            BlockLevelBox::OutOfFlowFloatBox(_) => return true,
+            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_)
+            | BlockLevelBox::OutOfFlowFloatBox(_) => return true,
             BlockLevelBox::OutsideMarker(_) => return false,
             BlockLevelBox::Independent(context) => {
                 // FIXME: If the element doesn't fit next to floats, it will get clearance.
@@ -307,9 +309,11 @@ impl BlockLevelBox {
             .inline_stretch_size(pbm.padding_border_sums.inline + margin.inline_sum());
         let block_stretch_size =
             containing_block.block_stretch_size(pbm.padding_border_sums.block + margin.block_sum());
+        let automatic_block_size =
+            automatic_block_size(layout_context, &same_formatting_context_block.base);
 
         let mut tentative_block_size = content_box_sizes.block.resolve_extrinsic(
-            automatic_block_size(layout_context, &same_formatting_context_block.base),
+            automatic_block_size,
             Au::zero(),
             block_stretch_size,
         );
@@ -324,9 +328,8 @@ impl BlockLevelBox {
                 .replace_if_indefinite_with(containing_block.maybe_quirky_block_size());
         }
 
+        let preferred_aspect_ratio = style.preferred_aspect_ratio(None, &pbm.padding_border_sums);
         let get_inline_content_sizes = || {
-            // TODO: support preferred aspect ratios on non-replaced boxes
-            let preferred_aspect_ratio = None;
             let constraint_space = if has_quirky_block_size {
                 ConstraintSpace::new_quirky(tentative_block_size, style, preferred_aspect_ratio)
             } else {
@@ -343,6 +346,27 @@ impl BlockLevelBox {
             get_inline_content_sizes,
             false, /* is_table */
         );
+
+        // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio>
+        // A preferred aspect ratio makes the block size of this box definite, which means that
+        // it can't collapse its margins through to its parent, unless the ratio resolves to zero.
+        if let Some(preferred_aspect_ratio) = preferred_aspect_ratio {
+            if !tentative_block_size.is_definite() && content_box_sizes.block.preferred.is_initial()
+            {
+                let ratio_block_size =
+                    preferred_aspect_ratio.compute_dependent_size(LogicalAxis::Block, inline_size);
+                let block_size = content_box_sizes.block.resolve(
+                    LogicalAxis::Block,
+                    automatic_block_size,
+                    Au::zero,
+                    block_stretch_size,
+                    || ratio_block_size.into(),
+                    false, /* is_table */
+                );
+                tentative_block_size = SizeConstraint::Definite(block_size);
+                has_quirky_block_size = false;
+            }
+        }
 
         let containing_block_for_children = ContainingBlock {
             size: if has_quirky_block_size {
@@ -364,8 +388,8 @@ impl BlockLevelBox {
             return false;
         }
 
-        if !tentative_block_size.definite_or_min().is_zero() ||
-            !pbm.padding_border_sums.block.is_zero()
+        if !tentative_block_size.definite_or_min().is_zero()
+            || !pbm.padding_border_sums.block.is_zero()
         {
             return false;
         }
@@ -453,9 +477,9 @@ impl OutsideMarker {
             LayoutStyle::Default(&self.list_item_style).padding_border_margin(containing_block);
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
-                inline: -max_inline_size -
-                    (pbm_of_list_item.border.inline_start +
-                        pbm_of_list_item.padding.inline_start),
+                inline: -max_inline_size
+                    - (pbm_of_list_item.border.inline_start
+                        + pbm_of_list_item.padding.inline_start),
                 block: Zero::zero(),
             },
             size: LogicalVec2 {
@@ -567,9 +591,9 @@ impl BlockFormattingContext {
             sequential_layout_state.calculate_clearance(Clear::Both, &CollapsedMargin::zero())
         });
 
-        let content_block_size = flow_layout.content_block_size +
-            flow_layout.collapsible_margins_in_children.end.solve() +
-            clearance.unwrap_or_default();
+        let content_block_size = flow_layout.content_block_size
+            + flow_layout.collapsible_margins_in_children.end.solve()
+            + clearance.unwrap_or_default();
 
         let intrinsic_block_size = self
             .textarea_size
@@ -600,7 +624,6 @@ impl BlockFormattingContext {
             ) {
                 return;
             }
-
             flow_layout.depends_on_block_constraints = true;
             let align_offset = content_alignment.resolve_offset(
                 // Compute the free space: final block size minus block size of the contents.
@@ -746,8 +769,8 @@ fn compute_inline_content_sizes_for_block_level_boxes(
 ) -> InlineContentSizesResult {
     let get_box_info = |box_: &ArcRefCell<BlockLevelBox>| {
         match &*box_.borrow() {
-            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_) |
-            BlockLevelBox::OutsideMarker { .. } => None,
+            BlockLevelBox::OutOfFlowAbsolutelyPositionedBox(_)
+            | BlockLevelBox::OutsideMarker { .. } => None,
             BlockLevelBox::OutOfFlowFloatBox(float_box) => {
                 let inline_content_sizes_result = float_box.contents.outer_inline_content_sizes(
                     layout_context,
@@ -1342,7 +1365,15 @@ impl IndependentFormattingContext {
         let inline_size = layout
             .content_inline_size_for_table
             .unwrap_or(containing_block_for_children.inline_size());
-        let block_size = lazy_block_size.resolve(|| layout.content_block_size);
+        let content_block_size = aspect_ratio_aware_block_size(
+            self.style(),
+            self.base.base_fragment_info.flags,
+            preferred_aspect_ratio.filter(|_| !self.is_replaced()),
+            inline_size,
+            layout.content_block_size,
+            block_sizes.min.is_initial(),
+        );
+        let block_size = lazy_block_size.resolve(|| content_block_size);
 
         let ResolvedMargins {
             margin,
@@ -1352,9 +1383,9 @@ impl IndependentFormattingContext {
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
                 block: pbm.padding.block_start + pbm.border.block_start,
-                inline: pbm.padding.inline_start +
-                    pbm.border.inline_start +
-                    effective_margin_inline_start,
+                inline: pbm.padding.inline_start
+                    + pbm.border.inline_start
+                    + effective_margin_inline_start,
             },
             size: LogicalVec2 {
                 block: block_size,
@@ -1445,6 +1476,9 @@ impl IndependentFormattingContext {
         let automatic_block_size = automatic_block_size(layout_context, &self.base);
         let is_table = self.is_table();
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
+        // The layout of a replaced box resolves its preferred aspect ratio on its own, so the
+        // adjustments below only apply to non-replaced boxes.
+        let non_replaced_aspect_ratio = preferred_aspect_ratio.filter(|_| !self.is_replaced());
         let skippable_for_block_percentage_quirk =
             skippable_for_block_percentage_quirk(layout_context, &context.base, Some(context));
 
@@ -1519,14 +1553,37 @@ impl IndependentFormattingContext {
             if cache.depends_on_stretch_size {
                 update_cache(cache, stretch_size);
             }
-            content_box_sizes.inline.resolve(
+            let inline_size = content_box_sizes.inline.resolve(
                 LogicalAxis::Inline,
                 automatic_inline_size,
                 Au::zero,
                 stretch_size,
                 || get_inline_content_sizes(cache),
                 is_table,
-            )
+            );
+            // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio>
+            // The preferred aspect ratio of a non-replaced box with an automatic block size gives
+            // it a definite block size, which is what the block sizes of its children resolve
+            // against.
+            if let Some(preferred_aspect_ratio) = non_replaced_aspect_ratio {
+                if !cache.tentative_block_size.is_definite()
+                    && content_box_sizes.block.preferred.is_initial()
+                {
+                    let ratio_block_size = preferred_aspect_ratio
+                        .compute_dependent_size(LogicalAxis::Block, inline_size);
+                    let block_size = content_box_sizes.block.resolve(
+                        LogicalAxis::Block,
+                        automatic_block_size,
+                        Au::zero,
+                        block_stretch_size,
+                        || ratio_block_size.into(),
+                        is_table,
+                    );
+                    cache.tentative_block_size = SizeConstraint::Definite(block_size);
+                    cache.has_quirky_block_size = false;
+                }
+            }
+            inline_size
         };
 
         let get_lazy_block_size = || {
@@ -1575,9 +1632,18 @@ impl IndependentFormattingContext {
                 &lazy_block_size,
             );
 
+            let inline_size = layout.content_inline_size_for_table.unwrap_or(inline_size);
+            let content_block_size = aspect_ratio_aware_block_size(
+                style,
+                self.base.base_fragment_info.flags,
+                non_replaced_aspect_ratio,
+                inline_size,
+                layout.content_block_size,
+                content_box_sizes.block.min.is_initial(),
+            );
             content_size = LogicalVec2 {
-                block: lazy_block_size.resolve(|| layout.content_block_size),
-                inline: layout.content_inline_size_for_table.unwrap_or(inline_size),
+                block: lazy_block_size.resolve(|| content_block_size),
+                inline: inline_size,
             };
 
             let mut placement = PlacementAmongFloats::new(
@@ -1669,8 +1735,16 @@ impl IndependentFormattingContext {
                 } else {
                     proposed_inline_size
                 };
+                let content_block_size = aspect_ratio_aware_block_size(
+                    style,
+                    self.base.base_fragment_info.flags,
+                    non_replaced_aspect_ratio,
+                    inline_size,
+                    layout.content_block_size,
+                    content_box_sizes.block.min.is_initial(),
+                );
                 content_size = LogicalVec2 {
-                    block: lazy_block_size.resolve(|| layout.content_block_size),
+                    block: lazy_block_size.resolve(|| content_block_size),
                     inline: inline_size,
                 };
 
@@ -1696,8 +1770,8 @@ impl IndependentFormattingContext {
         // prevent margin collapse.
         let has_clearance = clear_position.is_some() || placement_rect.start_corner.block > ceiling;
         let clearance = has_clearance.then(|| {
-            placement_rect.start_corner.block -
-                sequential_layout_state
+            placement_rect.start_corner.block
+                - sequential_layout_state
                     .position_with_zero_clearance(&collapsed_margin_block_start)
         });
 
@@ -1734,12 +1808,12 @@ impl IndependentFormattingContext {
 
         let content_rect = LogicalRect {
             start_corner: LogicalVec2 {
-                block: pbm.padding.block_start +
-                    pbm.border.block_start +
-                    clearance.unwrap_or_else(Au::zero),
-                inline: pbm.padding.inline_start +
-                    pbm.border.inline_start +
-                    effective_margin_inline_start,
+                block: pbm.padding.block_start
+                    + pbm.border.block_start
+                    + clearance.unwrap_or_else(Au::zero),
+                inline: pbm.padding.inline_start
+                    + pbm.border.inline_start
+                    + effective_margin_inline_start,
             },
             size: content_size,
         };
@@ -1789,6 +1863,40 @@ struct ResolvedMargins {
     /// this shouldn't be observable via getComputedStyle().
     /// <https://drafts.csswg.org/css-align/#justify-self-property>
     pub effective_margin_inline_start: Au,
+}
+
+/// The intrinsic block size to resolve the automatic block size of a box against, once the box
+/// has a preferred aspect ratio.
+/// See <https://drafts.csswg.org/css-sizing-4/#aspect-ratio-automatic>.
+///
+/// The preferred aspect ratio provides the block size, but if the automatic minimum size applies
+/// (`min-block-size` is `auto` and the box doesn't clip its contents in the block axis) the box
+/// also has to stretch to contain its children.
+///
+/// This must not be used for replaced boxes, whose layout resolves the aspect ratio on its own.
+pub(crate) fn aspect_ratio_aware_block_size(
+    style: &ComputedValues,
+    fragment_flags: FragmentFlags,
+    preferred_aspect_ratio: Option<AspectRatio>,
+    inline_size: Au,
+    content_block_size: Au,
+    minimum_block_size_is_auto: bool,
+) -> Au {
+    let Some(preferred_aspect_ratio) = preferred_aspect_ratio else {
+        return content_block_size;
+    };
+    let block_size = preferred_aspect_ratio.compute_dependent_size(LogicalAxis::Block, inline_size);
+    let overflow = style.effective_overflow(fragment_flags);
+    let block_overflow = if style.writing_mode.is_horizontal() {
+        overflow.y
+    } else {
+        overflow.x
+    };
+    if minimum_block_size_is_auto && block_overflow == Overflow::Visible {
+        block_size.max(content_block_size)
+    } else {
+        block_size
+    }
 }
 
 /// Given the style for an in-flow box and its containing block, determine the containing
@@ -1847,10 +1955,13 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
     let block_stretch_size = containing_block.block_stretch_size(pbm_sums.block);
     let automatic_block_size = automatic_block_size(layout_context, base);
 
-    // TODO: support preferred aspect ratios on boxes that don't establish an independent
-    // formatting context.
-    let preferred_aspect_ratio =
-        context.and_then(|context| context.preferred_aspect_ratio(&pbm.padding_border_sums));
+    let preferred_aspect_ratio = match context {
+        Some(context) => context.preferred_aspect_ratio(&pbm.padding_border_sums),
+        None => style.preferred_aspect_ratio(None, &pbm.padding_border_sums),
+    };
+    // The layout of a replaced box already takes its preferred aspect ratio into account,
+    // so the adjustments below only apply to non-replaced boxes.
+    let is_replaced = context.is_some_and(|context| context.is_replaced());
     let is_table = layout_style.is_table();
 
     // https://drafts.csswg.org/css2/#the-height-property
@@ -1858,7 +1969,7 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
     let tentative_block_content_size = context.and_then(|context| {
         context.tentative_block_content_size(preferred_aspect_ratio, inline_stretch_size)
     });
-    let tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
+    let mut tentative_block_size = if let Some(block_content_size) = tentative_block_content_size {
         SizeConstraint::Definite(content_box_sizes.block.resolve(
             LogicalAxis::Block,
             automatic_block_size,
@@ -1900,6 +2011,31 @@ fn solve_containing_block_padding_and_border_for_in_flow_box<'a>(
         get_inline_content_sizes,
         is_table,
     );
+
+    // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio>
+    // A non-replaced box with an automatic block size gets its block size from its preferred
+    // aspect ratio. That's a definite size, so it also becomes the block size of the containing
+    // block for children, which is what percentages in the block axis resolve against.
+    if let Some(preferred_aspect_ratio) = preferred_aspect_ratio {
+        if !is_replaced
+            && !tentative_block_size.is_definite()
+            && content_box_sizes.block.preferred.is_initial()
+        {
+            let ratio_block_size =
+                preferred_aspect_ratio.compute_dependent_size(LogicalAxis::Block, inline_size);
+            let block_size = content_box_sizes.block.resolve(
+                LogicalAxis::Block,
+                automatic_block_size,
+                Au::zero,
+                block_stretch_size,
+                || ratio_block_size.into(),
+                is_table,
+            );
+            tentative_block_size = SizeConstraint::Definite(block_size);
+            block_size_for_children = tentative_block_size;
+            has_quirky_block_size = false;
+        }
+    }
 
     let containing_block_for_children = ContainingBlock {
         size: if has_quirky_block_size {
@@ -2008,8 +2144,8 @@ fn automatic_inline_size<T>(
                 .base
                 .base_fragment_info
                 .flags
-                .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET) ||
-                context.is_table()
+                .intersects(FragmentFlags::IS_REPLACED | FragmentFlags::IS_WIDGET)
+                || context.is_table()
         })
     };
     match justify_self {
@@ -2032,8 +2168,8 @@ fn automatic_block_size<T>(layout_context: &LayoutContext, base: &LayoutBoxBase)
     // from Blink and WebKit which stretch every body element.
     //
     // Note that Gecko doesn't have these quirks, but then it needs other replacements.
-    if layout_context.style_context.quirks_mode() == QuirksMode::Quirks &&
-        base.base_fragment_info.flags.intersects(
+    if layout_context.style_context.quirks_mode() == QuirksMode::Quirks
+        && base.base_fragment_info.flags.intersects(
             FragmentFlags::IS_ROOT_ELEMENT | FragmentFlags::IS_BODY_ELEMENT_OF_HTML_ELEMENT_ROOT,
         )
     {
@@ -2357,8 +2493,8 @@ impl<'container> PlacementState<'container> {
                 // the static position rectangle does not matter.
                 let rect = LogicalRect {
                     start_corner: LogicalVec2 {
-                        block: (self.current_margin.solve() +
-                            self.current_block_direction_position),
+                        block: (self.current_margin.solve()
+                            + self.current_block_direction_position),
                         inline: Au::zero(),
                     },
                     size: LogicalVec2::zero(),
@@ -2435,6 +2571,9 @@ impl IndependentFormattingContext {
         let margin = pbm.margin.auto_is(Au::zero);
         let pbm_sums = pbm.padding + pbm.border + margin;
         let preferred_aspect_ratio = self.preferred_aspect_ratio(&pbm.padding_border_sums);
+        // The layout of a replaced box resolves its preferred aspect ratio on its own, so the
+        // adjustments below only apply to non-replaced boxes.
+        let non_replaced_aspect_ratio = preferred_aspect_ratio.filter(|_| !self.is_replaced());
         let is_table = self.is_table();
 
         let inline_stretch_size = containing_block.inline_stretch_size(pbm_sums.inline_sum());
@@ -2485,6 +2624,32 @@ impl IndependentFormattingContext {
             is_table,
         );
 
+        // <https://drafts.csswg.org/css-sizing-4/#aspect-ratio>
+        // The preferred aspect ratio of a non-replaced box with an automatic block size gives it
+        // a definite block size, which is what the block sizes of its children resolve against.
+        if let Some(preferred_aspect_ratio) = non_replaced_aspect_ratio {
+            if !tentative_block_size.is_definite()
+                && content_box_sizes_and_pbm
+                    .content_box_sizes
+                    .block
+                    .preferred
+                    .is_initial()
+            {
+                let ratio_block_size =
+                    preferred_aspect_ratio.compute_dependent_size(LogicalAxis::Block, inline_size);
+                let block_size = content_box_sizes_and_pbm.content_box_sizes.block.resolve(
+                    LogicalAxis::Block,
+                    automatic_block_size,
+                    Au::zero,
+                    block_stretch_size,
+                    || ratio_block_size.into(),
+                    is_table,
+                );
+                tentative_block_size = SizeConstraint::Definite(block_size);
+                has_quirky_block_size = false;
+            }
+        }
+
         let containing_block_for_children = ContainingBlock {
             size: if has_quirky_block_size {
                 ContainingBlockSize::new_quirky(inline_size, tentative_block_size)
@@ -2521,9 +2686,22 @@ impl IndependentFormattingContext {
             &lazy_block_size,
         );
 
+        let inline_size = content_inline_size_for_table.unwrap_or(inline_size);
+        let block_size = aspect_ratio_aware_block_size(
+            style,
+            self.base.base_fragment_info.flags,
+            non_replaced_aspect_ratio,
+            inline_size,
+            content_block_size,
+            content_box_sizes_and_pbm
+                .content_box_sizes
+                .block
+                .min
+                .is_initial(),
+        );
         let content_size = LogicalVec2 {
-            inline: content_inline_size_for_table.unwrap_or(inline_size),
-            block: lazy_block_size.resolve(|| content_block_size),
+            inline: inline_size,
+            block: lazy_block_size.resolve(|| block_size),
         }
         .to_physical_size(container_writing_mode);
         let content_rect = PhysicalRect::new(PhysicalPoint::zero(), content_size);
@@ -2570,10 +2748,10 @@ fn skippable_for_block_percentage_quirk(
     // This logic doesn't match the algorithm in the spec, but it should be roughly
     // equivalent to the desired behavior. The spec is written with a CSS2 mindset
     // that ignores modern features, and browsers aren't fully interoperable.
-    layout_context.style_context.quirks_mode() == QuirksMode::Quirks &&
-        !base
+    layout_context.style_context.quirks_mode() == QuirksMode::Quirks
+        && !base
             .base_fragment_info
             .flags
-            .contains(FragmentFlags::IS_WIDGET) &&
-        context.is_none_or(|context| context.is_block_container())
+            .contains(FragmentFlags::IS_WIDGET)
+        && context.is_none_or(|context| context.is_block_container())
 }

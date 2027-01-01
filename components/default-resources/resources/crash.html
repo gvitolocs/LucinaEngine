@@ -1,8 +1,29 @@
-<p>Servo crashed!</p>
-
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Lucinavo crashed</title>
+<style>
+  body { font-family: sans-serif; max-width: 60em; margin: 2em auto; padding: 0 1em; }
+  #log {
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    margin: 1em 0;
+    padding: 0.6em 0.8em;
+    border-left: 3px solid #888;
+    background: #f2f2f2;
+    font-family: monospace;
+    font-size: 0.85em;
+  }
+</style>
+</head>
+<body>
+<p>Lucinavo crashed!</p>
 <!-- NOTE: unlike in Firefox and Chrome, this reloads POST as GET -->
 <!-- see whatwg/html#6600 + whatwg/html#3215 -->
 <button onclick="location.reload()">Reload</button>
-
-<pre><plaintext>
-${details}
+<button onclick="try { navigator.clipboard.writeText(document.getElementById('log').textContent); } catch (e) {}">Copy log</button>
+<p>Crash log:</p>
+<pre id="log">${details}</pre>
+</body>
+</html>

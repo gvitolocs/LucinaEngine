@@ -208,6 +208,10 @@ impl History {
         // https://github.com/servo/servo/issues/19159
 
         // Step 4. Let serializedData be StructuredSerializeForStorage(data). Rethrow any exceptions.
+        structuredclone::note_clone_operation(match push_or_replace {
+            PushOrReplace::Push => "pushState",
+            PushOrReplace::Replace => "replaceState",
+        });
         let serialized_data = structuredclone::write(cx, data, None)?;
 
         // Step 5. Let newURL be document's URL.
@@ -306,11 +310,11 @@ impl History {
     fn can_have_url_rewritten(document_url: &ServoUrl, target_url: &ServoUrl) -> bool {
         // Step 2. If targetURL and documentURL differ in their scheme, username,
         // password, host, or port components, then return false.
-        if target_url.scheme() != document_url.scheme() ||
-            target_url.username() != document_url.username() ||
-            target_url.password() != document_url.password() ||
-            target_url.host() != document_url.host() ||
-            target_url.port() != document_url.port()
+        if target_url.scheme() != document_url.scheme()
+            || target_url.username() != document_url.username()
+            || target_url.password() != document_url.password()
+            || target_url.host() != document_url.host()
+            || target_url.port() != document_url.port()
         {
             return false;
         }

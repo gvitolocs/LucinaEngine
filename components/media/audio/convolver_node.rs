@@ -44,8 +44,8 @@ fn calculate_normalization_scale(buffer: &AudioBuffer) -> f64 {
     let buffer_length = buffer.len() as f64;
 
     let mut power = buffer.buffers.iter().fold(0_f64, |power, channel| {
-        power +
-            channel.iter().fold(0_f64, |channel_power, sample| {
+        power
+            + channel.iter().fold(0_f64, |channel_power, sample| {
                 channel_power + sample.powi(2) as f64
             })
     });
@@ -84,8 +84,8 @@ fn initialize_convolvers(buffer: Arc<AudioBuffer>) -> Option<Vec<FFTConvolver<f3
     // If we have a mono IR, need to create two convolvers.
     // This is to ensure we can handle the stereo input case, since the FFT Convolver
     // assumes inputs are blocks of a long-running sample.
-    if let Some(convolvers) = &mut convolvers &&
-        convolvers.len() == 1
+    if let Some(convolvers) = &mut convolvers
+        && convolvers.len() == 1
     {
         let impulse_response = buffer.buffers.first()?;
         let convolver = initialize_convolver(impulse_response)?;
@@ -156,8 +156,8 @@ impl ConvolverNode {
                 let mut buffer = maybe_buffer;
                 // <https://webaudio.github.io/web-audio-api/#dom-convolvernode-normalize>
                 // > Changes to this value do not take effect until the next time the buffer attribute is set.
-                if let Some(input_buffer) = buffer.as_ref() &&
-                    self.normalize
+                if let Some(input_buffer) = buffer.as_ref()
+                    && self.normalize
                 {
                     let mut normalized_buffer = (**input_buffer).clone();
                     let normalization_scale = calculate_normalization_scale(&normalized_buffer);

@@ -140,9 +140,9 @@ dependencies = [
 
 [[package]]
 name = "aes"
-version = "0.9.4"
+version = "0.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+checksum = "35f0f96ce78e38c3dc6d8948aa8163d06385be74000f3c7a95bf1eef35d3ea32"
 dependencies = [
  "cipher",
  "cpubits",
@@ -186,7 +186,7 @@ dependencies = [
  "getrandom 0.3.4",
  "once_cell",
  "version_check",
- "zerocopy",
+ "zerocopy 0.8.63",
 ]
 
 [[package]]
@@ -218,9 +218,24 @@ dependencies = [
 
 [[package]]
 name = "alloc-no-stdlib"
+version = "2.0.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cc7bb162ec39d46ab1ca8c77bf72e890535becd1751bb45f64c597edb4c8c6b3"
+
+[[package]]
+name = "alloc-no-stdlib"
 version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2fb6cfd47bf496ff64095c20eaba0c201404ee38714d4142fcfa1dc334fcc7a"
+
+[[package]]
+name = "alloc-stdlib"
+version = "0.2.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e76a019e91224d279006ff972f1e984179a6e9feb050adba6ce8274aef23195"
+dependencies = [
+ "alloc-no-stdlib 2.0.4",
+]
 
 [[package]]
 name = "alloc-stdlib"
@@ -228,7 +243,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b5c1865780388bfa186411ab5f247819487fc4864c6e9c3106611fa347586e1"
 dependencies = [
- "alloc-no-stdlib",
+ "alloc-no-stdlib 3.0.0",
 ]
 
 [[package]]
@@ -425,9 +440,9 @@ dependencies = [
 
 [[package]]
 name = "arc-swap"
-version = "1.9.5"
+version = "1.9.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84a22b5d51209f6de83d37a0b33d320acb8da88823e42a94c075140708f032a5"
+checksum = "380962b3d93b99642e50b9febf72c071e97e8b32d86eae9cf4ef582bb960ae6e"
 dependencies = [
  "rustversion",
 ]
@@ -514,6 +529,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "assert_matches"
+version = "1.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9b34d609dfbaf33d6889b2b7106d3ca345eacad44200913df5ba02bfd31d2ba9"
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -539,9 +560,9 @@ dependencies = [
 
 [[package]]
 name = "async-compression"
-version = "0.4.52"
+version = "0.4.48"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ad47a740fb906fffdd891e8b6d5fde2511600f7bfaebd68939fa08a14999459"
+checksum = "fb61aea1a7def73ee7c350a184f0e70b32c182344e2e75bf70c9b621b83417fd"
 dependencies = [
  "compression-codecs",
  "compression-core",
@@ -551,9 +572,9 @@ dependencies = [
 
 [[package]]
 name = "async-executor"
-version = "1.14.1"
+version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f426a31126c735126297bc5ea7a521263c9faff4f63ca415267ee625651c4f37"
+checksum = "c96bf972d85afc50bf5ab8fe2d54d1586b4e0b46c97c50a0c9e71e2f7bcd812a"
 dependencies = [
  "async-task",
  "concurrent-queue",
@@ -576,16 +597,16 @@ dependencies = [
  "futures-lite",
  "parking",
  "polling",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "slab",
  "windows-sys 0.61.2",
 ]
 
 [[package]]
 name = "async-lock"
-version = "3.5.0"
+version = "3.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0876700b0d007ad25d5508865a4259c3af9af6d296bf663a0d586d0bc3369f6f"
+checksum = "290f7f2596bd5b78a9fec8088ccd89180d7f9f55b94b0576823bbbdc72ee8311"
 dependencies = [
  "event-listener",
  "event-listener-strategy",
@@ -607,7 +628,7 @@ dependencies = [
  "cfg-if",
  "event-listener",
  "futures-lite",
- "rustix 1.1.6",
+ "rustix 1.1.5",
 ]
 
 [[package]]
@@ -633,7 +654,7 @@ dependencies = [
  "cfg-if",
  "futures-core",
  "futures-io",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "signal-hook-registry",
  "slab",
  "windows-sys 0.61.2",
@@ -689,6 +710,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21e4227379beff4205943696e6c3e0cd809bacdf3f0edd6e3dd153e2269571a4"
 
 [[package]]
+name = "atomig"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cd0f41f4bb89f5c6450325e283fb78c4a3d042181b54f3855ee2f872919f9863"
+dependencies = [
+ "atomig-macro",
+]
+
+[[package]]
+name = "atomig-macro"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "49c98dba06b920588de7d63f6acc23f1e6a9fade5fd6198e564506334fb5a4f5"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "atspi"
 version = "0.29.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -730,6 +771,19 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
+
+[[package]]
+name = "av-data"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fca67ba5d317924c02180c576157afd54babe48a76ebc66ce6d34bb8ba08308e"
+dependencies = [
+ "byte-slice-cast",
+ "bytes",
+ "num-derive",
+ "num-rational",
+ "num-traits",
+]
 
 [[package]]
 name = "av-scenechange"
@@ -776,9 +830,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.19.0"
+version = "1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "048006790404103c488e6c5616b3e7e702a71292aadda08e8f7698a9e0d2eb53"
+checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
 dependencies = [
  "aws-lc-sys",
  "zeroize",
@@ -786,9 +840,9 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-sys"
-version = "0.47.0"
+version = "0.46.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8bfbe32ac36b3c428696ce315464181bc4029d689fd58e3f2a4e58c252242f52"
+checksum = "f1622d8446a2d4b2ce0c7eefc73dd43a99779028d5ee5c2dd8073a658ba8a2bc"
 dependencies = [
  "cc",
  "cmake",
@@ -1036,23 +1090,44 @@ dependencies = [
 
 [[package]]
 name = "brotli"
-version = "9.1.1"
+version = "8.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "627b7cfb0578f0eafce087a90fcd40add1231900b69e4d4de2d456260a4f5d81"
+checksum = "5cc91aac060a7a1e25823bdccbfb6af1875b88f17c6daac97894eed8207166b3"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
- "brotli-decompressor",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+ "brotli-decompressor 5.0.3",
+]
+
+[[package]]
+name = "brotli"
+version = "9.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8aa80dae1bf2461007e6b64308edc7c59b1aca84e5b0fc59dc0a22606d897a86"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
+ "brotli-decompressor 6.4.2",
 ]
 
 [[package]]
 name = "brotli-decompressor"
-version = "6.3.1"
+version = "5.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "75c74c9c51b9140663e196b5fb88bc94c334d7a497c8311cb759d8557874747f"
+checksum = "3a32acac15fe1967bc3986b2a6347dffc965602354ea6f450ad07e8bfd253583"
 dependencies = [
- "alloc-no-stdlib",
- "alloc-stdlib",
+ "alloc-no-stdlib 2.0.4",
+ "alloc-stdlib 0.2.4",
+]
+
+[[package]]
+name = "brotli-decompressor"
+version = "6.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "968e28b51837a735d00f25c8d10cca6ab376cec4813a65bb8eab1bbce97502c2"
+dependencies = [
+ "alloc-no-stdlib 3.0.0",
+ "alloc-stdlib 0.3.0",
 ]
 
 [[package]]
@@ -1225,7 +1300,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2ecb53484c9c167ba674026b656d8a27d7657a58e6066aa902bfb1a4aa00ae20"
 dependencies = [
  "clap",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "log",
  "proc-macro2",
@@ -1239,9 +1314,9 @@ dependencies = [
 
 [[package]]
 name = "cc"
-version = "1.11.0"
+version = "1.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "375989decec1a0fa424442bed520fa12ede43a48475ce8c7417d2c69b32b5f6b"
+checksum = "86e055fa6e3e40ad6187ba25b6855eeb635d5271f8e0f0e1e9a5826b8d75bea0"
 dependencies = [
  "find-msvc-tools",
  "jobserver",
@@ -1494,16 +1569,14 @@ dependencies = [
 
 [[package]]
 name = "compression-codecs"
-version = "0.4.47"
+version = "0.4.43"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84f840cff84d10085260e460023934d0af699e71212b09b2a41452e8bd9cda43"
+checksum = "bef16c47ba2797aa6a909cc37d39911f3a6743811fe7408ac0b0cc0276b656e9"
 dependencies = [
- "brotli",
+ "brotli 8.0.4",
  "compression-core",
  "flate2",
  "memchr",
- "zstd",
- "zstd-safe",
 ]
 
 [[package]]
@@ -1675,9 +1748,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.5.5"
+version = "1.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b929dd2a135771f40afabd1073f85eed59c800b7c61901e5c254270497dad64"
+checksum = "0ba106e844045ddc02c20768ac4b0b7cb45f2cc2ecbd833ac9f5dacb183c2055"
 dependencies = [
  "cfg-if",
 ]
@@ -1759,9 +1832,9 @@ checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
 
 [[package]]
 name = "crypto-bigint"
-version = "0.7.11"
+version = "0.7.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
+checksum = "c20ddcb723ddbfd26159cd407e040dcfd3b07b1021a0d9548a8a63d3bdd47ddd"
 dependencies = [
  "cpubits",
  "ctutils",
@@ -1857,9 +1930,9 @@ dependencies = [
 
 [[package]]
 name = "ctutils"
-version = "0.4.8"
+version = "0.4.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "261af4dc7a06ea8a527a8717d8cbba3417530d6ea14e1edb3de6b67806be474f"
+checksum = "46e5308b8efe0682b61acf9a49226e64aadfad52dfe9d6e21566550b0bc3ae13"
 dependencies = [
  "cmov",
  "subtle",
@@ -2027,10 +2100,41 @@ dependencies = [
 ]
 
 [[package]]
-name = "der"
-version = "0.8.3"
+name = "defmt"
+version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
+checksum = "e4a0795ac740cb54d7b3775c9c17345f6aaecf884c01733b39d6017738e0e3e1"
+dependencies = [
+ "bitflags 1.3.2",
+ "defmt-macros",
+]
+
+[[package]]
+name = "defmt-macros"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "840bb056bd99c495c9188198a258ab787c79f306d864db3e6e8451442d6d8366"
+dependencies = [
+ "defmt-parser",
+ "proc-macro2",
+ "quote",
+ "syn 3.0.4",
+]
+
+[[package]]
+name = "defmt-parser"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71958f69fb2de856c5dd51ac9377e986ca1aa5919f931bf5395a807277f889a0"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "der"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a878c850e9e421b20262e9b41f9c860e4785fa07541c266b62ff9d1ef998a80a"
 dependencies = [
  "const-oid",
  "pem-rfc7468",
@@ -2385,9 +2489,9 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "elliptic-curve"
-version = "0.14.3"
+version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "900f37e7e18d74a2347389af6cd69e3a30d5cc9e697f40004865679aa75e9c7c"
+checksum = "0ad4496221fcfc21015fd8c0e26fcfab00504832dc0604f52acdd7bad2a8dc81"
 dependencies = [
  "base16ct",
  "crypto-bigint",
@@ -2446,9 +2550,9 @@ dependencies = [
 
 [[package]]
 name = "encoding_rs"
-version = "0.8.44"
+version = "0.8.42"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
+checksum = "8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679"
 dependencies = [
  "cfg-if",
  "core_detect",
@@ -2649,18 +2753,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fallible-iterator"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
-
-[[package]]
-name = "fallible-streaming-iterator"
-version = "0.1.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
-
-[[package]]
 name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2831,19 +2923,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fontsan"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cff76797a10ce7f8439f6e0a5ed06783e26e60d97e28c8c1c623a608ca67cff9"
-dependencies = [
- "cc",
- "glob",
- "libc",
- "libz-sys",
- "wuff-capi",
-]
-
-[[package]]
 name = "foreign-types"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2877,16 +2956,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cb4cb245038516f5f85277875cdaa4f7d2c9a0fa0468de06ed190163b1581fcf"
 dependencies = [
  "percent-encoding",
-]
-
-[[package]]
-name = "freetype"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db318d6e5b1c90dd29eb4256666b3eeb5f38caf0a68f12d13d2d0793a50d0c77"
-dependencies = [
- "freetype-sys",
- "libc",
 ]
 
 [[package]]
@@ -3050,7 +3119,7 @@ version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1bd49230192a3797a9a4d6abe9b3eed6f7fa4c8a8a4947977c6f80025f92cbd8"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "windows-link",
 ]
 
@@ -3211,7 +3280,7 @@ version = "0.22.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c9597c68fa7bdf4154a3079642cd21c4dccac0b0bdd2897d82861523bf91e7b9"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 3.0.4",
@@ -3238,7 +3307,7 @@ dependencies = [
  "hashbrown 0.17.1",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "skrifa 0.44.0",
  "smallvec",
  "vello_common 0.2.0",
@@ -3260,6 +3329,24 @@ dependencies = [
  "slotmap",
  "wasm-bindgen",
  "web-sys",
+]
+
+[[package]]
+name = "glsl"
+version = "6.0.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65c80dbf169ac31dbe6e0a69a7cef0b09ec9805f955da206ff1ee2e47895f836"
+dependencies = [
+ "nom 7.1.3",
+]
+
+[[package]]
+name = "glsl-to-cxx"
+version = "0.70.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4e0e47d8bfde9e7abd7310744033979e3a184968828cd0c6e42b605784b28099"
+dependencies = [
+ "glsl",
 ]
 
 [[package]]
@@ -3303,6 +3390,16 @@ dependencies = [
  "presser",
  "thiserror 2.0.21",
  "windows",
+]
+
+[[package]]
+name = "graviola"
+version = "0.4.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f0b1b23c921e2b08241ad0d705659d3bfe942c6aac90bd94008652198f650def"
+dependencies = [
+ "cfg-if",
+ "getrandom 0.4.1",
 ]
 
 [[package]]
@@ -3686,21 +3783,7 @@ dependencies = [
  "cfg-if",
  "crunchy",
  "num-traits",
- "zerocopy",
-]
-
-[[package]]
-name = "harfbuzz-sys"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b13f1cead31867a0d5b5e8905c262bc02b77701b8cd45ef402988f33745f9b7c"
-dependencies = [
- "cc",
- "freetype-sys",
- "objc2-core-graphics",
- "objc2-core-text",
- "pkg-config",
- "windows",
+ "zerocopy 0.8.63",
 ]
 
 [[package]]
@@ -3803,12 +3886,6 @@ checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
  "http",
 ]
-
-[[package]]
-name = "heck"
-version = "0.4.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95505c38b4572b2d910cecb0281560f54b440a19336cbbcb27bf6ce6adc6f5a8"
 
 [[package]]
 name = "heck"
@@ -4499,7 +4576,7 @@ dependencies = [
  "image-webp",
  "moxcms",
  "num-traits",
- "png",
+ "png 0.18.1",
  "ravif",
  "rayon",
  "tiff",
@@ -4580,9 +4657,9 @@ dependencies = [
 
 [[package]]
 name = "inout"
-version = "0.2.6"
+version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
+checksum = "3b5cf4372d022092674a83b8febf5865f7a573cc0c5baec5e49c879b6a20978f"
 dependencies = [
  "block-padding",
  "hybrid-array",
@@ -4689,10 +4766,11 @@ checksum = "4754a1731458af0443709c9667302793d3f63cc90ec4ba4c8259f2b9515478e5"
 
 [[package]]
 name = "jiff"
-version = "0.2.42"
+version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fefca06093eeaed707a905795e68206da0edca4edef23d2a3997a3ddbee462aa"
+checksum = "b2b005715dcbeb0089a3c0dab99f2ff1cc3b2525323552703d648585d342a383"
 dependencies = [
+ "defmt",
  "jiff-core",
  "jiff-static",
  "jiff-tzdb-platform",
@@ -4705,18 +4783,19 @@ dependencies = [
 
 [[package]]
 name = "jiff-core"
-version = "0.1.4"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77a24020db0ee88d1c681d677681bd31f9f4ea189a455425223d52ce4f1508aa"
+checksum = "5e52fe76043ccecc9005d2305ebaadf7d7fc0cc89ca6baa10a94d6bc68c7128c"
 dependencies = [
+ "defmt",
  "log",
 ]
 
 [[package]]
 name = "jiff-static"
-version = "0.2.42"
+version = "0.2.38"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d3213549742662eea1a18e6c5af9be5dfbabeb7611ab71356a54928ec398f0"
+checksum = "2cc9817253cf7c7ee4684451bd327e88d6f3658014e54a29198625590650695c"
 dependencies = [
  "jiff-core",
  "proc-macro2",
@@ -4982,17 +5061,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "libsqlite3-sys"
-version = "0.36.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "95b4103cffefa72eb8428cb6b47d6627161e51c2739fc5e3b734584157bc642a"
-dependencies = [
- "cc",
- "pkg-config",
- "vcpkg",
-]
-
-[[package]]
 name = "libudev-sys"
 version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5004,9 +5072,9 @@ dependencies = [
 
 [[package]]
 name = "libz-sys"
-version = "1.1.33"
+version = "1.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045"
+checksum = "ff20308ecabd635a2dc1dd5834a86c462cca20efba1d5d3ddab1f8aea3455cb2"
 dependencies = [
  "cc",
  "libc",
@@ -5056,9 +5124,9 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.35"
+version = "0.4.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "loop9"
@@ -5068,6 +5136,1764 @@ checksum = "0fae87c125b03c1d2c0150c90365d7d6bcc53fb73a9acaef207d2d065860f062"
 dependencies = [
  "imgref",
 ]
+
+[[package]]
+name = "lucina-allocator"
+version = "0.8.0"
+dependencies = [
+ "backtrace",
+ "libc",
+ "log",
+ "rustc-hash 2.1.3",
+ "tikv-jemalloc-sys",
+ "tikv-jemallocator",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lucina-background-hang-monitor"
+version = "0.8.0"
+dependencies = [
+ "backtrace",
+ "crossbeam-channel",
+ "libc",
+ "log",
+ "lucina-background-hang-monitor-api",
+ "lucina-base",
+ "mach2",
+ "nix",
+ "rustc-demangle",
+ "rustc-hash 2.1.3",
+ "serde_json",
+]
+
+[[package]]
+name = "lucina-background-hang-monitor-api"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "serde",
+]
+
+[[package]]
+name = "lucina-base"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "crossbeam-channel",
+ "ipc-channel",
+ "libc",
+ "log",
+ "lucina-config",
+ "lucina-malloc-size-of",
+ "mach2",
+ "malloc_size_of_derive",
+ "parking_lot",
+ "rayon",
+ "regex",
+ "serde",
+ "serde_json",
+ "smallvec",
+ "tempfile",
+ "time",
+ "unicode-segmentation",
+ "uuid",
+ "webrender_api",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "lucina-bluetooth"
+version = "0.8.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "blurmock",
+ "btleplug",
+ "futures",
+ "log",
+ "lucina-base",
+ "lucina-bluetooth-traits",
+ "lucina-config",
+ "lucina-embedder-traits",
+ "rand 0.10.3",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-bluetooth-traits"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-embedder-traits",
+ "regex",
+ "serde",
+]
+
+[[package]]
+name = "lucina-canvas"
+version = "0.8.0"
+dependencies = [
+ "bytemuck",
+ "crossbeam-channel",
+ "euclid",
+ "futures-intrusive",
+ "kurbo",
+ "log",
+ "lucina-base",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-fonts",
+ "lucina-malloc-size-of",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-tracing",
+ "peniko",
+ "pollster",
+ "rustc-hash 2.1.3",
+ "stylo",
+ "tracing",
+ "vello",
+ "vello_cpu 0.2.0",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-canvas-traits"
+version = "0.8.0"
+dependencies = [
+ "crossbeam-channel",
+ "euclid",
+ "glow",
+ "kurbo",
+ "log",
+ "lucina-base",
+ "lucina-fonts-traits",
+ "lucina-malloc-size-of",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-webxr-api",
+ "malloc_size_of_derive",
+ "serde",
+ "strum 0.28.0",
+ "stylo",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-config"
+version = "0.8.0"
+dependencies = [
+ "lucina-config-macro",
+ "num_enum",
+ "serde",
+ "serde_json",
+ "strum 0.28.0",
+ "stylo_static_prefs",
+]
+
+[[package]]
+name = "lucina-config-macro"
+version = "0.8.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "lucina-constellation"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "backtrace",
+ "base64 0.23.1",
+ "content-security-policy",
+ "crossbeam-channel",
+ "euclid",
+ "gaol",
+ "ipc-channel",
+ "keyboard-types",
+ "log",
+ "lucina-background-hang-monitor",
+ "lucina-background-hang-monitor-api",
+ "lucina-base",
+ "lucina-bluetooth-traits",
+ "lucina-canvas",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-constellation-traits",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-fonts",
+ "lucina-layout-api",
+ "lucina-media-thread",
+ "lucina-net",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-profile-traits",
+ "lucina-script-traits",
+ "lucina-storage-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "lucina-webgpu",
+ "lucina-webgpu-traits",
+ "lucina-webxr-api",
+ "parking_lot",
+ "rand 0.10.3",
+ "rustc-hash 2.1.3",
+ "serde",
+ "stylo",
+ "tracing",
+]
+
+[[package]]
+name = "lucina-constellation-traits"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "base64 0.23.1",
+ "content-security-policy",
+ "encoding_rs",
+ "euclid",
+ "http",
+ "log",
+ "lucina-base",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-fonts-traits",
+ "lucina-hyper-serde",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-storage-traits",
+ "lucina-url",
+ "lucina-webgpu-traits",
+ "malloc_size_of_derive",
+ "rustc-hash 2.1.3",
+ "serde",
+ "strum 0.28.0",
+ "uuid",
+ "webrender_api",
+ "wgpu-core",
+ "zeroize",
+]
+
+[[package]]
+name = "lucina-default-resources"
+version = "0.8.0"
+dependencies = [
+ "lucina-embedder-traits",
+]
+
+[[package]]
+name = "lucina-deny-public-fields"
+version = "0.8.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "lucina-devtools"
+version = "0.8.0"
+dependencies = [
+ "atomic_refcell",
+ "base64 0.23.1",
+ "chrono",
+ "crossbeam-channel",
+ "headers",
+ "http",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-malloc-size-of",
+ "lucina-net",
+ "lucina-net-traits",
+ "lucina-profile-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "parking_lot",
+ "rand 0.10.3",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-devtools-traits"
+version = "0.8.0"
+dependencies = [
+ "bytes",
+ "http",
+ "lucina-base",
+ "lucina-embedder-traits",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-profile-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "serde",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-dom-struct"
+version = "0.8.0"
+dependencies = [
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "lucina-embedder-traits"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "bitflags 2.13.2",
+ "bytes",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "euclid",
+ "http",
+ "image",
+ "inventory",
+ "keyboard-types",
+ "log",
+ "lucina-base",
+ "lucina-geometry",
+ "lucina-hyper-serde",
+ "lucina-malloc-size-of",
+ "lucina-pixels",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "rustc-hash 2.1.3",
+ "serde",
+ "strum 0.28.0",
+ "stylo",
+ "stylo_traits",
+ "url",
+ "uuid",
+ "webdriver",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-engine"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "accesskit_consumer",
+ "arboard",
+ "bitflags 2.13.2",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "dpi",
+ "env_logger",
+ "euclid",
+ "gaol",
+ "gleam",
+ "glow",
+ "gstreamer",
+ "http",
+ "http-body-util",
+ "hyper",
+ "image",
+ "ipc-channel",
+ "itertools 0.15.0",
+ "keyboard-types",
+ "log",
+ "lucina-background-hang-monitor",
+ "lucina-base",
+ "lucina-bluetooth",
+ "lucina-bluetooth-traits",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-constellation",
+ "lucina-constellation-traits",
+ "lucina-default-resources",
+ "lucina-devtools",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-engine",
+ "lucina-fonts",
+ "lucina-geometry",
+ "lucina-layout",
+ "lucina-layout-api",
+ "lucina-media",
+ "lucina-media-dummy",
+ "lucina-media-gstreamer",
+ "lucina-media-ohos",
+ "lucina-media-thread",
+ "lucina-net",
+ "lucina-net-traits",
+ "lucina-paint",
+ "lucina-paint-api",
+ "lucina-profile",
+ "lucina-profile-traits",
+ "lucina-script",
+ "lucina-script-traits",
+ "lucina-storage",
+ "lucina-storage-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "lucina-wakelock",
+ "lucina-webgl",
+ "lucina-webgpu",
+ "lucina-webxr",
+ "lucina-webxr-api",
+ "mozangle",
+ "ohos-pasteboard",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "rustls-graviola",
+ "serde",
+ "stylo",
+ "stylo_traits",
+ "surfman",
+ "tokio",
+ "tracing",
+ "url",
+ "webrender",
+ "webrender_api",
+ "winit",
+]
+
+[[package]]
+name = "lucina-fontface"
+version = "0.1.0"
+dependencies = [
+ "lucina-ftcompat",
+ "read-fonts 0.46.0",
+ "skrifa 0.49.0",
+]
+
+[[package]]
+name = "lucina-fonts"
+version = "0.8.0"
+dependencies = [
+ "app_units",
+ "atomic_refcell",
+ "bitflags 2.13.2",
+ "byteorder",
+ "content-security-policy",
+ "dwrote",
+ "euclid",
+ "font-types 0.12.7",
+ "harfrust",
+ "icu_locale_core",
+ "icu_properties",
+ "itertools 0.15.0",
+ "libc",
+ "log",
+ "lucina-allocator",
+ "lucina-base",
+ "lucina-config",
+ "lucina-fontface",
+ "lucina-fonts-traits",
+ "lucina-fontsan",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-profile-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "memmap2",
+ "num-traits",
+ "objc2 0.6.5",
+ "objc2-core-foundation",
+ "objc2-core-graphics",
+ "objc2-core-text",
+ "ohos-deviceinfo",
+ "parking_lot",
+ "postcard",
+ "read-fonts 0.46.0",
+ "rustc-hash 2.1.3",
+ "serde",
+ "servo_arc",
+ "skrifa 0.49.0",
+ "smallvec",
+ "stylo",
+ "stylo_atoms",
+ "tracing",
+ "unicode-properties",
+ "unicode-script",
+ "url",
+ "uuid",
+ "webrender_api",
+ "winapi",
+ "xml",
+]
+
+[[package]]
+name = "lucina-fonts-traits"
+version = "0.8.0"
+dependencies = [
+ "atomic_refcell",
+ "dwrote",
+ "log",
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "lucina-profile-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "memmap2",
+ "num-derive",
+ "num-traits",
+ "parking_lot",
+ "read-fonts 0.46.0",
+ "serde",
+ "servo_arc",
+ "stylo",
+ "uuid",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-fontsan"
+version = "0.1.0"
+dependencies = [
+ "read-fonts 0.46.0",
+ "wuff",
+]
+
+[[package]]
+name = "lucina-ftcompat"
+version = "0.1.0"
+
+[[package]]
+name = "lucina-geometry"
+version = "0.8.0"
+dependencies = [
+ "app_units",
+ "euclid",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "webrender",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-hyper-serde"
+version = "0.8.0"
+dependencies = [
+ "cookie 0.18.2",
+ "headers",
+ "http",
+ "hyper",
+ "ipc-channel",
+ "mime",
+ "serde",
+ "serde_bytes",
+ "serde_core",
+ "serde_json",
+ "serde_test",
+]
+
+[[package]]
+name = "lucina-jstraceable-derive"
+version = "0.8.0"
+dependencies = [
+ "proc-macro2",
+ "syn 2.0.119",
+ "synstructure",
+]
+
+[[package]]
+name = "lucina-layout"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "app_units",
+ "arrayvec",
+ "atomic_refcell",
+ "bitflags 2.13.2",
+ "data-url",
+ "encoding_rs",
+ "euclid",
+ "font-types 0.12.7",
+ "icu_casemap",
+ "icu_locale_core",
+ "icu_properties",
+ "icu_segmenter",
+ "itertools 0.15.0",
+ "kurbo",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-embedder-traits",
+ "lucina-fonts",
+ "lucina-fonts-traits",
+ "lucina-geometry",
+ "lucina-layout-api",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-script",
+ "lucina-script-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "num-derive",
+ "num-traits",
+ "once_cell",
+ "parking_lot",
+ "phf 0.14.0",
+ "quickcheck",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "selectors",
+ "serde",
+ "servo_arc",
+ "smallvec",
+ "strum 0.28.0",
+ "stylo",
+ "stylo_atoms",
+ "stylo_static_prefs",
+ "stylo_traits",
+ "taffy",
+ "tracing",
+ "unicode-bidi",
+ "unicode-script",
+ "unicode_categories",
+ "url",
+ "uuid",
+ "web_atoms",
+ "webrender_api",
+ "writeable",
+]
+
+[[package]]
+name = "lucina-layout-api"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "app_units",
+ "atomic_refcell",
+ "bitflags 2.13.2",
+ "euclid",
+ "html5ever",
+ "libc",
+ "log",
+ "lucina-background-hang-monitor-api",
+ "lucina-base",
+ "lucina-embedder-traits",
+ "lucina-fonts",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-script-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "selectors",
+ "serde",
+ "servo_arc",
+ "stylo",
+ "stylo_traits",
+ "uuid",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-malloc-size-of"
+version = "0.8.0"
+dependencies = [
+ "app_units",
+ "atomic_refcell",
+ "bytes",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "data-url",
+ "encoding_rs",
+ "euclid",
+ "font-types 0.12.7",
+ "headers",
+ "http",
+ "icu_locale_core",
+ "indexmap 2.14.2",
+ "ipc-channel",
+ "keyboard-types",
+ "lucina-allocator",
+ "lucina-hyper-serde",
+ "markup5ever",
+ "memmap2",
+ "mime",
+ "once_cell",
+ "parking_lot",
+ "resvg",
+ "serde_core",
+ "servo_arc",
+ "smallvec",
+ "string_cache",
+ "stylo",
+ "stylo_dom",
+ "stylo_malloc_size_of",
+ "taffy",
+ "tendril",
+ "time",
+ "tokio",
+ "unicode-bidi",
+ "unicode-script",
+ "url",
+ "urlpattern",
+ "uuid",
+ "vello_cpu 0.2.0",
+ "webrender",
+ "webrender_api",
+ "wr_malloc_size_of",
+]
+
+[[package]]
+name = "lucina-media"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-media-audio",
+ "lucina-media-player",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "lucina-media-webrtc",
+]
+
+[[package]]
+name = "lucina-media-audio"
+version = "0.8.0"
+dependencies = [
+ "byte-slice-cast",
+ "euclid",
+ "fft-convolver",
+ "log",
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "lucina-media-derive",
+ "lucina-media-player",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "malloc_size_of_derive",
+ "num-complex",
+ "num-traits",
+ "parking_lot",
+ "petgraph",
+ "realfft",
+ "rustc-hash 2.1.3",
+ "serde",
+ "smallvec",
+ "speexdsp-resampler",
+]
+
+[[package]]
+name = "lucina-media-auto"
+version = "0.8.0"
+dependencies = [
+ "lucina-media-dummy",
+ "lucina-media-gstreamer",
+]
+
+[[package]]
+name = "lucina-media-derive"
+version = "0.8.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "lucina-media-dummy"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-media",
+ "lucina-media-audio",
+ "lucina-media-player",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "lucina-media-webrtc",
+]
+
+[[package]]
+name = "lucina-media-examples"
+version = "0.8.0"
+dependencies = [
+ "euclid",
+ "freetype-sys",
+ "lucina-media",
+ "lucina-media-auto",
+ "lucina-media-dummy",
+ "rand 0.10.3",
+ "serde",
+]
+
+[[package]]
+name = "lucina-media-gstreamer"
+version = "0.8.0"
+dependencies = [
+ "byte-slice-cast",
+ "data-url",
+ "glib",
+ "glib-sys",
+ "gstreamer",
+ "gstreamer-app",
+ "gstreamer-audio",
+ "gstreamer-base",
+ "gstreamer-play",
+ "gstreamer-sdp",
+ "gstreamer-sys",
+ "gstreamer-video",
+ "gstreamer-webrtc",
+ "log",
+ "lucina-base",
+ "lucina-media",
+ "lucina-media-audio",
+ "lucina-media-gstreamer-render",
+ "lucina-media-gstreamer-render-android",
+ "lucina-media-gstreamer-render-unix",
+ "lucina-media-player",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "lucina-media-webrtc",
+ "url",
+]
+
+[[package]]
+name = "lucina-media-gstreamer-render"
+version = "0.8.0"
+dependencies = [
+ "gstreamer",
+ "lucina-media-player",
+]
+
+[[package]]
+name = "lucina-media-gstreamer-render-android"
+version = "0.8.0"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-gl",
+ "gstreamer-gl-egl",
+ "gstreamer-video",
+ "lucina-media-gstreamer-render",
+ "lucina-media-player",
+]
+
+[[package]]
+name = "lucina-media-gstreamer-render-unix"
+version = "0.8.0"
+dependencies = [
+ "glib",
+ "gstreamer",
+ "gstreamer-gl",
+ "gstreamer-gl-egl",
+ "gstreamer-gl-wayland",
+ "gstreamer-gl-x11",
+ "gstreamer-video",
+ "lucina-media-gstreamer-render",
+ "lucina-media-player",
+]
+
+[[package]]
+name = "lucina-media-ohos"
+version = "0.8.0"
+dependencies = [
+ "crossbeam-channel",
+ "libc",
+ "log",
+ "lucina-base",
+ "lucina-media",
+ "lucina-media-audio",
+ "lucina-media-player",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "lucina-media-webrtc",
+ "mime",
+ "ohos-media-sys",
+ "ohos-sys-opaque-types",
+ "ohos-window-sys",
+ "serde_json",
+ "yuv",
+]
+
+[[package]]
+name = "lucina-media-player"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "lucina-media-streams",
+ "lucina-media-traits",
+ "malloc_size_of_derive",
+ "serde",
+]
+
+[[package]]
+name = "lucina-media-streams"
+version = "0.8.0"
+dependencies = [
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-media-thread"
+version = "0.8.0"
+dependencies = [
+ "euclid",
+ "ipc-channel",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-malloc-size-of",
+ "lucina-media",
+ "lucina-paint-api",
+ "malloc_size_of_derive",
+ "rustc-hash 2.1.3",
+ "serde",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-media-traits"
+version = "0.8.0"
+dependencies = [
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+]
+
+[[package]]
+name = "lucina-media-webrtc"
+version = "0.8.0"
+dependencies = [
+ "log",
+ "lucina-malloc-size-of",
+ "lucina-media-streams",
+ "malloc_size_of_derive",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-metrics"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-config",
+ "lucina-malloc-size-of",
+ "lucina-paint-api",
+ "lucina-profile-traits",
+ "lucina-script-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+]
+
+[[package]]
+name = "lucina-net"
+version = "0.8.0"
+dependencies = [
+ "async-compression",
+ "async-recursion",
+ "async-tungstenite",
+ "base64 0.23.1",
+ "bytes",
+ "chrono",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "data-url",
+ "flate2",
+ "fst",
+ "futures",
+ "futures-core",
+ "futures-util",
+ "headers",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-rustls",
+ "hyper-util",
+ "imsz",
+ "ipc-channel",
+ "itertools 0.15.0",
+ "libc",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-default-resources",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-fonts",
+ "lucina-hyper-serde",
+ "lucina-malloc-size-of",
+ "lucina-net",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-store",
+ "lucina-profile-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "lucina-zstd",
+ "lucinanet-net-policy",
+ "malloc_size_of_derive",
+ "mime",
+ "mime_guess",
+ "nom 8.0.0",
+ "parking_lot",
+ "postcard",
+ "quick_cache",
+ "rand 0.10.3",
+ "regex",
+ "resvg",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "rustls-graviola",
+ "rustls-pki-types",
+ "rustls-platform-verifier",
+ "serde",
+ "serde_json",
+ "servo_arc",
+ "sha2 0.11.1",
+ "smallvec",
+ "tempfile",
+ "time",
+ "tokio",
+ "tokio-rustls",
+ "tokio-stream",
+ "tokio-util",
+ "tower",
+ "tracing",
+ "tungstenite",
+ "url",
+ "uuid",
+ "walkdir",
+ "webpki-root-certs",
+ "webpki-roots",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-net-traits"
+version = "0.8.0"
+dependencies = [
+ "bytes",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "data-url",
+ "headers",
+ "http",
+ "hyper-util",
+ "ipc-channel",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-default-resources",
+ "lucina-embedder-traits",
+ "lucina-hyper-serde",
+ "lucina-malloc-size-of",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "mime",
+ "num-traits",
+ "parking_lot",
+ "percent-encoding",
+ "rand 0.10.3",
+ "resvg",
+ "rustc-hash 2.1.3",
+ "rustls",
+ "rustls-pki-types",
+ "serde",
+ "serde_bytes",
+ "serde_with",
+ "servo_arc",
+ "sys-locale",
+ "tokio",
+ "url",
+ "uuid",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-paint"
+version = "0.8.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "crossbeam-channel",
+ "dpi",
+ "euclid",
+ "gleam",
+ "image",
+ "log",
+ "lucina-allocator",
+ "lucina-base",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-constellation-traits",
+ "lucina-embedder-traits",
+ "lucina-geometry",
+ "lucina-malloc-size-of",
+ "lucina-media-thread",
+ "lucina-paint-api",
+ "lucina-profile-traits",
+ "lucina-timers",
+ "lucina-tracing",
+ "lucina-webgl",
+ "lucina-webgpu",
+ "lucina-webxr",
+ "lucina-webxr-api",
+ "rayon",
+ "rustc-hash 2.1.3",
+ "smallvec",
+ "stylo_traits",
+ "surfman",
+ "tracing",
+ "webrender",
+ "webrender_api",
+ "wr_malloc_size_of",
+]
+
+[[package]]
+name = "lucina-paint-api"
+version = "0.8.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "crossbeam-channel",
+ "dpi",
+ "euclid",
+ "gleam",
+ "glow",
+ "image",
+ "log",
+ "lucina-base",
+ "lucina-embedder-traits",
+ "lucina-geometry",
+ "lucina-malloc-size-of",
+ "lucina-profile-traits",
+ "lucina-tracing",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "parking_lot",
+ "raw-window-handle",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_bytes",
+ "smallvec",
+ "strum 0.28.0",
+ "stylo",
+ "stylo_traits",
+ "surfman",
+ "tracing",
+ "webrender",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-pixels"
+version = "0.8.0"
+dependencies = [
+ "criterion",
+ "euclid",
+ "image",
+ "libc",
+ "log",
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "rav1d",
+ "serde",
+ "webrender_api",
+ "yuv",
+]
+
+[[package]]
+name = "lucina-profile"
+version = "0.8.0"
+dependencies = [
+ "libc",
+ "log",
+ "lucina-allocator",
+ "lucina-base",
+ "lucina-config",
+ "lucina-profile-traits",
+ "mach2",
+ "regex",
+ "serde",
+ "serde_json",
+ "time",
+]
+
+[[package]]
+name = "lucina-profile-store"
+version = "0.8.0"
+dependencies = [
+ "log",
+ "redb",
+ "tempfile",
+]
+
+[[package]]
+name = "lucina-profile-traits"
+version = "0.8.0"
+dependencies = [
+ "crossbeam-channel",
+ "ipc-channel",
+ "log",
+ "lucina-allocator",
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "serde",
+ "time",
+ "tracing",
+]
+
+[[package]]
+name = "lucina-script"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "app_units",
+ "arrayvec",
+ "atomic_refcell",
+ "backtrace",
+ "base64 0.23.1",
+ "bitflags 2.13.2",
+ "brotli 9.1.5",
+ "buf-read-ext",
+ "bytes",
+ "chardetng",
+ "chrono",
+ "content-security-policy",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "cssparser",
+ "data-url",
+ "encoding_rs",
+ "euclid",
+ "flate2",
+ "glow",
+ "hashlink",
+ "headers",
+ "html5ever",
+ "http",
+ "httparse",
+ "icu_locale_core",
+ "indexmap 2.14.2",
+ "ipc-channel",
+ "itertools 0.15.0",
+ "keyboard-types",
+ "libc",
+ "log",
+ "lucina-background-hang-monitor-api",
+ "lucina-base",
+ "lucina-bluetooth-traits",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-constellation-traits",
+ "lucina-deny-public-fields",
+ "lucina-devtools-traits",
+ "lucina-dom-struct",
+ "lucina-embedder-traits",
+ "lucina-fonts",
+ "lucina-fonts-traits",
+ "lucina-geometry",
+ "lucina-hyper-serde",
+ "lucina-jstraceable-derive",
+ "lucina-layout-api",
+ "lucina-malloc-size-of",
+ "lucina-media",
+ "lucina-media-thread",
+ "lucina-metrics",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-script-bindings",
+ "lucina-script-traits",
+ "lucina-script-webcrypto",
+ "lucina-script-webgpu",
+ "lucina-storage-traits",
+ "lucina-timers",
+ "lucina-tracing",
+ "lucina-url",
+ "lucina-webgpu-traits",
+ "lucina-webvtt",
+ "lucina-webxr-api",
+ "lucina-xpath",
+ "malloc_size_of_derive",
+ "markup5ever",
+ "mime",
+ "mime_guess",
+ "mozangle",
+ "mozjs",
+ "mozjs_sys",
+ "nom-rfc8288",
+ "num-traits",
+ "num_cpus",
+ "parking_lot",
+ "percent-encoding",
+ "phf 0.14.0",
+ "postcard",
+ "rand 0.10.3",
+ "regex",
+ "resvg",
+ "rustc-hash 2.1.3",
+ "selectors",
+ "serde",
+ "serde_json",
+ "servo_arc",
+ "smallvec",
+ "strum 0.28.0",
+ "stylo",
+ "stylo_atoms",
+ "stylo_dom",
+ "stylo_malloc_size_of",
+ "stylo_traits",
+ "swapper",
+ "tempfile",
+ "tendril",
+ "time",
+ "tracing",
+ "unicode-bidi",
+ "unicode-script",
+ "url",
+ "urlpattern",
+ "uuid",
+ "web_atoms",
+ "webdriver",
+ "webrender_api",
+ "xml5ever",
+]
+
+[[package]]
+name = "lucina-script-bindings"
+version = "0.8.0"
+dependencies = [
+ "atomic_refcell",
+ "bitflags 2.13.2",
+ "criterion",
+ "crossbeam-channel",
+ "encoding_rs",
+ "html5ever",
+ "indexmap 2.14.2",
+ "keyboard-types",
+ "libc",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-constellation-traits",
+ "lucina-deny-public-fields",
+ "lucina-dom-struct",
+ "lucina-jstraceable-derive",
+ "lucina-malloc-size-of",
+ "lucina-profile-traits",
+ "lucina-url",
+ "lucina-webxr-api",
+ "malloc_size_of_derive",
+ "mozjs",
+ "num-traits",
+ "parking_lot",
+ "phf 0.14.0",
+ "phf_codegen",
+ "phf_shared 0.14.0",
+ "regex",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "servo_arc",
+ "smallvec",
+ "string_cache",
+ "strum 0.28.0",
+ "stylo",
+ "stylo_atoms",
+ "stylo_static_prefs",
+ "tendril",
+ "tracing",
+ "web_atoms",
+ "xml5ever",
+ "zeroize",
+]
+
+[[package]]
+name = "lucina-script-traits"
+version = "0.8.0"
+dependencies = [
+ "accesskit",
+ "bitflags 2.13.2",
+ "crossbeam-channel",
+ "euclid",
+ "keyboard-types",
+ "lucina-base",
+ "lucina-bluetooth-traits",
+ "lucina-canvas-traits",
+ "lucina-config",
+ "lucina-constellation-traits",
+ "lucina-devtools-traits",
+ "lucina-embedder-traits",
+ "lucina-fonts-traits",
+ "lucina-malloc-size-of",
+ "lucina-media-thread",
+ "lucina-net-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-profile-traits",
+ "lucina-storage-traits",
+ "lucina-url",
+ "lucina-webgpu-traits",
+ "lucina-webxr-api",
+ "malloc_size_of_derive",
+ "rustc-hash 2.1.3",
+ "serde",
+ "strum 0.28.0",
+ "stylo_atoms",
+ "stylo_traits",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-script-webcrypto"
+version = "0.8.0"
+dependencies = [
+ "aes",
+ "aes-gcm",
+ "aes-kw",
+ "argon2",
+ "base64ct",
+ "cbc",
+ "chacha20poly1305",
+ "crypto-bigint",
+ "cshake",
+ "ctr",
+ "ctutils",
+ "ecdsa",
+ "ed25519-dalek",
+ "ed448-goldilocks",
+ "elliptic-curve",
+ "hkdf",
+ "hmac",
+ "itertools 0.15.0",
+ "k12",
+ "keccak",
+ "lucina-base",
+ "lucina-constellation-traits",
+ "lucina-deny-public-fields",
+ "lucina-dom-struct",
+ "lucina-jstraceable-derive",
+ "lucina-malloc-size-of",
+ "lucina-script-bindings",
+ "malloc_size_of_derive",
+ "ml-dsa",
+ "ml-kem",
+ "mozjs",
+ "ocb3",
+ "p256",
+ "p384",
+ "p521",
+ "pbkdf2",
+ "pkcs8",
+ "rand 0.10.3",
+ "rsa",
+ "rustc-hash 2.1.3",
+ "serde_core",
+ "sha1 0.11.0",
+ "sha2 0.11.1",
+ "sha3",
+ "sponge-cursor",
+ "strum 0.28.0",
+ "trait-set",
+ "uuid",
+ "x-wing",
+ "x25519-dalek",
+ "x448",
+ "zeroize",
+]
+
+[[package]]
+name = "lucina-script-webgpu"
+version = "0.8.0"
+dependencies = [
+ "arrayvec",
+ "euclid",
+ "indexmap 2.14.2",
+ "log",
+ "lucina-base",
+ "lucina-constellation-traits",
+ "lucina-deny-public-fields",
+ "lucina-dom-struct",
+ "lucina-jstraceable-derive",
+ "lucina-malloc-size-of",
+ "lucina-pixels",
+ "lucina-script-bindings",
+ "lucina-url",
+ "lucina-webgpu-traits",
+ "malloc_size_of_derive",
+ "mozjs",
+ "num-traits",
+ "serde_core",
+ "stylo_atoms",
+ "trait-set",
+]
+
+[[package]]
+name = "lucina-storage"
+version = "0.8.0"
+dependencies = [
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-default-resources",
+ "lucina-malloc-size-of",
+ "lucina-net-traits",
+ "lucina-profile",
+ "lucina-profile-store",
+ "lucina-profile-traits",
+ "lucina-storage-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "postcard",
+ "rustc-hash 2.1.3",
+ "serde",
+ "tempfile",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-storage-traits"
+version = "0.8.0"
+dependencies = [
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "lucina-profile-traits",
+ "lucina-url",
+ "malloc_size_of_derive",
+ "serde",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-svg"
+version = "0.8.0"
+dependencies = [
+ "svgtypes",
+]
+
+[[package]]
+name = "lucina-timers"
+version = "0.8.0"
+dependencies = [
+ "crossbeam-channel",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+]
+
+[[package]]
+name = "lucina-tracing"
+version = "0.8.0"
+dependencies = [
+ "prettyplease",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
+name = "lucina-url"
+version = "0.8.0"
+dependencies = [
+ "encoding_rs",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "serde",
+ "servo_arc",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "lucina-wakelock"
+version = "0.8.0"
+dependencies = [
+ "lucina-embedder-traits",
+ "serde",
+]
+
+[[package]]
+name = "lucina-webdriver-server"
+version = "0.8.0"
+dependencies = [
+ "base64 0.23.1",
+ "cookie 0.18.2",
+ "crossbeam-channel",
+ "euclid",
+ "http",
+ "image",
+ "keyboard-types",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-embedder-traits",
+ "lucina-geometry",
+ "lucina-url",
+ "rustc-hash 2.1.3",
+ "serde",
+ "serde_json",
+ "stylo_traits",
+ "time",
+ "uuid",
+ "webdriver",
+]
+
+[[package]]
+name = "lucina-webgl"
+version = "0.8.0"
+dependencies = [
+ "bitflags 2.13.2",
+ "byteorder",
+ "crossbeam-channel",
+ "euclid",
+ "glow",
+ "half",
+ "itertools 0.15.0",
+ "log",
+ "lucina-base",
+ "lucina-canvas-traits",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-webxr",
+ "lucina-webxr-api",
+ "num-traits",
+ "parking_lot",
+ "rustc-hash 2.1.3",
+ "surfman",
+ "webrender_api",
+]
+
+[[package]]
+name = "lucina-webgpu"
+version = "0.8.0"
+dependencies = [
+ "arrayvec",
+ "euclid",
+ "log",
+ "lucina-base",
+ "lucina-config",
+ "lucina-paint-api",
+ "lucina-pixels",
+ "lucina-webgpu-traits",
+ "rustc-hash 2.1.3",
+ "webrender_api",
+ "wgpu-core",
+ "wgpu-types",
+]
+
+[[package]]
+name = "lucina-webgpu-traits"
+version = "0.8.0"
+dependencies = [
+ "arrayvec",
+ "lucina-base",
+ "lucina-malloc-size-of",
+ "lucina-pixels",
+ "malloc_size_of_derive",
+ "serde",
+ "webrender_api",
+ "wgpu-core",
+ "wgpu-types",
+]
+
+[[package]]
+name = "lucina-webvtt"
+version = "0.8.0"
+dependencies = [
+ "html5ever",
+ "lucina-webvtt",
+ "markup5ever",
+ "regex",
+]
+
+[[package]]
+name = "lucina-webxr"
+version = "0.8.0"
+dependencies = [
+ "crossbeam-channel",
+ "euclid",
+ "glow",
+ "log",
+ "lucina-base",
+ "lucina-profile-traits",
+ "lucina-webxr-api",
+ "openxr",
+ "raw-window-handle",
+ "surfman",
+ "winapi",
+ "wio",
+]
+
+[[package]]
+name = "lucina-webxr-api"
+version = "0.8.0"
+dependencies = [
+ "euclid",
+ "ipc-channel",
+ "log",
+ "lucina-base",
+ "lucina-embedder-traits",
+ "lucina-malloc-size-of",
+ "lucina-profile-traits",
+ "malloc_size_of_derive",
+ "serde",
+]
+
+[[package]]
+name = "lucina-xpath"
+version = "0.8.0"
+dependencies = [
+ "log",
+ "lucina-malloc-size-of",
+ "malloc_size_of_derive",
+ "markup5ever",
+]
+
+[[package]]
+name = "lucina-zstd"
+version = "0.8.0"
+dependencies = [
+ "pin-project-lite",
+ "rand 0.8.7",
+ "ruzstd",
+ "tokio",
+ "zstd",
+]
+
+[[package]]
+name = "lucinanet-net-policy"
+version = "0.1.0"
 
 [[package]]
 name = "mach2"
@@ -5115,7 +6941,7 @@ dependencies = [
 name = "malloc_size_of_tests"
 version = "0.8.0"
 dependencies = [
- "servo-malloc-size-of",
+ "lucina-malloc-size-of",
  "servo_arc",
 ]
 
@@ -5218,9 +7044,9 @@ dependencies = [
 
 [[package]]
 name = "ml-dsa"
-version = "0.1.2"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f6d49c3f3f0e10e18ca975ffda66f8da0ec36521c1d911adcbc521bf0743f5c"
+checksum = "add6b9d92e496f16f4526d68ff29da1483aba4b119baeab8bed3b9e3544a6f3d"
 dependencies = [
  "const-oid",
  "crypto-common 0.2.2",
@@ -5235,9 +7061,9 @@ dependencies = [
 
 [[package]]
 name = "ml-kem"
-version = "0.3.4"
+version = "0.3.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84ca78b66f46050d49fa21693ae8adab2081d8101b65d8067316b6b70b64a0d1"
+checksum = "a9ba01ebcf90f6aff8e9b9f55bb69b19e6250e4ade5787d0040eaa27dd226238"
 dependencies = [
  "const-oid",
  "hybrid-array",
@@ -5252,9 +7078,9 @@ dependencies = [
 
 [[package]]
 name = "module-lattice"
-version = "0.2.4"
+version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4a1e412c8ee83a1c678f427806219c49c96b2511b9f07497514f0e43fb26155"
+checksum = "0c61b87c9683ab7cb1c6871d261ad5479b6b10ceb52c4352aaca3b5d35a8febe"
 dependencies = [
  "ctutils",
  "hybrid-array",
@@ -5287,9 +7113,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs"
-version = "0.27.0"
+version = "0.26.13"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6630aed4a9db854f96aa15eb7f3dd75e00f0aafd6993006aea6a222ff873809"
+checksum = "b246cd4d322eb2d95c2b33b7e7a8c4c4a56a7cbd3b0a1e70218c9ea176a1beae"
 dependencies = [
  "bindgen",
  "cc",
@@ -5302,9 +7128,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_collator_glue"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7da928d43dd905f9192fdca21c519aec6160cdf59c5a88ada1d1201a0c50e9d8"
+checksum = "35033c6b0805271adbed9b50047bf07efb5e999c1a8a86753af79b742b02f8dd"
 dependencies = [
  "arraystring",
  "arrayvec",
@@ -5317,9 +7143,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_collator"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d056d9655d0538124b5537fb35efdad9f6a4bce9554b32927b32cfd41a1ec082"
+checksum = "00b76d0de5caa407560685c101a9823a58902008b3d9e6c062c4315c66917945"
 dependencies = [
  "displaydoc",
  "icu_locale",
@@ -5338,15 +7164,15 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_collator_data"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60cbf748450b305fee915afb522b89d78c95b3289fcf244e0029ea26373432e2"
+checksum = "905f380c3d72b517739a618d84d2d196a55fb0d8cdf76dd96f21d074650140ce"
 
 [[package]]
 name = "mozjs_icu_collections"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bba42bba066ec21cfcd28813f38585c99687f74101b9b9237387d11bb70c02d9"
+checksum = "04e3240b3156db0f1b0acda72cd79b53eebbbd032300519b450bc9be51648c2b"
 dependencies = [
  "displaydoc",
  "icu_casemap",
@@ -5359,9 +7185,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_normalizer"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1e1ef4792a1a996da9bd3bc34c9fa895e9309bc62ad5d4eb784fdf01a867b4d"
+checksum = "f4c5c74ab2d167ca63b41b7e8b6fce2ecc047e8342a90208c422c73d6bc9a099"
 dependencies = [
  "displaydoc",
  "icu_properties",
@@ -5377,15 +7203,15 @@ dependencies = [
 
 [[package]]
 name = "mozjs_icu_normalizer_data"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f60e3f1226f5f6b960cf732044b1958a757ac57b524ca7abde16d895e553a34a"
+checksum = "366ea39d07901d23c51a0b149bf332afa8c4dc84ab7619b2d899bfe01b3e3dbc"
 
 [[package]]
 name = "mozjs_locale_glue"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fd1b8a48d77ab50840dd9ed7d64fdf73625b3bc51d6f74d288839e8ae8561e7"
+checksum = "e239a7291a90e08c8d93a02fe54fb904e906d434859f762b7d1634f7f0152ad1"
 dependencies = [
  "cbindgen",
  "icu_locale",
@@ -5393,9 +7219,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_normalizer_glue"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3404d9fa77c69a29f143f9319c83bc85bef48b9888d0023291b5bd9f03aecc"
+checksum = "a692f74e0255a0e0223e29f847ee8fd3a5bd846dbc64c6dd2cdb7b94435bf1eb"
 dependencies = [
  "cbindgen",
  "encoding_rs",
@@ -5406,9 +7232,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_properties_glue"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ccc4cb71e2dfe3f490dbb20a632b2e3f57665ffed24c51ee32abde0762405db4"
+checksum = "e7e0d6dd3ea602e1c749f3c046e68d3cd84dfab0c1a5270bccba014259478d6e"
 dependencies = [
  "cbindgen",
  "icu_casemap",
@@ -5418,9 +7244,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_sys"
-version = "153.7.0-0"
+version = "153.6.0-1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "81a95e6e6824c11ce46ac981e9d62eaa80a68b5de6277ff5826c93e0d2dc712b"
+checksum = "199dc451e15dc64f4c879abccb1c9956504dfebdc9f2ab0ecded313d481c949a"
 dependencies = [
  "bindgen",
  "cc",
@@ -5441,9 +7267,9 @@ dependencies = [
 
 [[package]]
 name = "mozjs_unicode_bidi_ffi"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d988d11cfaaeefbeb4bb7f41ee43ea2b5f28e88ef45fce55cba1732e8f53c4f"
+checksum = "37b4e0d187cf9d048329996116e68172b99702ec6af6ad1e3a067d4cf8a89202"
 dependencies = [
  "cbindgen",
  "icu_properties",
@@ -5452,18 +7278,18 @@ dependencies = [
 
 [[package]]
 name = "mozjs_utf16_iter"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ee4226c954834b209345395c72b40c7d378d03592be08e0257ab5d0f9a25f72d"
+checksum = "c0f5cccbc6429d442b3b7be04093b49509f188e514780a34ef3704f601e731be"
 dependencies = [
  "mozjs_icu_collections",
 ]
 
 [[package]]
 name = "mozjs_utf8_iter"
-version = "153.7.0"
+version = "153.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7a898d85789a417fd096a944a190669a239b809dbf9ad3e56ea0be73318e9fe9"
+checksum = "fd4ba02f48ea0cd8e2279a2d66e89dc367b4448561f4c6e44e75f85ac465099f"
 dependencies = [
  "mozjs_icu_collections",
 ]
@@ -5595,6 +7421,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "266964b97e57f3ca023ed13e7c78d4c8f3900aa00466bbeb8cb7746653cabc5f"
 dependencies = [
  "libloading 0.9.0",
+]
+
+[[package]]
+name = "nasm-rs"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "706bf8a5e8c8ddb99128c3291d31bd21f4bcde17f0f4c20ec678d85c74faa149"
+dependencies = [
+ "jobserver",
+ "log",
 ]
 
 [[package]]
@@ -6368,9 +8204,9 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "openssl-probe"
-version = "0.2.2"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e036b411754132fd6b74e94b74e9a13c5cf606fa93d1885c35860d3060820b1"
+checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
 name = "openxr"
@@ -6429,9 +8265,9 @@ dependencies = [
 
 [[package]]
 name = "ordered-float"
-version = "5.5.1"
+version = "5.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f59006ce1e204c30956638535b74d317bca99477b9356dfaec54c37f6f600ab"
+checksum = "8c7c9e0d9b23589f26070720bac724174bfec1083e82f7854cdd0267518343c0"
 dependencies = [
  "num-traits",
 ]
@@ -6868,6 +8704,19 @@ dependencies = [
 
 [[package]]
 name = "png"
+version = "0.17.16"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "82151a2fc869e011c153adc57cf2789ccb8d9906ce52c0b39a6b5697749d7526"
+dependencies = [
+ "bitflags 1.3.2",
+ "crc32fast",
+ "fdeflate",
+ "flate2",
+ "miniz_oxide",
+]
+
+[[package]]
+name = "png"
 version = "0.18.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "60769b8b31b2a9f263dae2776c37b1b28ae246943cf719eb6946a1db05128a61"
@@ -6889,7 +8738,7 @@ dependencies = [
  "concurrent-queue",
  "hermit-abi",
  "pin-project-lite",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "windows-sys 0.61.2",
 ]
 
@@ -6980,7 +8829,7 @@ version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "85eae3c4ed2f50dcfe72643da4befc30deadb458a9b590d720cde2f2b1e97da9"
 dependencies = [
- "zerocopy",
+ "zerocopy 0.8.63",
 ]
 
 [[package]]
@@ -7064,10 +8913,10 @@ name = "profile_tests"
 version = "0.8.0"
 dependencies = [
  "ipc-channel",
- "servo-base",
- "servo-config",
- "servo-profile",
- "servo-profile-traits",
+ "lucina-base",
+ "lucina-config",
+ "lucina-profile",
+ "lucina-profile-traits",
  "time",
 ]
 
@@ -7277,6 +9126,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca45419789ae5a7899559e9512e58ca889e41f04f1f2445e9f4b290ceccd1d08"
 
 [[package]]
+name = "rav1d"
+version = "1.1.1"
+source = "git+https://github.com/memorysafety/rav1d?rev=2e7216c20ac2a75de204d6c8d7268b75a45959b4#2e7216c20ac2a75de204d6c8d7268b75a45959b4"
+dependencies = [
+ "assert_matches",
+ "atomig",
+ "av-data",
+ "bitflags 2.13.2",
+ "cc",
+ "cfg-if",
+ "libc",
+ "nasm-rs",
+ "parking_lot",
+ "paste",
+ "raw-cpuid",
+ "static_assertions",
+ "strum 0.27.2",
+ "to_method",
+ "zerocopy 0.7.35",
+]
+
+[[package]]
 name = "rav1e"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7410,9 +9281,9 @@ dependencies = [
 
 [[package]]
 name = "realfft"
-version = "3.5.1"
+version = "3.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "538895ccf2006b473aafbe8d72770e21038961ab67aae34f3c577485fc703a7d"
+checksum = "f821338fddb99d089116342c46e9f1fbf3828dba077674613e734e01d6ea8677"
 dependencies = [
  "rustfft",
 ]
@@ -7422,6 +9293,15 @@ name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
+
+[[package]]
+name = "redb"
+version = "4.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "39178e0a867f9e3eaa6292a4ab1dd3613f2519c5b564341e1e7b29b270736cc4"
+dependencies = [
+ "libc",
+]
 
 [[package]]
 name = "redox_syscall"
@@ -7631,16 +9511,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rsqlite-vfs"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
-dependencies = [
- "hashbrown 0.16.1",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "rtsan-standalone"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7668,21 +9538,6 @@ checksum = "362a9c531f731e574a870cdb28ee7d81178ba7a87ed54380eb9b8d8f0c3b5301"
 dependencies = [
  "num_cpus",
  "tempfile",
-]
-
-[[package]]
-name = "rusqlite"
-version = "0.38.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1c93dd1c9683b438c392c492109cb702b8090b2bfc8fed6f6e4eb4523f17af3"
-dependencies = [
- "bitflags 2.13.2",
- "fallible-iterator",
- "fallible-streaming-iterator",
- "hashlink",
- "libsqlite3-sys",
- "smallvec",
- "sqlite-wasm-rs",
 ]
 
 [[package]]
@@ -7741,9 +9596,9 @@ dependencies = [
 
 [[package]]
 name = "rustix"
-version = "1.1.6"
+version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa"
+checksum = "891efababe418670775f199f0d233d84843c227a0949a883ce15b37c78d6629d"
 dependencies = [
  "bitflags 2.13.2",
  "errno",
@@ -7765,6 +9620,16 @@ dependencies = [
  "rustls-webpki",
  "subtle",
  "zeroize",
+]
+
+[[package]]
+name = "rustls-graviola"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bf5d0a370be690f7f1aa4e1b912fde3f5f9a5c53285062fd2d6ac1a52ab3e883"
+dependencies = [
+ "graviola",
+ "rustls",
 ]
 
 [[package]]
@@ -7834,6 +9699,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
+name = "ruzstd"
+version = "0.9.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69e4ce4a039f42bf25920b95667e4d789e98749ab11bbb8d2c2936f788421bb5"
+dependencies = [
+ "twox-hash",
+]
+
+[[package]]
 name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7900,10 +9774,10 @@ dependencies = [
  "encoding_rs",
  "euclid",
  "keyboard-types",
- "servo-base",
- "servo-embedder-traits",
- "servo-script",
- "servo-url",
+ "lucina-base",
+ "lucina-embedder-traits",
+ "lucina-script",
+ "lucina-url",
  "tempfile",
 ]
 
@@ -7918,39 +9792,6 @@ dependencies = [
  "memmap2",
  "smithay-client-toolkit",
  "tiny-skia 0.11.4",
-]
-
-[[package]]
-name = "sea-query"
-version = "1.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "546040c653a705e60ec65ecd3191a809603734bebbc225775916dea9ae409b31"
-dependencies = [
- "sea-query-derive",
-]
-
-[[package]]
-name = "sea-query-derive"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0b0f466921cdd3cf4b89d5c3ac2173dba89a873ab395b123a645de181ec7537"
-dependencies = [
- "darling 0.20.11",
- "heck 0.4.1",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "thiserror 2.0.21",
-]
-
-[[package]]
-name = "sea-query-rusqlite"
-version = "0.8.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec6038023c8517c623e5bf9606b3c54d40bc8296bb6b2986040428dd84deddd"
-dependencies = [
- "rusqlite",
- "sea-query",
 ]
 
 [[package]]
@@ -7993,7 +9834,7 @@ dependencies = [
 [[package]]
 name = "selectors"
 version = "0.43.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "bitflags 2.13.2",
  "cssparser",
@@ -8101,9 +9942,9 @@ dependencies = [
 
 [[package]]
 name = "serde_spanned"
-version = "1.1.3"
+version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+checksum = "4e7523beb55eece201a2356bee0bbca0d1ab466c14c07703b2e0ee6d42cb0c2c"
 dependencies = [
  "serde_core",
 ]
@@ -8173,231 +10014,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "servo"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "accesskit_consumer",
- "arboard",
- "bitflags 2.13.2",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "dpi",
- "env_logger",
- "euclid",
- "gaol",
- "gleam",
- "glow",
- "gstreamer",
- "http",
- "http-body-util",
- "hyper",
- "image",
- "ipc-channel",
- "itertools 0.15.0",
- "keyboard-types",
- "log",
- "mozangle",
- "ohos-pasteboard",
- "parking_lot",
- "rustc-hash 2.1.3",
- "rustls",
- "serde",
- "servo",
- "servo-background-hang-monitor",
- "servo-base",
- "servo-bluetooth",
- "servo-bluetooth-traits",
- "servo-canvas-traits",
- "servo-config",
- "servo-constellation",
- "servo-constellation-traits",
- "servo-default-resources",
- "servo-devtools",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-geometry",
- "servo-layout",
- "servo-layout-api",
- "servo-media",
- "servo-media-dummy",
- "servo-media-gstreamer",
- "servo-media-ohos",
- "servo-media-thread",
- "servo-net",
- "servo-net-traits",
- "servo-paint",
- "servo-paint-api",
- "servo-profile",
- "servo-profile-traits",
- "servo-script",
- "servo-script-traits",
- "servo-storage",
- "servo-storage-traits",
- "servo-tracing",
- "servo-url",
- "servo-wakelock",
- "servo-webgl",
- "servo-webgpu",
- "servo-webxr",
- "servo-webxr-api",
- "stylo",
- "stylo_traits",
- "surfman",
- "tokio",
- "tracing",
- "url",
- "webrender",
- "webrender_api",
- "winit",
-]
-
-[[package]]
-name = "servo-allocator"
-version = "0.8.0"
-dependencies = [
- "backtrace",
- "libc",
- "log",
- "rustc-hash 2.1.3",
- "tikv-jemalloc-sys",
- "tikv-jemallocator",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "servo-background-hang-monitor"
-version = "0.8.0"
-dependencies = [
- "backtrace",
- "crossbeam-channel",
- "libc",
- "log",
- "mach2",
- "nix",
- "rustc-demangle",
- "rustc-hash 2.1.3",
- "serde_json",
- "servo-background-hang-monitor-api",
- "servo-base",
-]
-
-[[package]]
-name = "servo-background-hang-monitor-api"
-version = "0.8.0"
-dependencies = [
- "serde",
- "servo-base",
-]
-
-[[package]]
-name = "servo-base"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "crossbeam-channel",
- "ipc-channel",
- "libc",
- "log",
- "mach2",
- "malloc_size_of_derive",
- "parking_lot",
- "rayon",
- "regex",
- "serde",
- "serde_json",
- "servo-config",
- "servo-malloc-size-of",
- "smallvec",
- "time",
- "unicode-segmentation",
- "uuid",
- "webrender_api",
- "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "servo-bluetooth"
-version = "0.8.0"
-dependencies = [
- "bitflags 2.13.2",
- "blurmock",
- "btleplug",
- "futures",
- "log",
- "rand 0.10.3",
- "servo-base",
- "servo-bluetooth-traits",
- "servo-config",
- "servo-embedder-traits",
- "tokio",
- "uuid",
-]
-
-[[package]]
-name = "servo-bluetooth-traits"
-version = "0.8.0"
-dependencies = [
- "regex",
- "serde",
- "servo-base",
- "servo-embedder-traits",
-]
-
-[[package]]
-name = "servo-canvas"
-version = "0.8.0"
-dependencies = [
- "bytemuck",
- "crossbeam-channel",
- "euclid",
- "futures-intrusive",
- "kurbo",
- "log",
- "peniko",
- "pollster",
- "rustc-hash 2.1.3",
- "servo-base",
- "servo-canvas-traits",
- "servo-config",
- "servo-fonts",
- "servo-malloc-size-of",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-tracing",
- "stylo",
- "tracing",
- "vello",
- "vello_cpu 0.2.0",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-canvas-traits"
-version = "0.8.0"
-dependencies = [
- "crossbeam-channel",
- "euclid",
- "glow",
- "kurbo",
- "log",
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-fonts-traits",
- "servo-malloc-size-of",
- "servo-pixels",
- "servo-profile-traits",
- "servo-webxr-api",
- "strum",
- "stylo",
- "webrender_api",
-]
-
-[[package]]
 name = "servo-capi"
 version = "0.8.0"
 dependencies = [
@@ -8405,7 +10021,7 @@ dependencies = [
  "euclid",
  "libc",
  "log",
- "servo",
+ "lucina-engine",
  "url",
 ]
 
@@ -8417,1489 +10033,9 @@ dependencies = [
 ]
 
 [[package]]
-name = "servo-config"
-version = "0.8.0"
-dependencies = [
- "num_enum",
- "serde",
- "serde_json",
- "servo-config-macro",
- "strum",
- "stylo_static_prefs",
-]
-
-[[package]]
-name = "servo-config-macro"
-version = "0.8.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
- "synstructure",
-]
-
-[[package]]
-name = "servo-constellation"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "backtrace",
- "base64 0.23.1",
- "content-security-policy",
- "crossbeam-channel",
- "euclid",
- "gaol",
- "ipc-channel",
- "keyboard-types",
- "log",
- "parking_lot",
- "rand 0.10.3",
- "rustc-hash 2.1.3",
- "serde",
- "servo-background-hang-monitor",
- "servo-background-hang-monitor-api",
- "servo-base",
- "servo-bluetooth-traits",
- "servo-canvas",
- "servo-canvas-traits",
- "servo-config",
- "servo-constellation-traits",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-layout-api",
- "servo-media-thread",
- "servo-net",
- "servo-net-traits",
- "servo-paint-api",
- "servo-profile-traits",
- "servo-script-traits",
- "servo-storage-traits",
- "servo-tracing",
- "servo-url",
- "servo-webgpu",
- "servo-webgpu-traits",
- "servo-webxr-api",
- "stylo",
- "tracing",
-]
-
-[[package]]
-name = "servo-constellation-traits"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "base64 0.23.1",
- "content-security-policy",
- "encoding_rs",
- "euclid",
- "http",
- "log",
- "malloc_size_of_derive",
- "rustc-hash 2.1.3",
- "serde",
- "servo-base",
- "servo-canvas-traits",
- "servo-config",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-fonts-traits",
- "servo-hyper-serde",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-storage-traits",
- "servo-url",
- "servo-webgpu-traits",
- "strum",
- "uuid",
- "webrender_api",
- "wgpu-core",
- "zeroize",
-]
-
-[[package]]
-name = "servo-default-resources"
-version = "0.8.0"
-dependencies = [
- "servo-embedder-traits",
-]
-
-[[package]]
-name = "servo-deny-public-fields"
-version = "0.8.0"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
- "synstructure",
-]
-
-[[package]]
-name = "servo-devtools"
-version = "0.8.0"
-dependencies = [
- "atomic_refcell",
- "base64 0.23.1",
- "chrono",
- "crossbeam-channel",
- "headers",
- "http",
- "log",
- "malloc_size_of_derive",
- "parking_lot",
- "rand 0.10.3",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
- "servo-base",
- "servo-config",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-malloc-size-of",
- "servo-net",
- "servo-net-traits",
- "servo-profile-traits",
- "servo-url",
- "uuid",
-]
-
-[[package]]
-name = "servo-devtools-traits"
-version = "0.8.0"
-dependencies = [
- "bytes",
- "http",
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-embedder-traits",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-profile-traits",
- "servo-url",
- "uuid",
-]
-
-[[package]]
-name = "servo-dom-struct"
-version = "0.8.0"
-dependencies = [
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "servo-embedder-traits"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "bitflags 2.13.2",
- "bytes",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "euclid",
- "http",
- "image",
- "inventory",
- "keyboard-types",
- "log",
- "malloc_size_of_derive",
- "rustc-hash 2.1.3",
- "serde",
- "servo-base",
- "servo-geometry",
- "servo-hyper-serde",
- "servo-malloc-size-of",
- "servo-pixels",
- "servo-url",
- "strum",
- "stylo",
- "stylo_traits",
- "url",
- "uuid",
- "webdriver",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-fonts"
-version = "0.8.0"
-dependencies = [
- "app_units",
- "atomic_refcell",
- "bitflags 2.13.2",
- "byteorder",
- "content-security-policy",
- "dwrote",
- "euclid",
- "font-types 0.12.7",
- "fontsan",
- "freetype-sys",
- "harfbuzz-sys",
- "icu_locale_core",
- "icu_properties",
- "itertools 0.15.0",
- "libc",
- "log",
- "malloc_size_of_derive",
- "memmap2",
- "num-traits",
- "objc2 0.6.5",
- "objc2-core-foundation",
- "objc2-core-graphics",
- "objc2-core-text",
- "ohos-deviceinfo",
- "parking_lot",
- "postcard",
- "read-fonts 0.46.0",
- "rustc-hash 2.1.3",
- "serde",
- "servo-allocator",
- "servo-base",
- "servo-config",
- "servo-fonts-traits",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-paint-api",
- "servo-profile-traits",
- "servo-tracing",
- "servo-url",
- "servo_arc",
- "skrifa 0.49.0",
- "smallvec",
- "stylo",
- "stylo_atoms",
- "tracing",
- "unicode-properties",
- "unicode-script",
- "url",
- "uuid",
- "webrender_api",
- "winapi",
- "xml",
- "yeslogic-fontconfig-sys",
-]
-
-[[package]]
-name = "servo-fonts-traits"
-version = "0.8.0"
-dependencies = [
- "atomic_refcell",
- "dwrote",
- "log",
- "malloc_size_of_derive",
- "memmap2",
- "num-derive",
- "num-traits",
- "parking_lot",
- "read-fonts 0.46.0",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "servo-profile-traits",
- "servo-url",
- "servo_arc",
- "stylo",
- "uuid",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-geometry"
-version = "0.8.0"
-dependencies = [
- "app_units",
- "euclid",
- "malloc_size_of_derive",
- "servo-malloc-size-of",
- "webrender",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-hyper-serde"
-version = "0.8.0"
-dependencies = [
- "cookie 0.18.2",
- "headers",
- "http",
- "hyper",
- "ipc-channel",
- "mime",
- "serde",
- "serde_bytes",
- "serde_core",
- "serde_json",
- "serde_test",
-]
-
-[[package]]
-name = "servo-jstraceable-derive"
-version = "0.8.0"
-dependencies = [
- "proc-macro2",
- "syn 2.0.119",
- "synstructure",
-]
-
-[[package]]
-name = "servo-layout"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "app_units",
- "arrayvec",
- "atomic_refcell",
- "bitflags 2.13.2",
- "data-url",
- "encoding_rs",
- "euclid",
- "font-types 0.12.7",
- "icu_casemap",
- "icu_locale_core",
- "icu_properties",
- "icu_segmenter",
- "itertools 0.15.0",
- "kurbo",
- "log",
- "malloc_size_of_derive",
- "num-derive",
- "num-traits",
- "once_cell",
- "parking_lot",
- "phf 0.14.0",
- "quickcheck",
- "rayon",
- "rustc-hash 2.1.3",
- "selectors",
- "serde",
- "servo-base",
- "servo-config",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-fonts-traits",
- "servo-geometry",
- "servo-layout-api",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-script",
- "servo-script-traits",
- "servo-tracing",
- "servo-url",
- "servo_arc",
- "smallvec",
- "strum",
- "stylo",
- "stylo_atoms",
- "stylo_traits",
- "taffy",
- "tracing",
- "unicode-bidi",
- "unicode-script",
- "unicode_categories",
- "url",
- "uuid",
- "web_atoms",
- "webrender_api",
- "writeable",
-]
-
-[[package]]
-name = "servo-layout-api"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "app_units",
- "atomic_refcell",
- "bitflags 2.13.2",
- "euclid",
- "html5ever",
- "libc",
- "log",
- "malloc_size_of_derive",
- "parking_lot",
- "rustc-hash 2.1.3",
- "selectors",
- "serde",
- "servo-background-hang-monitor-api",
- "servo-base",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-script-traits",
- "servo-url",
- "servo_arc",
- "stylo",
- "stylo_traits",
- "uuid",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-malloc-size-of"
-version = "0.8.0"
-dependencies = [
- "app_units",
- "atomic_refcell",
- "bytes",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "data-url",
- "encoding_rs",
- "euclid",
- "font-types 0.12.7",
- "headers",
- "http",
- "icu_locale_core",
- "indexmap 2.14.2",
- "ipc-channel",
- "keyboard-types",
- "markup5ever",
- "memmap2",
- "mime",
- "once_cell",
- "parking_lot",
- "resvg",
- "serde_core",
- "servo-allocator",
- "servo-hyper-serde",
- "servo_arc",
- "smallvec",
- "string_cache",
- "stylo",
- "stylo_dom",
- "stylo_malloc_size_of",
- "taffy",
- "tendril",
- "time",
- "tokio",
- "unicode-bidi",
- "unicode-script",
- "url",
- "urlpattern",
- "uuid",
- "vello_cpu 0.2.0",
- "webrender",
- "webrender_api",
- "wr_malloc_size_of",
-]
-
-[[package]]
-name = "servo-media"
-version = "0.8.0"
-dependencies = [
- "servo-base",
- "servo-media-audio",
- "servo-media-player",
- "servo-media-streams",
- "servo-media-traits",
- "servo-media-webrtc",
-]
-
-[[package]]
-name = "servo-media-audio"
-version = "0.8.0"
-dependencies = [
- "byte-slice-cast",
- "euclid",
- "fft-convolver",
- "log",
- "malloc_size_of_derive",
- "num-complex",
- "num-traits",
- "parking_lot",
- "petgraph",
- "realfft",
- "rustc-hash 2.1.3",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "servo-media-derive",
- "servo-media-player",
- "servo-media-streams",
- "servo-media-traits",
- "smallvec",
- "speexdsp-resampler",
-]
-
-[[package]]
-name = "servo-media-auto"
-version = "0.8.0"
-dependencies = [
- "servo-media-dummy",
- "servo-media-gstreamer",
-]
-
-[[package]]
-name = "servo-media-derive"
-version = "0.8.0"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "servo-media-dummy"
-version = "0.8.0"
-dependencies = [
- "servo-base",
- "servo-media",
- "servo-media-audio",
- "servo-media-player",
- "servo-media-streams",
- "servo-media-traits",
- "servo-media-webrtc",
-]
-
-[[package]]
-name = "servo-media-examples"
-version = "0.8.0"
-dependencies = [
- "euclid",
- "freetype-sys",
- "rand 0.10.3",
- "serde",
- "servo-media",
- "servo-media-auto",
- "servo-media-dummy",
-]
-
-[[package]]
-name = "servo-media-gstreamer"
-version = "0.8.0"
-dependencies = [
- "byte-slice-cast",
- "data-url",
- "glib",
- "glib-sys",
- "gstreamer",
- "gstreamer-app",
- "gstreamer-audio",
- "gstreamer-base",
- "gstreamer-play",
- "gstreamer-sdp",
- "gstreamer-sys",
- "gstreamer-video",
- "gstreamer-webrtc",
- "log",
- "servo-base",
- "servo-media",
- "servo-media-audio",
- "servo-media-gstreamer-render",
- "servo-media-gstreamer-render-android",
- "servo-media-gstreamer-render-unix",
- "servo-media-player",
- "servo-media-streams",
- "servo-media-traits",
- "servo-media-webrtc",
- "url",
-]
-
-[[package]]
-name = "servo-media-gstreamer-render"
-version = "0.8.0"
-dependencies = [
- "gstreamer",
- "servo-media-player",
-]
-
-[[package]]
-name = "servo-media-gstreamer-render-android"
-version = "0.8.0"
-dependencies = [
- "glib",
- "gstreamer",
- "gstreamer-gl",
- "gstreamer-gl-egl",
- "gstreamer-video",
- "servo-media-gstreamer-render",
- "servo-media-player",
-]
-
-[[package]]
-name = "servo-media-gstreamer-render-unix"
-version = "0.8.0"
-dependencies = [
- "glib",
- "gstreamer",
- "gstreamer-gl",
- "gstreamer-gl-egl",
- "gstreamer-gl-wayland",
- "gstreamer-gl-x11",
- "gstreamer-video",
- "servo-media-gstreamer-render",
- "servo-media-player",
-]
-
-[[package]]
-name = "servo-media-ohos"
-version = "0.8.0"
-dependencies = [
- "crossbeam-channel",
- "libc",
- "log",
- "mime",
- "ohos-media-sys",
- "ohos-sys-opaque-types",
- "ohos-window-sys",
- "serde_json",
- "servo-base",
- "servo-media",
- "servo-media-audio",
- "servo-media-player",
- "servo-media-streams",
- "servo-media-traits",
- "servo-media-webrtc",
- "yuv",
-]
-
-[[package]]
-name = "servo-media-player"
-version = "0.8.0"
-dependencies = [
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "servo-media-streams",
- "servo-media-traits",
-]
-
-[[package]]
-name = "servo-media-streams"
-version = "0.8.0"
-dependencies = [
- "malloc_size_of_derive",
- "servo-malloc-size-of",
- "uuid",
-]
-
-[[package]]
-name = "servo-media-thread"
-version = "0.8.0"
-dependencies = [
- "euclid",
- "ipc-channel",
- "log",
- "malloc_size_of_derive",
- "rustc-hash 2.1.3",
- "serde",
- "servo-base",
- "servo-config",
- "servo-malloc-size-of",
- "servo-media",
- "servo-paint-api",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-media-traits"
-version = "0.8.0"
-dependencies = [
- "malloc_size_of_derive",
- "servo-malloc-size-of",
-]
-
-[[package]]
-name = "servo-media-webrtc"
-version = "0.8.0"
-dependencies = [
- "log",
- "malloc_size_of_derive",
- "servo-malloc-size-of",
- "servo-media-streams",
- "uuid",
-]
-
-[[package]]
-name = "servo-metrics"
-version = "0.8.0"
-dependencies = [
- "malloc_size_of_derive",
- "servo-base",
- "servo-config",
- "servo-malloc-size-of",
- "servo-paint-api",
- "servo-profile-traits",
- "servo-script-traits",
- "servo-url",
-]
-
-[[package]]
-name = "servo-net"
-version = "0.8.0"
-dependencies = [
- "async-compression",
- "async-recursion",
- "async-tungstenite",
- "aws-lc-rs",
- "base64 0.23.1",
- "bytes",
- "chrono",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "data-url",
- "flate2",
- "fst",
- "futures",
- "futures-core",
- "futures-util",
- "headers",
- "http",
- "http-body-util",
- "hyper",
- "hyper-rustls",
- "hyper-util",
- "imsz",
- "ipc-channel",
- "itertools 0.15.0",
- "log",
- "malloc_size_of_derive",
- "mime",
- "mime_guess",
- "nom 8.0.0",
- "parking_lot",
- "postcard",
- "quick_cache",
- "rand 0.10.3",
- "regex",
- "resvg",
- "rusqlite",
- "rustc-hash 2.1.3",
- "rustls",
- "rustls-pki-types",
- "rustls-platform-verifier",
- "sea-query",
- "sea-query-rusqlite",
- "serde",
- "servo-base",
- "servo-config",
- "servo-default-resources",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-hyper-serde",
- "servo-malloc-size-of",
- "servo-net",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-tracing",
- "servo-url",
- "servo_arc",
- "smallvec",
- "tempfile",
- "time",
- "tokio",
- "tokio-rustls",
- "tokio-stream",
- "tokio-util",
- "tower",
- "tracing",
- "tungstenite",
- "url",
- "uuid",
- "walkdir",
- "webpki-roots",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-net-traits"
-version = "0.8.0"
-dependencies = [
- "bytes",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "data-url",
- "headers",
- "http",
- "hyper-util",
- "ipc-channel",
- "log",
- "malloc_size_of_derive",
- "mime",
- "num-traits",
- "parking_lot",
- "percent-encoding",
- "rand 0.10.3",
- "resvg",
- "rustc-hash 2.1.3",
- "rustls",
- "rustls-pki-types",
- "serde",
- "serde_bytes",
- "serde_with",
- "servo-base",
- "servo-config",
- "servo-default-resources",
- "servo-embedder-traits",
- "servo-hyper-serde",
- "servo-malloc-size-of",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-url",
- "servo_arc",
- "sys-locale",
- "tokio",
- "url",
- "uuid",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-paint"
-version = "0.8.0"
-dependencies = [
- "bitflags 2.13.2",
- "crossbeam-channel",
- "dpi",
- "euclid",
- "gleam",
- "image",
- "log",
- "rayon",
- "rustc-hash 2.1.3",
- "servo-allocator",
- "servo-base",
- "servo-canvas-traits",
- "servo-config",
- "servo-constellation-traits",
- "servo-embedder-traits",
- "servo-geometry",
- "servo-malloc-size-of",
- "servo-media-thread",
- "servo-paint-api",
- "servo-profile-traits",
- "servo-timers",
- "servo-tracing",
- "servo-webgl",
- "servo-webgpu",
- "servo-webxr",
- "servo-webxr-api",
- "smallvec",
- "stylo_traits",
- "surfman",
- "tracing",
- "webrender",
- "webrender_api",
- "wr_malloc_size_of",
-]
-
-[[package]]
-name = "servo-paint-api"
-version = "0.8.0"
-dependencies = [
- "bitflags 2.13.2",
- "crossbeam-channel",
- "dpi",
- "euclid",
- "gleam",
- "glow",
- "image",
- "log",
- "malloc_size_of_derive",
- "parking_lot",
- "raw-window-handle",
- "rustc-hash 2.1.3",
- "serde",
- "serde_bytes",
- "servo-base",
- "servo-embedder-traits",
- "servo-geometry",
- "servo-malloc-size-of",
- "servo-profile-traits",
- "servo-tracing",
- "servo-url",
- "smallvec",
- "strum",
- "stylo",
- "stylo_traits",
- "surfman",
- "tracing",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-pixels"
-version = "0.8.0"
-dependencies = [
- "criterion",
- "euclid",
- "image",
- "log",
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-profile"
-version = "0.8.0"
-dependencies = [
- "libc",
- "log",
- "mach2",
- "regex",
- "serde",
- "serde_json",
- "servo-allocator",
- "servo-base",
- "servo-config",
- "servo-profile-traits",
- "time",
-]
-
-[[package]]
-name = "servo-profile-traits"
-version = "0.8.0"
-dependencies = [
- "crossbeam-channel",
- "ipc-channel",
- "log",
- "malloc_size_of_derive",
- "serde",
- "servo-allocator",
- "servo-base",
- "servo-malloc-size-of",
- "time",
- "tracing",
-]
-
-[[package]]
-name = "servo-script"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "app_units",
- "arrayvec",
- "atomic_refcell",
- "backtrace",
- "base64 0.23.1",
- "bitflags 2.13.2",
- "brotli",
- "buf-read-ext",
- "bytes",
- "chardetng",
- "chrono",
- "content-security-policy",
- "cookie 0.18.2",
- "crossbeam-channel",
- "cssparser",
- "data-url",
- "encoding_rs",
- "euclid",
- "flate2",
- "glow",
- "hashlink",
- "headers",
- "html5ever",
- "http",
- "httparse",
- "icu_locale_core",
- "indexmap 2.14.2",
- "ipc-channel",
- "itertools 0.15.0",
- "keyboard-types",
- "libc",
- "log",
- "malloc_size_of_derive",
- "markup5ever",
- "mime",
- "mime_guess",
- "mozangle",
- "mozjs",
- "nom-rfc8288",
- "num-traits",
- "num_cpus",
- "parking_lot",
- "percent-encoding",
- "phf 0.14.0",
- "postcard",
- "rand 0.10.3",
- "regex",
- "resvg",
- "rustc-hash 2.1.3",
- "selectors",
- "serde",
- "serde_json",
- "servo-background-hang-monitor-api",
- "servo-base",
- "servo-bluetooth-traits",
- "servo-canvas-traits",
- "servo-config",
- "servo-constellation-traits",
- "servo-deny-public-fields",
- "servo-devtools-traits",
- "servo-dom-struct",
- "servo-embedder-traits",
- "servo-fonts",
- "servo-fonts-traits",
- "servo-geometry",
- "servo-hyper-serde",
- "servo-jstraceable-derive",
- "servo-layout-api",
- "servo-malloc-size-of",
- "servo-media",
- "servo-media-thread",
- "servo-metrics",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-script-bindings",
- "servo-script-traits",
- "servo-script-webcrypto",
- "servo-script-webgpu",
- "servo-storage-traits",
- "servo-timers",
- "servo-tracing",
- "servo-url",
- "servo-webgpu-traits",
- "servo-webvtt",
- "servo-webxr-api",
- "servo-xpath",
- "servo_arc",
- "smallvec",
- "strum",
- "stylo",
- "stylo_atoms",
- "stylo_dom",
- "stylo_malloc_size_of",
- "stylo_traits",
- "swapper",
- "tempfile",
- "tendril",
- "time",
- "tracing",
- "unicode-bidi",
- "unicode-script",
- "url",
- "urlpattern",
- "uuid",
- "web_atoms",
- "webdriver",
- "webrender_api",
- "xml5ever",
-]
-
-[[package]]
-name = "servo-script-bindings"
-version = "0.8.0"
-dependencies = [
- "atomic_refcell",
- "bitflags 2.13.2",
- "criterion",
- "crossbeam-channel",
- "encoding_rs",
- "html5ever",
- "indexmap 2.14.2",
- "keyboard-types",
- "libc",
- "log",
- "malloc_size_of_derive",
- "mozjs",
- "num-traits",
- "parking_lot",
- "phf 0.14.0",
- "phf_codegen",
- "phf_shared 0.14.0",
- "regex",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
- "servo-base",
- "servo-config",
- "servo-constellation-traits",
- "servo-deny-public-fields",
- "servo-dom-struct",
- "servo-jstraceable-derive",
- "servo-malloc-size-of",
- "servo-profile-traits",
- "servo-url",
- "servo-webxr-api",
- "servo_arc",
- "smallvec",
- "string_cache",
- "strum",
- "stylo",
- "stylo_atoms",
- "stylo_static_prefs",
- "tendril",
- "tracing",
- "web_atoms",
- "xml5ever",
- "zeroize",
-]
-
-[[package]]
-name = "servo-script-traits"
-version = "0.8.0"
-dependencies = [
- "accesskit",
- "bitflags 2.13.2",
- "crossbeam-channel",
- "euclid",
- "keyboard-types",
- "malloc_size_of_derive",
- "rustc-hash 2.1.3",
- "serde",
- "servo-base",
- "servo-bluetooth-traits",
- "servo-canvas-traits",
- "servo-config",
- "servo-constellation-traits",
- "servo-devtools-traits",
- "servo-embedder-traits",
- "servo-fonts-traits",
- "servo-malloc-size-of",
- "servo-media-thread",
- "servo-net-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-profile-traits",
- "servo-storage-traits",
- "servo-url",
- "servo-webgpu-traits",
- "servo-webxr-api",
- "strum",
- "stylo_atoms",
- "stylo_traits",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-script-webcrypto"
-version = "0.8.0"
-dependencies = [
- "aes",
- "aes-gcm",
- "aes-kw",
- "argon2",
- "aws-lc-rs",
- "base64ct",
- "cbc",
- "chacha20poly1305",
- "crypto-bigint",
- "cshake",
- "ctr",
- "ctutils",
- "ecdsa",
- "ed25519-dalek",
- "ed448-goldilocks",
- "elliptic-curve",
- "hkdf",
- "itertools 0.15.0",
- "k12",
- "keccak",
- "malloc_size_of_derive",
- "ml-dsa",
- "ml-kem",
- "mozjs",
- "ocb3",
- "p256",
- "p384",
- "p521",
- "pbkdf2",
- "pkcs8",
- "rand 0.10.3",
- "rsa",
- "rustc-hash 2.1.3",
- "serde_core",
- "servo-base",
- "servo-constellation-traits",
- "servo-deny-public-fields",
- "servo-dom-struct",
- "servo-jstraceable-derive",
- "servo-malloc-size-of",
- "servo-script-bindings",
- "sha1 0.11.0",
- "sha2 0.11.1",
- "sha3",
- "sponge-cursor",
- "strum",
- "trait-set",
- "uuid",
- "x-wing",
- "x25519-dalek",
- "x448",
- "zeroize",
-]
-
-[[package]]
-name = "servo-script-webgpu"
-version = "0.8.0"
-dependencies = [
- "arrayvec",
- "euclid",
- "indexmap 2.14.2",
- "log",
- "malloc_size_of_derive",
- "mozjs",
- "num-traits",
- "serde_core",
- "servo-base",
- "servo-constellation-traits",
- "servo-deny-public-fields",
- "servo-dom-struct",
- "servo-jstraceable-derive",
- "servo-malloc-size-of",
- "servo-pixels",
- "servo-script-bindings",
- "servo-url",
- "servo-webgpu-traits",
- "stylo_atoms",
- "trait-set",
-]
-
-[[package]]
-name = "servo-storage"
-version = "0.8.0"
-dependencies = [
- "libc",
- "log",
- "malloc_size_of_derive",
- "postcard",
- "rusqlite",
- "rustc-hash 2.1.3",
- "sea-query",
- "sea-query-rusqlite",
- "serde",
- "servo-base",
- "servo-config",
- "servo-default-resources",
- "servo-malloc-size-of",
- "servo-net-traits",
- "servo-profile",
- "servo-profile-traits",
- "servo-storage-traits",
- "servo-url",
- "tempfile",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "servo-storage-traits"
-version = "0.8.0"
-dependencies = [
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "servo-profile-traits",
- "servo-url",
- "uuid",
-]
-
-[[package]]
-name = "servo-svg"
-version = "0.8.0"
-dependencies = [
- "svgtypes",
-]
-
-[[package]]
-name = "servo-timers"
-version = "0.8.0"
-dependencies = [
- "crossbeam-channel",
- "malloc_size_of_derive",
- "servo-malloc-size-of",
-]
-
-[[package]]
-name = "servo-tracing"
-version = "0.8.0"
-dependencies = [
- "prettyplease",
- "proc-macro2",
- "quote",
- "syn 2.0.119",
-]
-
-[[package]]
-name = "servo-url"
-version = "0.8.0"
-dependencies = [
- "encoding_rs",
- "malloc_size_of_derive",
- "serde",
- "servo-malloc-size-of",
- "servo_arc",
- "url",
- "uuid",
-]
-
-[[package]]
-name = "servo-wakelock"
-version = "0.8.0"
-dependencies = [
- "serde",
- "servo-embedder-traits",
-]
-
-[[package]]
-name = "servo-webdriver-server"
-version = "0.8.0"
-dependencies = [
- "base64 0.23.1",
- "cookie 0.18.2",
- "crossbeam-channel",
- "euclid",
- "http",
- "image",
- "keyboard-types",
- "log",
- "rustc-hash 2.1.3",
- "serde",
- "serde_json",
- "servo-base",
- "servo-config",
- "servo-embedder-traits",
- "servo-geometry",
- "servo-url",
- "stylo_traits",
- "time",
- "uuid",
- "webdriver",
-]
-
-[[package]]
-name = "servo-webgl"
-version = "0.8.0"
-dependencies = [
- "bitflags 2.13.2",
- "byteorder",
- "crossbeam-channel",
- "euclid",
- "glow",
- "half",
- "itertools 0.15.0",
- "log",
- "num-traits",
- "parking_lot",
- "rustc-hash 2.1.3",
- "servo-base",
- "servo-canvas-traits",
- "servo-paint-api",
- "servo-pixels",
- "servo-webxr",
- "servo-webxr-api",
- "surfman",
- "webrender_api",
-]
-
-[[package]]
-name = "servo-webgpu"
-version = "0.8.0"
-dependencies = [
- "arrayvec",
- "euclid",
- "log",
- "rustc-hash 2.1.3",
- "servo-base",
- "servo-config",
- "servo-paint-api",
- "servo-pixels",
- "servo-webgpu-traits",
- "webrender_api",
- "wgpu-core",
- "wgpu-types",
-]
-
-[[package]]
-name = "servo-webgpu-traits"
-version = "0.8.0"
-dependencies = [
- "arrayvec",
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-malloc-size-of",
- "servo-pixels",
- "webrender_api",
- "wgpu-core",
- "wgpu-types",
-]
-
-[[package]]
-name = "servo-webvtt"
-version = "0.8.0"
-dependencies = [
- "html5ever",
- "markup5ever",
- "regex",
- "servo-webvtt",
-]
-
-[[package]]
-name = "servo-webxr"
-version = "0.8.0"
-dependencies = [
- "crossbeam-channel",
- "euclid",
- "glow",
- "log",
- "openxr",
- "raw-window-handle",
- "servo-base",
- "servo-profile-traits",
- "servo-webxr-api",
- "surfman",
- "winapi",
- "wio",
-]
-
-[[package]]
-name = "servo-webxr-api"
-version = "0.8.0"
-dependencies = [
- "euclid",
- "ipc-channel",
- "log",
- "malloc_size_of_derive",
- "serde",
- "servo-base",
- "servo-embedder-traits",
- "servo-malloc-size-of",
- "servo-profile-traits",
-]
-
-[[package]]
-name = "servo-xpath"
-version = "0.8.0"
-dependencies = [
- "log",
- "malloc_size_of_derive",
- "markup5ever",
- "servo-malloc-size-of",
-]
-
-[[package]]
 name = "servo_arc"
 version = "0.6.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "serde",
  "stable_deref_trait",
@@ -9935,6 +10071,10 @@ dependencies = [
  "keyboard-types",
  "libc",
  "log",
+ "lucina-allocator",
+ "lucina-base",
+ "lucina-engine",
+ "lucina-webdriver-server",
  "mach2",
  "memmap2",
  "mime_guess",
@@ -9955,10 +10095,6 @@ dependencies = [
  "rfd",
  "rustls",
  "serde_json",
- "servo",
- "servo-allocator",
- "servo-base",
- "servo-webdriver-server",
  "signal-hook-registry",
  "surfman",
  "tokio",
@@ -10187,9 +10323,9 @@ checksum = "9b0e903ee191d8f7a8fbf0d712c3a1699d19e04ceba5ad1eb673053c7d938a09"
 
 [[package]]
 name = "smallvec"
-version = "1.16.5"
+version = "1.16.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "149309498a5f7334b12ddae0cad8aba81ce785fe91755068867e017cf98fee46"
+checksum = "d0d5d4b1981b8bbbb7aed204cae5726d683d5d6ac7e74ec54122ea28f315e7c8"
 dependencies = [
  "serde",
 ]
@@ -10279,21 +10415,6 @@ name = "sponge-cursor"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
-dependencies = [
- "zeroize",
-]
-
-[[package]]
-name = "sqlite-wasm-rs"
-version = "0.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
-dependencies = [
- "cc",
- "js-sys",
- "rsqlite-vfs",
- "wasm-bindgen",
-]
 
 [[package]]
 name = "stable_deref_trait"
@@ -10364,11 +10485,32 @@ checksum = "7da8b5736845d9f2fcb837ea5d9e2628564b3b043a70948a3f0b778838c5fb4f"
 
 [[package]]
 name = "strum"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "af23d6f6c1a224baef9d3f61e287d2761385a5b88fdab4eb4c6f11aeb54c4bcf"
+dependencies = [
+ "strum_macros 0.27.2",
+]
+
+[[package]]
+name = "strum"
 version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9628de9b8791db39ceda2b119bbe13134770b56c138ec1d3af810d045c04f9bd"
 dependencies = [
- "strum_macros",
+ "strum_macros 0.28.0",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.27.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7695ce3845ea4b33927c055a39dc438a45b059f7c1b3d91d38d10355fb8cbca7"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -10377,7 +10519,7 @@ version = "0.28.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
 dependencies = [
- "heck 0.5.0",
+ "heck",
  "proc-macro2",
  "quote",
  "syn 2.0.119",
@@ -10404,7 +10546,7 @@ dependencies = [
 [[package]]
 name = "stylo"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "app_units",
  "arrayvec",
@@ -10442,8 +10584,8 @@ dependencies = [
  "smallvec",
  "static_assertions",
  "string_cache",
- "strum",
- "strum_macros",
+ "strum 0.28.0",
+ "strum_macros 0.28.0",
  "stylo_atoms",
  "stylo_derive",
  "stylo_dom",
@@ -10463,7 +10605,7 @@ dependencies = [
 [[package]]
 name = "stylo_atoms"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "string_cache",
  "string_cache_codegen",
@@ -10472,7 +10614,7 @@ dependencies = [
 [[package]]
 name = "stylo_derive"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -10484,7 +10626,7 @@ dependencies = [
 [[package]]
 name = "stylo_dom"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "bitflags 2.13.2",
  "stylo_malloc_size_of",
@@ -10493,7 +10635,7 @@ dependencies = [
 [[package]]
 name = "stylo_malloc_size_of"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "app_units",
  "cssparser",
@@ -10512,7 +10654,7 @@ dependencies = [
 [[package]]
 name = "stylo_static_prefs"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "toml 1.1.8+spec-1.1.0",
 ]
@@ -10520,7 +10662,7 @@ dependencies = [
 [[package]]
 name = "stylo_traits"
 version = "0.24.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "app_units",
  "bitflags 2.13.2",
@@ -10597,6 +10739,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e454d048db5527d000bfddb77bd072bbf3a1e2ae785f16d9bd116e07c2ab45eb"
 
 [[package]]
+name = "swgl"
+version = "0.70.0"
+dependencies = [
+ "cc",
+ "gleam",
+ "glsl-to-cxx",
+ "webrender_build",
+]
+
+[[package]]
 name = "syn"
 version = "2.0.119"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10651,7 +10803,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "db551ad38aac61d5e0343e0eeeb0163be3115c4e23b6a025959570ee0c03c67d"
 dependencies = [
  "cfg-expr",
- "heck 0.5.0",
+ "heck",
  "pkg-config",
  "toml 1.1.8+spec-1.1.0",
  "version-compare",
@@ -10694,7 +10846,7 @@ dependencies = [
  "fastrand",
  "getrandom 0.3.4",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "windows-sys 0.61.2",
 ]
 
@@ -10876,7 +11028,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "log",
- "png",
+ "png 0.18.1",
  "tiny-skia-path 0.12.0",
 ]
 
@@ -10930,9 +11082,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
 
 [[package]]
+name = "to_method"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c7c4ceeeca15c8384bbc3e011dbd8fccb7f068a440b752b7d9b32ceb0ca0e2e8"
+
+[[package]]
 name = "to_shmem"
 version = "0.8.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "cssparser",
  "hashbrown 0.17.1",
@@ -10946,7 +11104,7 @@ dependencies = [
 [[package]]
 name = "to_shmem_derive"
 version = "0.3.0"
-source = "git+https://github.com/servo/stylo?rev=53f67a4d1486efcd742ec3a700fa3f89f45fec7a#53f67a4d1486efcd742ec3a700fa3f89f45fec7a"
+source = "git+https://github.com/servo/stylo?rev=e3372b81ab046a0c3a8b1753855ba410dad5dfbc#e3372b81ab046a0c3a8b1753855ba410dad5dfbc"
 dependencies = [
  "darling 0.20.11",
  "proc-macro2",
@@ -11042,7 +11200,7 @@ dependencies = [
  "indexmap 2.14.2",
  "serde_core",
  "serde_spanned",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime 1.1.2+spec-1.1.0",
  "toml_parser",
  "toml_writer",
  "winnow 1.0.4",
@@ -11059,21 +11217,21 @@ dependencies = [
 
 [[package]]
 name = "toml_datetime"
-version = "1.1.3+spec-1.1.0"
+version = "1.1.2+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49"
+checksum = "2b86d767906c6c42421dcba507eb9d203e779497710a47782a224bb871653053"
 dependencies = [
  "serde_core",
 ]
 
 [[package]]
 name = "toml_edit"
-version = "0.25.18+spec-1.1.0"
+version = "0.25.17+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ec6e78bd70db9420d8d212fa9dc97f116448a1ceff5d00eabb991d407e21396"
+checksum = "e3641d5bbb5349a79e1020a242d251efbc546ad8048d133958323ce9c40a9c9c"
 dependencies = [
  "indexmap 2.14.2",
- "toml_datetime 1.1.3+spec-1.1.0",
+ "toml_datetime 1.1.2+spec-1.1.0",
  "toml_parser",
  "winnow 1.0.4",
 ]
@@ -11089,9 +11247,9 @@ dependencies = [
 
 [[package]]
 name = "toml_writer"
-version = "1.2.0+spec-1.1.0"
+version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+checksum = "06bdbd8cfc056b8d2e2e85f29b56a3bdbecb527cef81eb39e3e7b98af4652770"
 
 [[package]]
 name = "topological-sort"
@@ -11272,6 +11430,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "twox-hash"
+version = "2.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -11381,15 +11545,15 @@ checksum = "a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563"
 
 [[package]]
 name = "unicode-properties"
-version = "0.1.5"
+version = "0.1.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
+checksum = "7df058c713841ad818f1dc5d3fd88063241cc61f49f5fbea4b951e8cf5a8d71d"
 
 [[package]]
 name = "unicode-script"
-version = "0.5.9"
+version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "aa04c955db05429d464c74d495c1ee677e1866e783a4c3747f9c0cef7756cabf"
+checksum = "383ad40bb927465ec0ce7720e033cb4ca06912855fc35db31b5755d0de75b1ee"
 
 [[package]]
 name = "unicode-segmentation"
@@ -11405,9 +11569,9 @@ checksum = "b1d386ff53b415b7fe27b50bb44679e2cc4660272694b7b6f3326d8480823a94"
 
 [[package]]
 name = "unicode-width"
-version = "0.2.3"
+version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
+checksum = "b4ac048d71ede7ee76d585517add45da530660ef4390e49b098733c6e897f254"
 
 [[package]]
 name = "unicode-xid"
@@ -11492,33 +11656,21 @@ dependencies = [
 
 [[package]]
 name = "utf16_iter"
-version = "1.1.0"
+version = "1.0.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1c7de35d9d8757dbc1f5125dc8b51438c68b4430546a735c3a9b91aaaaf9a18a"
-dependencies = [
- "utf_types",
-]
+checksum = "c8232dd3cdaed5356e0f716d285e4b40b932ac434100fe9b7e0e8e935b9e6246"
 
 [[package]]
 name = "utf8_iter"
-version = "1.1.0"
+version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "af3bd9d3e571c26fcce9d033b87ea5ab061b8d2ffe9b7a5675d810d68f03edf0"
-dependencies = [
- "utf_types",
-]
+checksum = "b6c140620e7ffbb22c2dee59cafe6084a59b5ffc27a8859a5f0d494b5d52b6be"
 
 [[package]]
 name = "utf8parse"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "06abde3611657adf66d383f00b093d7faecc7fa57071cce2578660c9f1010821"
-
-[[package]]
-name = "utf_types"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "uuid"
@@ -11572,7 +11724,7 @@ dependencies = [
  "futures-intrusive",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "skrifa 0.44.0",
  "static_assertions",
  "thiserror 2.0.21",
@@ -11607,7 +11759,7 @@ dependencies = [
  "guillotiere",
  "log",
  "peniko",
- "png",
+ "png 0.18.1",
  "smallvec",
  "thiserror 2.0.21",
 ]
@@ -11634,7 +11786,7 @@ dependencies = [
  "glifo",
  "hashbrown 0.17.1",
  "ordered-channel",
- "png",
+ "png 0.18.1",
  "rayon",
  "thread_local",
  "vello_common 0.2.0",
@@ -11854,7 +12006,7 @@ checksum = "38a91b4eaddff87b1cd1074985e3713da4af2c49742d1b356b2c01670a67a078"
 dependencies = [
  "cc",
  "downcast-rs",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "scoped-tls",
  "smallvec",
  "wayland-sys",
@@ -11867,7 +12019,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c36a0f861ad76d0901f2800b46321410d9f73f2ea88aac0650d86c32688073"
 dependencies = [
  "bitflags 2.13.2",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "wayland-backend",
  "wayland-scanner",
 ]
@@ -11889,7 +12041,7 @@ version = "0.31.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a52d18780be9b1314328a3de5f930b73d2200112e3849ca6cb11822793fb34d"
 dependencies = [
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "wayland-client",
  "xcursor",
 ]
@@ -12030,8 +12182,6 @@ dependencies = [
 [[package]]
 name = "webrender"
 version = "0.70.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b90e7e9f5be8b8e81a292dc5617bcb06661f5b110891499ff793ca55e364e0ca"
 dependencies = [
  "allocator-api2",
  "bincode",
@@ -12054,6 +12204,7 @@ dependencies = [
  "serde",
  "smallvec",
  "svg_fmt",
+ "swgl",
  "topological-sort",
  "tracy-rs",
  "webrender_api",
@@ -12600,7 +12751,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea61de684c3ea68cb082b7a88508a8b27fcc8b797d738bfc99a82facf1d752dc"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "wit-parser",
 ]
 
@@ -12611,7 +12762,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b7c566e0f4b284dd6561c786d9cb0142da491f46a9fbed79ea69cdad5db17f21"
 dependencies = [
  "anyhow",
- "heck 0.5.0",
+ "heck",
  "indexmap 2.14.2",
  "prettyplease",
  "syn 2.0.119",
@@ -12674,14 +12825,14 @@ dependencies = [
 
 [[package]]
 name = "wl-clipboard-rs"
-version = "0.9.5"
+version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "959c7ac3b8afde864f7a7448ac16f29b2b83350b7eccbf77fb781c3999aa6848"
+checksum = "4d7888ccd4896447b2d14d3a9350a85df2aeb6f181e2e7a31349d104ac46cac1"
 dependencies = [
  "libc",
  "log",
  "os_pipe",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "thiserror 2.0.21",
  "tree_magic_mini",
  "wayland-backend",
@@ -12705,26 +12856,27 @@ dependencies = [
 [[package]]
 name = "wr_glyph_rasterizer"
 version = "0.70.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ab2dca02e2202d7472f6aa3ea67ef55bacd1aabdb71e2b0cd642b053a99545a9"
 dependencies = [
  "core-foundation 0.9.4",
  "core-graphics",
  "core-text",
  "dwrote",
  "euclid",
- "freetype",
  "lazy_static",
- "libc",
  "log",
+ "lucina-ftcompat",
  "malloc_size_of_derive",
+ "memmap2",
  "objc",
+ "png 0.17.16",
  "rayon",
  "rustc-hash 2.1.3",
+ "skrifa 0.49.0",
  "smallvec",
  "tracy-rs",
  "webrender_api",
  "wr_malloc_size_of",
+ "zeno",
 ]
 
 [[package]]
@@ -12757,21 +12909,13 @@ dependencies = [
 
 [[package]]
 name = "wuff"
-version = "0.2.10"
+version = "0.2.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6a992b57b3d1ee972b2e3fd9225e44793104d49818836dd812d5459187712dd"
+checksum = "200a7b806377b65f1ff9a985874332f15357c87e5dd7855f35f06dade95b8b3d"
 dependencies = [
- "brotli-decompressor",
+ "brotli-decompressor 5.0.3",
  "bytes",
-]
-
-[[package]]
-name = "wuff-capi"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d4dbb1eebaa6782421e6aeac4ab5f9f3b9c665eb2f8650073f5235408b3898e2"
-dependencies = [
- "wuff",
+ "flate2",
 ]
 
 [[package]]
@@ -12810,7 +12954,7 @@ dependencies = [
  "libc",
  "libloading 0.8.9",
  "once_cell",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "x11rb-protocol",
 ]
 
@@ -12844,12 +12988,12 @@ dependencies = [
 
 [[package]]
 name = "xattr"
-version = "1.7.0"
+version = "1.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "963d6fab92d5504b971dc8bd90ca743c2575e590bc8071ea5bc571598667ae08"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
 dependencies = [
  "libc",
- "rustix 1.1.6",
+ "rustix 1.1.5",
 ]
 
 [[package]]
@@ -12923,17 +13067,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7a5a4b21e1a62b67a2970e6831bc091d7b87e119e7f9791aef9702e3bef04448"
 
 [[package]]
-name = "yeslogic-fontconfig-sys"
-version = "6.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d8b8abf912b9a29ff112e1671c97c33636903d13a69712037190e6805af4f76"
-dependencies = [
- "dlib",
- "once_cell",
- "pkg-config",
-]
-
-[[package]]
 name = "yoke"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12958,9 +13091,9 @@ dependencies = [
 
 [[package]]
 name = "yuv"
-version = "0.8.20"
+version = "0.8.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3d109d1eacc7b034329873d2d848039b365c65ab7d751b19ee84e4921c62c607"
+checksum = "a295923535c00a4e72a50a0a1130097f93160b39892dd4d2d006b1e2b90d6bf9"
 dependencies = [
  "num-traits",
  "rayon",
@@ -12988,7 +13121,7 @@ dependencies = [
  "hex 0.4.3",
  "libc",
  "ordered-stream",
- "rustix 1.1.6",
+ "rustix 1.1.5",
  "serde",
  "serde_repr",
  "tracing",
@@ -13065,9 +13198,9 @@ dependencies = [
 
 [[package]]
 name = "zcheapstr"
-version = "1.2.0"
+version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "939f186d9ecebe044315a5cb6d6f78568bbc21152adc954d5a0c2f58bdbc9920"
+checksum = "d1afec51604565183aeb5c54c20aeab286120d4e4460f7f76e3e8bb8c0d99473"
 dependencies = [
  "serde",
 ]
@@ -13085,12 +13218,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "zeno"
+version = "0.3.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6df3dc4292935e51816d896edcd52aa30bc297907c26167fec31e2b0c6a32524"
+
+[[package]]
+name = "zerocopy"
+version = "0.7.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1b9b4fd18abc82b8136838da5d50bae7bdea537c574d8dc1a34ed098d6c166f0"
+dependencies = [
+ "byteorder",
+ "zerocopy-derive 0.7.35",
+]
+
+[[package]]
 name = "zerocopy"
 version = "0.8.63"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e5fe1f8f1b06191a00962174c61aa5005e0bb391a6d80d07e24d115c01a92ed8"
 dependencies = [
- "zerocopy-derive",
+ "zerocopy-derive 0.8.63",
+]
+
+[[package]]
+name = "zerocopy-derive"
+version = "0.7.35"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fa4f8080344d4671fb4e831a13ad1e68092748387dfc4f55e356242fae12ce3e"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -13188,18 +13348,18 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zstd"
-version = "0.14.3"
+version = "0.13.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db3ae9bf90af6e40197bef767eeefc46ad6397420fe873830bd85e5fbbfb3c70"
+checksum = "cdb02c3132d251ab1606e9fc913a7da6c6ed08cc263df15edf082e1dc497d157"
 dependencies = [
  "zstd-safe",
 ]
 
 [[package]]
 name = "zstd-safe"
-version = "8.2.0"
+version = "7.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ded520f16b29e1a9b771c722221b2b0a0398c2316d9bb3c42b458a5414d7434b"
+checksum = "1c8ea04668f5de8d8d51051714ba560c9536519cadcdb8829bba4fe2ad159b03"
 dependencies = [
  "zstd-sys",
 ]

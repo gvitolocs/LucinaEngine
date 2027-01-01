@@ -1,0 +1,30 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Replacing an img src while it loads keeps delaying the document load event</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body>
+<img id="image" src="/images/green.png?pipe=trickle(d2)">
+<script>
+  // Re-pointing an img element that is still fetching replaces one blocking load with another.
+  // If the document is allowed to look unblocked in between, its load event fires while the
+  // replacement is still on the wire.
+  const image = document.getElementById("image");
+  let replacementSettled = false;
+  const noteReplacementSettled = () => {
+    replacementSettled = true;
+  };
+
+  setTimeout(() => {
+    image.addEventListener("load", noteReplacementSettled);
+    image.addEventListener("error", noteReplacementSettled);
+    image.src = "/images/green.png?pipe=trickle(d1)";
+  }, 100);
+
+  async_test((t) => {
+    window.addEventListener("load", t.step_func_done(() => {
+      assert_true(replacementSettled, "the window load event must wait for the replacement image");
+    }));
+  }, "replacing an img src while it is loading delays the document load event");
+</script>
+</body>

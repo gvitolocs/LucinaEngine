@@ -2,8 +2,10 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
+use std::cell::Cell;
+
 use js::context::NoGC;
-use layout_api::{AccessibilityDamage, TrustedNodeAddress};
+use layout_api::{AccessibilityDamage, AccessibilityFacts, TrustedNodeAddress};
 use rustc_hash::{FxHashMap, FxHashSet};
 use script_bindings::cell::DomRefCell;
 use script_bindings::root::Dom;
@@ -23,6 +25,23 @@ pub(crate) struct AccessibilityData {
     /// Damage to the accessibility tree as a result of DOM mutations. This is drained and sent to
     /// the accessibility tree during reflow.
     pending_damage: DomRefCell<FxHashMap<Dom<Node>, NoTrace<AccessibilityDamage>>>,
+
+    /// The [`AccessibilityFacts`] last sent to layout, per element. See
+    /// `accessibility_facts::collect_fact_changes()`.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only while accessibility is active, and small"]
+    facts: FxHashMap<OpaqueNode, AccessibilityFacts>,
+
+    /// Something the facts depend on changed: an element's state (checkedness, focus,
+    /// selectedness) or an attribute other than `style`, `class` and `data-*`. Changes to the tree
+    /// and to text (a field's value included) arrive as accessibility damage instead. Not the
+    /// document's version: an animation tick bumps it with nothing changed.
+    facts_dirty: Cell<bool>,
+
+    /// The focused element sent with the last accessibility reflow request.
+    #[no_trace]
+    #[ignore_malloc_size_of = "Only an address"]
+    last_focus: Cell<Option<OpaqueNode>>,
 }
 
 impl AccessibilityData {
@@ -109,5 +128,38 @@ impl AccessibilityData {
             .drain()
             .map(|(node, damage)| (node.to_trusted_node_address(), damage.0))
             .collect()
+    }
+
+    /// Note that the facts may be stale: an element's state or an attribute changed.
+    pub(crate) fn mark_facts_dirty(&self) {
+        self.facts_dirty.set(true);
+    }
+
+    /// Forget the facts sent so far, so that all are sent again: layout made a new tree.
+    pub(crate) fn reset_facts(&mut self) {
+        self.facts.clear();
+        self.facts_dirty.set(true);
+        self.last_focus.set(None);
+    }
+
+    /// The facts last sent, if they may be stale: an element's state or attribute changed, or
+    /// the tree or a text did.
+    pub(crate) fn take_facts_if_stale(&mut self) -> Option<FxHashMap<OpaqueNode, AccessibilityFacts>> {
+        let pending_damage = !self.pending_damage.borrow().is_empty();
+        if !self.facts_dirty.get() && !pending_damage {
+            return None;
+        }
+        Some(std::mem::take(&mut self.facts))
+    }
+
+    /// Keep the facts just sent.
+    pub(crate) fn store_facts(&mut self, facts: FxHashMap<OpaqueNode, AccessibilityFacts>) {
+        self.facts = facts;
+        self.facts_dirty.set(false);
+    }
+
+    /// Whether the focused element differs from the one last sent, noting it as sent.
+    pub(crate) fn focus_changed(&self, focus: Option<OpaqueNode>) -> bool {
+        self.last_focus.replace(focus) != focus
     }
 }

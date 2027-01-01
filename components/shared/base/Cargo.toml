@@ -1,5 +1,5 @@
 [package]
-name = "servo-base"
+name = "lucina-base"
 version.workspace = true
 authors.workspace = true
 license.workspace = true
@@ -36,6 +36,9 @@ time = { workspace = true }
 unicode-segmentation = { workspace = true }
 uuid = { workspace = true, features = ["serde"] }
 webrender_api = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 mach2 = { workspace = true }

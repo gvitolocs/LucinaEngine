@@ -3,6 +3,7 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use embedder_traits::UntrustedNodeAddress;
@@ -63,6 +64,14 @@ pub(crate) struct LayoutContext<'a> {
 
     /// The device dimensions on which this layout is running, in device pixels.
     pub device_size: Size2D<f32, DevicePixel>,
+
+    /// LucinaNet: the elements that restyle damaged, to tell whether only animations bound
+    /// to the compositor changed.
+    pub damaged_elements: Mutex<Vec<(OpaqueNode, layout_api::LayoutDamage)>>,
+
+    /// LucinaNet: set when the style traversal of this reflow saw an element which is, or is
+    /// below, a size container. The container-size restyle pass needs to run only for those.
+    pub has_size_containers: AtomicBool,
 }
 
 impl LayoutContext<'_> {
@@ -71,10 +80,11 @@ impl LayoutContext<'_> {
     }
 
     pub(crate) fn should_parallelize_layout(&self, jobs: impl Iterator<Item = usize>) -> bool {
-        self.allow_parallel_layout &&
-            jobs.filter(|job| *job >= self.parallelism_job_size_minimum)
-                .count() >=
-                self.parallelism_job_count_minimum
+        self.allow_parallel_layout
+            && jobs
+                .filter(|job| *job >= self.parallelism_job_size_minimum)
+                .count()
+                >= self.parallelism_job_count_minimum
     }
 }
 
@@ -293,6 +303,14 @@ impl ImageResolver {
                     .and_then(|rasterized_image| rasterized_image.id)
             }),
         }
+    }
+
+    /// LucinaNet: the picture an SVG element showed before its subtree last changed, painted while
+    /// the new one is not ready (see `ImageCache::last_complete_svg_rasterization`).
+    pub(crate) fn last_complete_svg_rasterization(&self, svg_id: &Uuid) -> Option<ImageKey> {
+        self.image_cache
+            .last_complete_svg_rasterization(svg_id)
+            .and_then(|raster| raster.id)
     }
 
     pub(crate) fn queue_svg_element_for_serialization(&self, element: ServoLayoutNode<'_>) {

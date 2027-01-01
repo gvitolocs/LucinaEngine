@@ -57,6 +57,18 @@ pub(crate) enum JsEngineError {
     JSFailed,
 }
 
+/// Discard a pending exception a throw site was not supposed to see.
+///
+/// Replaces an assert: on a thread that already took a panic one can be left over (LN-C051), and
+/// asserting there put a second panic on the path reporting the first.
+fn clear_stale_pending_exception(cx: &mut JSContext) {
+    if !JS_IsExceptionPending(cx) {
+        return;
+    }
+    warn!("Discarding a stale pending JS exception before throwing another.");
+    unsafe { JS_ClearPendingException(cx) };
+}
+
 /// Set a pending exception for the given `result` on `cx`.
 pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, result: Error) {
     #[cfg(feature = "js_backtrace")]
@@ -71,24 +83,31 @@ pub(crate) fn throw_dom_exception(cx: &mut JSContext, global: &GlobalScope, resu
 
     match create_dom_exception(cx, global, result) {
         Ok(exception) => {
-            assert!(!JS_IsExceptionPending(cx));
+            clear_stale_pending_exception(cx);
             rooted!(&in(cx) let mut thrown = UndefinedValue());
             exception.to_jsval(cx, thrown.handle_mut());
             JS_SetPendingException(cx, thrown.handle(), ExceptionStackBehavior::Capture);
         },
 
         Err(JsEngineError::Type(message)) => {
-            assert!(!JS_IsExceptionPending(cx));
+            clear_stale_pending_exception(cx);
             throw_type_error(cx, &message);
         },
 
         Err(JsEngineError::Range(message)) => {
-            assert!(!JS_IsExceptionPending(cx));
+            clear_stale_pending_exception(cx);
             throw_range_error(cx, &message);
         },
 
         Err(JsEngineError::JSFailed) => {
-            assert!(JS_IsExceptionPending(cx));
+            // LucinaNet (LN-C051): a failed engine call usually means something is pending. On a
+            // poisoned thread the exception shims are refused and nothing is, which is
+            // SpiderMonkey's uncatchable exception; asserting here would add a second panic to the
+            // one the wrap is already reporting. The resume points are what end the thread.
+            debug_assert!(
+                JS_IsExceptionPending(cx) || js::poison::thread_poisoned().is_some(),
+                "JSFailed with nothing pending on a clean context"
+            );
         },
     }
 }
@@ -420,13 +439,18 @@ impl ErrorToJsval for Error {
     fn to_jsval(self, cx: &mut JSContext, global: &GlobalScope, rval: MutableHandleValue) {
         match self {
             Error::JSFailed => (),
-            _ => assert!(!JS_IsExceptionPending(cx)),
+            _ => clear_stale_pending_exception(cx),
         }
         throw_dom_exception(cx, global, self);
+        // LucinaNet (LN-C051): on a poisoned thread the exception shims above were refused, so
+        // there is nothing pending and `rval` stays as it is. Asserting here would turn the
+        // contained panic into a second one on the path that reports it; leaving no exception
+        // value is what "nothing pending" already means for the callers.
         unsafe {
-            assert!(JS_IsExceptionPending(cx));
-            assert!(JS_GetPendingException(cx, rval));
-            JS_ClearPendingException(cx);
+            if JS_IsExceptionPending(cx) {
+                assert!(JS_GetPendingException(cx, rval));
+                JS_ClearPendingException(cx);
+            }
         }
     }
 }

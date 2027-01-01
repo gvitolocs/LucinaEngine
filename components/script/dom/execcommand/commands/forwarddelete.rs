@@ -203,16 +203,16 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 11. If the child of end node with index end offset minus one is a table, return true.
-    if end_offset > 0 &&
-        let Some(child) = end_node.children().nth((end_offset - 1) as usize) &&
-        child.is::<HTMLTableElement>()
+    if end_offset > 0
+        && let Some(child) = end_node.children().nth((end_offset - 1) as usize)
+        && child.is::<HTMLTableElement>()
     {
         return true;
     }
 
     // Step 12. If the child of end node with index end offset is a table:
-    if let Some(child) = end_node.children().nth(end_offset as usize) &&
-        child.is::<HTMLTableElement>()
+    if let Some(child) = end_node.children().nth(end_offset as usize)
+        && child.is::<HTMLTableElement>()
     {
         // Step 12.1. Call collapse(end node, end offset) on the context object's selection.
         if selection.Collapse(cx, Some(&end_node), end_offset).is_err() {
@@ -229,9 +229,9 @@ pub(crate) fn execute_forward_delete_command(
     }
 
     // Step 13. If offset is the length of node, and the child of end node with index end offset is an hr or br:
-    if offset == node.len() &&
-        let Some(child) = end_node.children().nth(end_offset as usize) &&
-        (child.is::<HTMLHRElement>() || child.is::<HTMLBRElement>())
+    if offset == node.len()
+        && let Some(child) = end_node.children().nth(end_offset as usize)
+        && (child.is::<HTMLHRElement>() || child.is::<HTMLBRElement>())
     {
         // Step 13.1. Call collapse(end node, end offset) on the context object's selection.
         if selection.Collapse(cx, Some(&end_node), end_offset).is_err() {
